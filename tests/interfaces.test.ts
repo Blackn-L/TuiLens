@@ -633,12 +633,29 @@ test("mcp-config --prompt 输出可粘贴给 Agent 的接入提示词并覆盖�
       // The Node requirement comes from the runtime guard, not a hand-typed number.
       assert.match(prompt, new RegExp(`TuiLens needs Node\\.js ${MIN_NODE_MAJOR} or newer\\.`));
       // Guard rails for touching the user's host configuration.
-      assert.match(prompt, /Show the exact change first and wait for confirmation before writing/u);
-      assert.match(prompt, /Back up the file first/u);
+      assert.match(prompt, /Show the exact change first and wait for confirmation before applying it/u);
       assert.match(prompt, /never touch other servers or unrelated keys/u);
       assert.match(prompt, /ask them to paste it\. Do not escalate privileges/u);
       assert.match(prompt, /Only install packages with the user's consent/u);
       assert.match(prompt, /Never expose the TuiLens daemon over HTTP\/SSE/u);
+      // claude-code registers through a CLI command, so there is no file to back up.
+      if (client === "claude-code") {
+        assert.doesNotMatch(prompt, /Back up the file first/u);
+      } else {
+        assert.match(prompt, /Back up the file first/u);
+      }
+      // The "command not found" branch must match the mode the client will actually run.
+      if (mode === "global") {
+        assert.match(prompt, /Do not switch to npx here/u);
+        assert.doesNotMatch(prompt, /npx -y tuilens@latest doctor/u);
+      } else if (mode === "npx") {
+        assert.match(prompt, /do not install globally as a workaround/u);
+        assert.doesNotMatch(prompt, /npm install -g tuilens/u);
+      } else {
+        assert.match(prompt, /the absolute path no longer exists/u);
+      }
+      // The restart boundary is visually separated from the current-session steps.
+      assert.match(prompt, /\n---\n\nAfter the restart, in the new session:/u);
       // Use the generator instead of memory, and verify with the command the client will run.
       const expectedConfig = `tuilens mcp-config --client ${client}${mode === "global" ? "" : ` --mode ${mode}`}`;
       const escapeRegExp = (value: string): string => value.replaceAll(/[.*+?^${}()|[\]\\]/gu, "\\$&");
@@ -648,7 +665,7 @@ test("mcp-config --prompt 输出可粘贴给 Agent 的接入提示词并覆盖�
       );
       assert.match(prompt, new RegExp(`^-[ ]\`${mode === "npx" ? "npx -y " : ""}tuilens doctor\`$`, "mu"));
       // Smoke test names only real tools and ends with a close.
-      for (const match of prompt.matchAll(/terminal_([A-Za-z]+)/gu)) {
+      for (const match of prompt.matchAll(/terminal_(\w+)/gu)) {
         assert.ok(MCP_TOOL_NAMES.includes(match[1] as McpMethod), `unknown tool ${match[0]}`);
       }
       assert.match(prompt, /`terminal_close` with the same id\./u);
@@ -669,18 +686,37 @@ test("mcp-config --prompt 输出可粘贴给 Agent 的接入提示词并覆盖�
   });
   assert.match(claude, /claude mcp add --scope user tuilens -- /u);
   assert.match(claude, /`claude mcp remove tuilens` first only with the user's consent/u);
+  assert.ok(
+    claude.includes('"C:\\Program Files\\nodejs\\node.exe" "C:\\Tui Lens\\cli.js" mcp'),
+    "absolute execPath and cliPath must appear in the claude command"
+  );
 
   const cursor = buildMcpSetupPrompt({ client: "cursor", locale: "en" });
   assert.match(cursor, /~\/\.cursor\/mcp\.json` \(user scope by default\)/u);
+  assert.match(cursor, /Use the project-level `\.cursor\/mcp\.json` only if the user asks for it\./u);
   assert.match(cursor, /Merge the tuilens key into the existing mcpServers object/u);
   const gemini = buildMcpSetupPrompt({ client: "gemini", locale: "en" });
   assert.match(gemini, /~\/\.gemini\/settings\.json` \(user scope by default\)/u);
+  const generic = buildMcpSetupPrompt({ client: "json", locale: "en" });
+  assert.match(generic, /Please set up the TuiLens MCP server for a client that accepts an mcpServers JSON object\./u);
+  assert.match(generic, /the client's mcpServers configuration` \(user scope by default\)\./u);
+  assert.doesNotMatch(generic, /project-level/u);
+  // The generic prompt must not let a Codex host merge JSON; it redirects known clients.
+  assert.match(generic, /Which client are you running in\?/u);
+  assert.match(generic, /rerun Step 2 with that `--client` value/u);
+  assert.match(generic, /ask the user which client to configure before writing anything\. Do not guess\./u);
+  const codexPrompt = buildMcpSetupPrompt({ client: "codex", locale: "en" });
+  assert.doesNotMatch(codexPrompt, /Which client are you running in\?/u);
 
   const zh = buildMcpSetupPrompt({ client: "codex", locale: "zh-CN" });
   assert.match(zh, /请为 Codex 接入 TuiLens MCP server/u);
   assert.match(zh, /不要在当前会话里跑冒烟测试/u);
   assert.match(zh, /第 4 步 - 告诉用户配置已写入，必须重启客户端或新开会话。然后停下来等待。/u);
+  assert.match(zh, /并从 `snapshot\.lines` 读出显示 `42` 的那一行。/u);
+  assert.match(zh, /`terminal_launch`、`terminal_wait`、`terminal_inputAndWait`/u);
   assert.doesNotMatch(zh, /Please set up the TuiLens MCP server/u);
+  const zhGeneric = buildMcpSetupPrompt({ client: "json", locale: "zh-CN" });
+  assert.match(zhGeneric, /请为 一个接受 mcpServers JSON 对象的客户端 接入 TuiLens MCP server/u);
 
   assert.throws(
     () => buildMcpSetupPrompt({ client: "unknown", locale: "en" }),
@@ -690,7 +726,7 @@ test("mcp-config --prompt 输出可粘贴给 Agent 的接入提示词并覆盖�
     () => buildMcpSetupPrompt({ mode: "unknown", locale: "en" }),
     (error: unknown) => error instanceof TuiLensError && error.code === "INVALID_ARGUMENT"
   );
-  // Line breaks in absolute paths would let a path inject new prompt lines.
+  // Line breaks would inject new prompt lines; backticks would close a Markdown code span early.
   assert.throws(
     () =>
       buildMcpSetupPrompt({
@@ -701,12 +737,22 @@ test("mcp-config --prompt 输出可粘贴给 Agent 的接入提示词并覆盖�
       }),
     (error: unknown) => error instanceof TuiLensError && error.code === "INVALID_ARGUMENT"
   );
+  for (const badPath of ["C:\\x`$(whoami)\\cli.js", "node\u2028ignore", "node\u2029ignore"]) {
+    assert.throws(
+      () => buildMcpSetupPrompt({ client: "claude-code", mode: "absolute", locale: "en", execPath: badPath }),
+      (error: unknown) => error instanceof TuiLensError && error.code === "INVALID_ARGUMENT",
+      JSON.stringify(badPath)
+    );
+  }
 });
 
 test("mcp-config --prompt 通过 CLI 输出且默认 client 为 json", async () => {
   const cases = [
     { args: ["--client", "codex", "--prompt"], pattern: /Please set up the TuiLens MCP server for Codex\./u },
-    { args: ["--prompt"], pattern: /Please set up the TuiLens MCP server for a generic mcpServers client\./u },
+    {
+      args: ["--prompt"],
+      pattern: /Please set up the TuiLens MCP server for a client that accepts an mcpServers JSON object\./u,
+    },
     { args: ["--client", "codex"], pattern: /^\[mcp_servers\.tuilens\]/u },
   ];
   for (const item of cases) {

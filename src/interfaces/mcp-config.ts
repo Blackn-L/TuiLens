@@ -63,12 +63,13 @@ function serverCommand(mode: McpConfigMode, options: McpConfigOptions): ServerCo
   if (mode === "global") return { command: "tuilens", args: ["mcp"] };
   if (mode === "npx") return { command: "npx", args: ["-y", "tuilens", "mcp"] };
   for (const value of [options.execPath, options.cliPath]) {
-    if (value !== undefined && /[\r\n]/u.test(value)) {
+    // Line breaks would inject new prompt lines; backticks would close a Markdown code span early.
+    if (value !== undefined && /[\r\n\u2028\u2029`]/u.test(value)) {
       throw new TuiLensError(
         "INVALID_ARGUMENT",
-        "--mode absolute 的路径不能包含换行符",
+        "--mode absolute 的路径不能包含换行符或反引号",
         undefined,
-        "Paths for --mode absolute must not contain line breaks."
+        "Paths for --mode absolute must not contain line breaks or backticks."
       );
     }
   }
@@ -103,12 +104,12 @@ const CLIENT_TARGETS: Record<
   gemini: { user: "~/.gemini/settings.json", project: ".gemini/settings.json", format: "json" },
 };
 
-const CLIENT_DISPLAY_NAMES: Record<McpConfigClient, string> = {
-  json: "a generic mcpServers client",
-  codex: "Codex",
-  "claude-code": "Claude Code",
-  cursor: "Cursor",
-  gemini: "Gemini CLI",
+const CLIENT_DISPLAY_NAMES: Record<McpConfigClient, { en: string; zh: string }> = {
+  json: { en: "a client that accepts an mcpServers JSON object", zh: "一个接受 mcpServers JSON 对象的客户端" },
+  codex: { en: "Codex", zh: "Codex" },
+  "claude-code": { en: "Claude Code", zh: "Claude Code" },
+  cursor: { en: "Cursor", zh: "Cursor" },
+  gemini: { en: "Gemini CLI", zh: "Gemini CLI" },
 };
 
 /** Tools the smoke test depends on; the prompt must never reference a tool that does not exist. */
@@ -146,6 +147,7 @@ export function buildMcpSetupPrompt(options: McpSetupPromptOptions = {}): string
   const configCommandForMode =
     typedMode === "npx" ? `npx -y ${configCommand(typedClient)}` : configCommand(typedClient);
   const target = typedClient === "json" ? undefined : CLIENT_TARGETS[typedClient];
+  const clientName = english ? CLIENT_DISPLAY_NAMES[typedClient].en : CLIENT_DISPLAY_NAMES[typedClient].zh;
   const codexPath = platform === "win32" ? "%USERPROFILE%\\.codex\\config.toml" : "~/.codex/config.toml";
   const replaceToml = english
     ? "If a [mcp_servers.tuilens] table already exists, replace only that table. Otherwise append it. Never add a second table with the same name."
@@ -156,8 +158,8 @@ export function buildMcpSetupPrompt(options: McpSetupPromptOptions = {}): string
 
   push(
     english
-      ? `Please set up the TuiLens MCP server for ${CLIENT_DISPLAY_NAMES[typedClient]}. TuiLens gives you tools to launch, observe and drive interactive terminal UIs. Work through the steps in order and stop where told.`
-      : `请为 ${CLIENT_DISPLAY_NAMES[typedClient]} 接入 TuiLens MCP server。TuiLens 提供启动、观察和操作交互式终端 UI 的工具。请按顺序执行以下步骤，并在要求的地方停下来。`
+      ? `Please set up the TuiLens MCP server for ${clientName}. TuiLens gives you tools to launch, observe and drive interactive terminal UIs. Work through the steps in order and stop where told.`
+      : `请为 ${clientName} 接入 TuiLens MCP server。TuiLens 提供启动、观察和操作交互式终端 UI 的工具。请按顺序执行以下步骤，并在要求的地方停下来。`
   );
   push("");
   push(english ? "Before you start:" : "开始之前：");
@@ -173,8 +175,8 @@ export function buildMcpSetupPrompt(options: McpSetupPromptOptions = {}): string
   );
   push(
     english
-      ? `- You will edit the user's client configuration. Show the exact change first and wait for confirmation before writing. Back up the file first. Only add or replace the single tuilens entry; never touch other servers or unrelated keys. If you cannot write files here, show the configuration to the user and ask them to paste it. Do not escalate privileges.`
-      : `- 你将要修改用户的客户端配置。写入前先展示具体改动并等待确认。先备份文件。只新增或替换 tuilens 这一个条目，绝不碰其他 server 或无关的键。如果这里无法写文件，把配置展示给用户请对方手工粘贴。不要提权。`
+      ? `- You will change the user's client configuration. Show the exact change first and wait for confirmation before applying it.${target?.format === "command" ? "" : " Back up the file first."} Only add or replace the single tuilens entry; never touch other servers or unrelated keys. If you cannot apply it here, show the configuration to the user and ask them to paste it. Do not escalate privileges.`
+      : `- 你将要修改用户的客户端配置。应用改动前先展示具体内容并等待确认。${target?.format === "command" ? "" : "先备份文件。"}只新增或替换 tuilens 这一个条目，绝不碰其他 server 或无关的键。如果这里无法应用，把配置展示给用户请对方手工粘贴。不要提权。`
   );
   push(
     english
@@ -188,16 +190,43 @@ export function buildMcpSetupPrompt(options: McpSetupPromptOptions = {}): string
       : "第 1 步 - 用客户端将来实际使用的同一条命令检查运行环境："
   );
   push(`- \`${doctorCommand}\``);
+  const notFound =
+    typedMode === "global"
+      ? english
+        ? "If the command is not found, ask the user before running `npm install -g tuilens`, then rerun. Do not switch to npx here: the client configuration will start `tuilens` from PATH."
+        : "如果命令找不到，先征得用户同意再运行 `npm install -g tuilens`，然后重跑。不要在这里改成 npx：客户端配置会从 PATH 启动 `tuilens`。"
+      : typedMode === "npx"
+        ? english
+          ? "If npx cannot fetch the package, stop and report the network or registry error; do not install globally as a workaround."
+          : "如果 npx 拉不到包，停下来并汇报网络或 registry 错误；不要用全局安装来绕过。"
+        : english
+          ? "If the command is not found, the absolute path no longer exists. Stop and tell the user to reinstall TuiLens and regenerate with `--mode absolute`."
+          : "如果命令找不到，说明绝对路径已失效。停下来，告诉用户重装 TuiLens 后用 `--mode absolute` 重新生成。";
+  push(`- ${notFound}`);
   push(
     english
-      ? `- If the command is not found, ask the user before running \`npm install -g tuilens\` (global mode) or \`npx -y tuilens@latest doctor\` (npx mode), then rerun. If it reports an error-level failure, stop and report the output; do not continue to write configuration.`
-      : `- 如果命令找不到，先征得用户同意再运行 \`npm install -g tuilens\`（global 模式）或 \`npx -y tuilens@latest doctor\`（npx 模式），然后重跑。如果报告错误级失败，停下来并汇报输出，不要继续写配置。`
+      ? "- If it reports an error-level failure, stop and report the output; do not continue to write configuration."
+      : "- 如果报告错误级失败，停下来并汇报输出，不要继续写配置。"
   );
   push(
     english
       ? `- Text-only sessions need no browser. Screenshots need Chrome, Edge or Chromium; a missing browser is not a setup failure.`
       : `- 纯文本会话不需要浏览器。截图需要 Chrome、Edge 或 Chromium；缺浏览器不算接入失败。`
   );
+  if (typedClient === "json") {
+    push("");
+    push(english ? "Which client are you running in?" : "你运行在哪个客户端？");
+    push(
+      english
+        ? "- If you know it is Codex, Claude Code, Cursor or Gemini CLI, stop using this generic prompt and rerun Step 2 with that `--client` value: each of them has a different configuration format."
+        : "- 如果你知道自己是 Codex、Claude Code、Cursor 或 Gemini CLI，就不要用这段通用提示词，改用对应的 `--client` 值重新执行第 2 步：它们的配置格式各不相同。"
+    );
+    push(
+      english
+        ? "- If you do not know, ask the user which client to configure before writing anything. Do not guess."
+        : "- 如果不知道，先问用户要配置哪个客户端，再动手。不要猜。"
+    );
+  }
   push("");
   push(
     english
@@ -222,11 +251,17 @@ export function buildMcpSetupPrompt(options: McpSetupPromptOptions = {}): string
         : `- 如果提示 server 已存在，只在用户同意时先运行 \`claude mcp remove tuilens\`，再重新添加。如果 claude 命令不可用，回退为把生成的配置展示给用户。`
     );
   } else {
-    const targetFile = target?.user ?? "the client's mcpServers configuration";
+    const targetFile =
+      target?.user ?? (english ? "the client's mcpServers configuration" : "该客户端的 mcpServers 配置");
+    const projectFile = target?.project;
     push(
       english
-        ? `Step 3 - Merge the generated JSON into \`${targetFile}\` (user scope by default). Use a project-level file only if the user asks for it.`
-        : `第 3 步 - 把生成的 JSON 合并进 \`${targetFile}\`（默认用户级）。只有用户明确要求时才使用项目级文件。`
+        ? `Step 3 - Merge the generated JSON into \`${targetFile}\` (user scope by default).${
+            projectFile ? ` Use the project-level \`${projectFile}\` only if the user asks for it.` : ""
+          }`
+        : `第 3 步 - 把生成的 JSON 合并进 \`${targetFile}\`（默认用户级）。${
+            projectFile ? `只有用户明确要求时才使用项目级文件 \`${projectFile}\`。` : ""
+          }`
     );
     push(`- ${mergeJson}`);
   }
@@ -236,11 +271,13 @@ export function buildMcpSetupPrompt(options: McpSetupPromptOptions = {}): string
       : "第 4 步 - 告诉用户配置已写入，必须重启客户端或新开会话。然后停下来等待。不要在当前会话里跑冒烟测试。"
   );
   push("");
+  push("---");
+  push("");
   push(english ? "After the restart, in the new session:" : "重启之后，在新会话里：");
   push(
     english
       ? `- Confirm the tool list includes ${SMOKE_TEST_TOOLS.map((tool) => `\`terminal_${tool}\``).join(", ")}. If they are missing, the client did not load the configuration: check that the file was saved in the right place and that the server is enabled. Do not rewrite other settings.`
-      : `- 确认工具列表包含 ${SMOKE_TEST_TOOLS.map((tool) => `\`terminal_${tool}\``).join(", ")}。如果缺失，说明客户端没有加载配置：检查文件是否保存在正确位置、server 是否已启用。不要改写其他设置。`
+      : `- 确认工具列表包含 ${SMOKE_TEST_TOOLS.map((tool) => `\`terminal_${tool}\``).join(english ? ", " : "、")}。如果缺失，说明客户端没有加载配置：检查文件是否保存在正确位置、server 是否已启用。不要改写其他设置。`
   );
   push(
     english
@@ -257,7 +294,9 @@ export function buildMcpSetupPrompt(options: McpSetupPromptOptions = {}): string
     `  3. \`terminal_inputAndWait\` ${english ? "sending" : "发送"} \`6 * 7\` ${english ? "then" : "然后按"} Enter${english ? "." : "。"}`
   );
   push(
-    `  4. \`terminal_observe\` ${english ? "and read the line that shows" : "读出显示"} \`42\` ${english ? "from" : "的那一行，来源"} \`snapshot.lines\`${english ? "." : "。"}`
+    english
+      ? `  4. \`terminal_observe\` and read the line that shows \`42\` from \`snapshot.lines\`.`
+      : `  4. \`terminal_observe\`，并从 \`snapshot.lines\` 读出显示 \`42\` 的那一行。`
   );
   push(`  5. \`terminal_close\` ${english ? "with the same id." : "传入同一个 id。"}`);
   push(
@@ -301,13 +340,15 @@ function parseMode(mode: string): McpConfigMode {
 /** Guards against a prompt that names a tool the MCP server does not register. */
 function assertPromptToolsExist(prompt: string): void {
   const known = new Set<string>(MCP_TOOL_NAMES.map((method) => `terminal_${method}`));
-  for (const match of prompt.matchAll(/terminal_([A-Za-z]+)/gu)) {
-    if (!known.has(match[0])) {
+  for (const match of prompt.matchAll(/terminal_(\w+)/gu)) {
+    const name = match[0];
+    if (name === "terminal_*") continue;
+    if (!known.has(name)) {
       throw new TuiLensError(
         "INTERNAL",
-        `提示词引用了不存在的工具 ${match[0]}`,
+        `提示词引用了不存在的工具 ${name}`,
         undefined,
-        `Prompt references missing tool ${match[0]}.`
+        `Prompt references missing tool ${name}.`
       );
     }
   }

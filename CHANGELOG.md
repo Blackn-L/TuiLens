@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- `tuilens mcp-config --prompt` prints a setup prompt to paste into an agent. The agent checks the
+  runtime, generates the configuration, writes only the `tuilens` entry after showing the change, and
+  stops because stdio servers load on the next client start. After the restart it runs a one-session
+  smoke test. Absolute paths reject line breaks and backticks.
+
 ## 0.6.1
 
 - Each MCP instance now owns its terminal sessions across IPC reconnects. The daemon checks ownership before
@@ -200,6 +207,10 @@ On Windows, finish active sessions and run `tuilens shutdown` before updating th
 - Initial PTY, browser engine, CLI, MCP, SDK, observation and input support.
 
 ## 简体中文
+
+未发布：`tuilens mcp-config --prompt` 输出一段可粘贴给 Agent 的接入提示词。Agent 检查运行环境、生成配置、
+在展示改动后只写入 `tuilens` 条目，然后停下来，因为 stdio server 只在客户端下次启动时加载。重启后它用一个
+会话跑冒烟测试。绝对路径拒绝换行符和反引号。
 
 0.6.1 为每个 MCP 实例分配独立的会话归属。跨实例操作终端前，通过一次性令牌交接控制权和断开清理责任。
 CLI 和 MCP 按调用方目录解析相对路径，修复了 Unicode 差异区域和无输出退出时的输入确认。

@@ -16,7 +16,7 @@ npx -y tuilens mcp-config --client codex --mode npx
 并在下一个会话里验证连接。[接入提示词的工作方式](MCP-SETUP.md#让-agent-自行接入)
 
 ```sh
-npx -y tuilens mcp-config --client codex --prompt
+npx -y tuilens mcp-config --client codex --mode npx --prompt
 ```
 
 将输出加入 Codex 的 `~/.codex/config.toml`。Windows 的位置是 `%USERPROFILE%\.codex\config.toml`。重启客户端后，可以这样要求 Agent：

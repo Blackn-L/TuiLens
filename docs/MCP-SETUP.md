@@ -83,11 +83,13 @@ change, and tells you to restart the client. After the restart it runs a one-ses
 test and reports the result.
 
 ```sh
-npx -y tuilens mcp-config --client codex --prompt
+npx -y tuilens mcp-config --client codex --mode npx --prompt
 ```
 
 The prompt text follows `TUILENS_LANG` like the rest of TuiLens. Leave out `--client` for a generic
-prompt that asks the agent to identify its own host.
+prompt that asks the agent to identify its own host and rerun with the right `--client` if it is one of
+the clients above. `--mode` is passed through to the prompt: without it the prompt assumes a global
+install, which is wrong for a user who only runs TuiLens through npx.
 
 The prompt cannot make the tools appear in the current session. TuiLens is a stdio server and every
 client loads MCP configuration only when it starts, so the agent stops after writing the file and

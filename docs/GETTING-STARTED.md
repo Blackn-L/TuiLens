@@ -17,7 +17,7 @@ writes the configuration, asks you to restart, and verifies the connection in th
 [How the setup prompt works](MCP-SETUP.md#let-the-agent-set-itself-up)
 
 ```sh
-npx -y tuilens mcp-config --client codex --prompt
+npx -y tuilens mcp-config --client codex --mode npx --prompt
 ```
 
 Add the generated configuration to Codex's `~/.codex/config.toml` (on Windows, `%USERPROFILE%\.codex\config.toml`). Restart the client and ask the agent:
