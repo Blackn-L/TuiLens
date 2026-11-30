@@ -75,6 +75,26 @@ tuilens mcp-config --client codex --mode global
 tuilens mcp-config --client json --mode absolute
 ```
 
+## Let the agent set itself up
+
+`--prompt` prints a self-contained prompt that you paste into the agent. The agent checks the runtime,
+generates the configuration with `mcp-config`, writes only the `tuilens` entry after showing you the
+change, and tells you to restart the client. After the restart it runs a one-session `node -i` smoke
+test and reports the result.
+
+```sh
+npx -y tuilens mcp-config --client codex --prompt
+```
+
+The prompt text follows `TUILENS_LANG` like the rest of TuiLens. Leave out `--client` for a generic
+prompt that asks the agent to identify its own host.
+
+The prompt cannot make the tools appear in the current session. TuiLens is a stdio server and every
+client loads MCP configuration only when it starts, so the agent stops after writing the file and
+verifies in the next session. The prompt also tells the agent to back up the file, keep other servers
+and keys intact, install packages only with your consent and never expose the daemon over the network.
+If the agent has no permission to write the file, it shows the configuration for you to paste.
+
 ## Client setup
 
 ### Codex

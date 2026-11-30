@@ -12,6 +12,14 @@ Generate the configuration for your client. This example prints TOML for Codex a
 npx -y tuilens mcp-config --client codex --mode npx
 ```
 
+To let the agent do the setup itself, print a prompt instead and paste it into the agent. The agent
+writes the configuration, asks you to restart, and verifies the connection in the next session.
+[How the setup prompt works](MCP-SETUP.md#let-the-agent-set-itself-up)
+
+```sh
+npx -y tuilens mcp-config --client codex --prompt
+```
+
 Add the generated configuration to Codex's `~/.codex/config.toml` (on Windows, `%USERPROFILE%\.codex\config.toml`). Restart the client and ask the agent:
 
 > Use TuiLens to launch `node` with arguments `["-i"]`. Wait for “Welcome to Node.js”, type `6 * 7`, and press Enter. Read back the line with Node's answer and close the session.
