@@ -686,10 +686,18 @@ test("mcp-config --prompt 输出可粘贴给 Agent 的接入提示词并覆盖�
   });
   assert.match(claude, /claude mcp add --scope user tuilens -- /u);
   assert.match(claude, /`claude mcp remove tuilens` first only with the user's consent/u);
-  assert.ok(
-    claude.includes('"C:\\Program Files\\nodejs\\node.exe" "C:\\Tui Lens\\cli.js" mcp'),
-    "absolute execPath and cliPath must appear in the claude command"
-  );
+  // shellArg quotes for the host shell: double quotes on Windows, single quotes elsewhere.
+  if (process.platform === "win32") {
+    assert.ok(
+      claude.includes('"C:\\Program Files\\nodejs\\node.exe" "C:\\Tui Lens\\cli.js" mcp'),
+      "absolute execPath and cliPath must appear in the claude command"
+    );
+  } else {
+    assert.ok(
+      claude.includes("'C:\\Program Files\\nodejs\\node.exe' 'C:\\Tui Lens\\cli.js' mcp"),
+      "absolute execPath and cliPath must appear in the claude command"
+    );
+  }
 
   const cursor = buildMcpSetupPrompt({ client: "cursor", locale: "en" });
   assert.match(cursor, /~\/\.cursor\/mcp\.json` \(user scope by default\)/u);
