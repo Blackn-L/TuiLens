@@ -12,6 +12,13 @@
 npx -y tuilens mcp-config --client codex --mode npx
 ```
 
+想让 Agent 自己完成接入，可以改为输出一段提示词并粘贴给它。Agent 会写入配置、提醒你重启，
+并在下一个会话里验证连接。[接入提示词的工作方式](MCP-SETUP.md#让-agent-自行接入)
+
+```sh
+npx -y tuilens mcp-config --client codex --mode npx --prompt
+```
+
 将输出加入 Codex 的 `~/.codex/config.toml`。Windows 的位置是 `%USERPROFILE%\.codex\config.toml`。重启客户端后，可以这样要求 Agent：
 
 > 用 TuiLens 启动 `node`，参数为 `["-i"]`。等待画面出现 “Welcome to Node.js”，输入 `6 * 7` 并按 Enter。读出 Node 显示答案的那一行，然后关闭会话。

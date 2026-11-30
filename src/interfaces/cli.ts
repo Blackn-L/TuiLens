@@ -8,7 +8,7 @@ import { readBoundedFile } from "../core/bounded-file.js";
 import { VERSION } from "../version.js";
 import { pick, resolveLocale } from "../core/i18n.js";
 import { isSupportedNode, unsupportedNodeMessage } from "../core/node-version.js";
-import { buildMcpConfig } from "./mcp-config.js";
+import { buildMcpConfig, buildMcpSetupPrompt } from "./mcp-config.js";
 import { anchorRequestPaths } from "./request-paths.js";
 import type { PerfRunResult } from "../perf/runner.js";
 import type { ScenarioRunResult } from "../scenario/runner.js";
@@ -63,7 +63,9 @@ close <id>                           release one session
 shutdown                             close all sessions and stop the local service (run before a Windows global upgrade)
 mcp                                  start the MCP stdio interface
 mcp-config [--client json|codex|claude-code|cursor|gemini] [--mode global|npx|absolute]
-                                     print copy-paste MCP client configuration
+               [--prompt]
+                                     print copy-paste MCP client configuration;
+                                     --prompt prints a setup prompt to paste into an agent
 report <result.json|recording.jsonl> --out <report.html>
                                      render a zero-dependency offline evidence report
 
@@ -123,7 +125,9 @@ close <id>                          释放一个会话
 shutdown                            关闭所有会话并停止本机服务（Windows 全局升级前运行）
 mcp                                 启动 MCP stdio 接口
 mcp-config [--client json|codex|claude-code|cursor|gemini] [--mode global|npx|absolute]
-                                     输出可直接复制的 MCP 客户端配置
+               [--prompt]
+                                     输出可直接复制的 MCP 客户端配置；
+                                     --prompt 输出一段可粘贴给 Agent 的接入提示词
 report <结果.json|录制.jsonl> --out <报告.html>
                                      离线生成零外部依赖的证据报告
 
@@ -167,10 +171,13 @@ async function main(): Promise<void> {
       options: {
         client: { type: "string", default: "json" },
         mode: { type: "string", default: "global" },
+        prompt: { type: "boolean", default: false },
       },
     });
-    const config = buildMcpConfig({ client: values.client, mode: values.mode });
-    process.stdout.write(`${config.content}\n`);
+    const content = values.prompt
+      ? buildMcpSetupPrompt({ client: values.client, mode: values.mode })
+      : buildMcpConfig({ client: values.client, mode: values.mode }).content;
+    process.stdout.write(`${content}\n`);
     return;
   }
   if (command === "report") {

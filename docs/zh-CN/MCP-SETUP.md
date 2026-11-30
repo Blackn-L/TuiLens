@@ -73,6 +73,25 @@ tuilens mcp-config --client codex --mode global
 tuilens mcp-config --client json --mode absolute
 ```
 
+## 让 Agent 自行接入
+
+`--prompt` 输出一段自包含的提示词，直接粘贴给 Agent 即可。Agent 会检查运行环境、用 `mcp-config`
+生成配置、在向你展示改动后只写入 `tuilens` 这一个条目，并提醒你重启客户端。重启后它会用
+一个 `node -i` 会话跑冒烟测试并汇报结果。
+
+```sh
+npx -y tuilens mcp-config --client codex --mode npx --prompt
+```
+
+提示词文案与其他部分一样跟随 `TUILENS_LANG`。不传 `--client` 时输出通用提示词，让 Agent 自行
+判断自己运行在哪个客户端；如果是上面列出的客户端之一，它会提示你用对应的 `--client` 重新生成。
+`--mode` 会透传到提示词里：不传时提示词假定全局安装，对只通过 npx 使用 TuiLens 的用户来说是错的。
+
+提示词无法让工具出现在当前会话里。TuiLens 是 stdio server，所有客户端都只在启动时加载 MCP
+配置，所以 Agent 会在写完文件后停下来，在下一个会话里再验证。提示词还会要求 Agent 先备份文件、
+保留其他 server 和键、只在用户同意时安装软件包、绝不把 daemon 暴露到网络。如果 Agent 没有写
+文件的权限，它会把配置展示出来让你手工粘贴。
+
 ## 客户端配置
 
 ### Codex
