@@ -677,24 +677,25 @@ test("mcp-config --prompt 输出可粘贴给 Agent 的接入提示词并覆盖�
   assert.match(codex, /%USERPROFILE%\\\.codex\\config\.toml|~\/\.codex\/config\.toml/u);
   assert.match(codex, /replace only that table\. Otherwise append it\. Never add a second table with the same name\./u);
 
+  const windows = process.platform === "win32";
   const claude = buildMcpSetupPrompt({
     client: "claude-code",
     mode: "absolute",
     locale: "en",
-    execPath: "C:\\Program Files\\nodejs\\node.exe",
-    cliPath: "C:\\Tui Lens\\cli.js",
+    execPath: windows ? "C:\\Program Files\\nodejs\\node.exe" : "/opt/node path/node",
+    cliPath: windows ? "C:\\Tui Lens\\cli.js" : "/opt/Tui Lens/cli.js",
   });
   assert.match(claude, /claude mcp add --scope user tuilens -- /u);
   assert.match(claude, /`claude mcp remove tuilens` first only with the user's consent/u);
   // shellArg quotes for the host shell: double quotes on Windows, single quotes elsewhere.
-  if (process.platform === "win32") {
+  if (windows) {
     assert.ok(
       claude.includes('"C:\\Program Files\\nodejs\\node.exe" "C:\\Tui Lens\\cli.js" mcp'),
       "absolute execPath and cliPath must appear in the claude command"
     );
   } else {
     assert.ok(
-      claude.includes("'C:\\Program Files\\nodejs\\node.exe' 'C:\\Tui Lens\\cli.js' mcp"),
+      claude.includes("'/opt/node path/node' '/opt/Tui Lens/cli.js' mcp"),
       "absolute execPath and cliPath must appear in the claude command"
     );
   }
