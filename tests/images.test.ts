@@ -197,6 +197,29 @@ test("Kitty 图像数量有上限，拒绝外部介质和不支持的放置", { 
   }
 });
 
+test("Kitty 超长 APC 抛错后复位解析状态，后续写入仍正常", { timeout: 30000 }, async () => {
+  const responses: string[] = [];
+  const engine = await createBrowserEngine({
+    cols: 20,
+    rows: 8,
+    graphics: { kitty: true },
+    onData: (data) => responses.push(data),
+  });
+  try {
+    // 单条 APC 控制序列超过 8 MiB + 4096 上限：必须抛错，且不能把解析器留在 APC 模式。
+    const oversized = `${ESC}_Ga=t,f=24,s=1,v=1,i=200;${"A".repeat(8 * 1024 * 1024 + 4097)}`;
+    await assert.rejects(engine.write(oversized), /8 MiB/u);
+    // 若未复位，这次 write 会被当作仍在 APC 内吞掉，永远收不到 OK 响应。
+    await engine.write(apc(`a=q,f=100,i=201;${bitmap(255, 0, 0)}`));
+    assert.ok(
+      responses.some((data) => data.includes("i=201;OK")),
+      "抛错后解析器必须回到 text 模式"
+    );
+  } finally {
+    await engine.close();
+  }
+});
+
 test("Kitty 放置面积预算包含视口外格子，删除释放预算", { timeout: 30000 }, async () => {
   const responses: string[] = [];
   const engine = await createBrowserEngine({
@@ -518,6 +541,28 @@ test("Kitty 相对放置 P/Q/H/V 跟随父放置，非法与循环引用拒绝",
     assert.equal(responses.at(-1), apc("i=85,p=1;OK"), "子放置应成功");
     await engine.write(apc("a=p,i=84,p=1,P=85,Q=1,H=0,V=0,c=2,r=2,C=1"));
     assert.ok(responses.at(-1)?.includes("EINVAL:relative placement cycle"), "替换根为指向其子孙必须被拒绝");
+
+    // 缓冲区隔离：normal 里的父放置在 alternate 里不可引用。
+    await engine.write(`${ESC}[?1049h${ESC}[2J${ESC}[H`);
+    await engine.write(apc("a=p,i=85,p=2,P=84,Q=1,H=1,V=1,C=1"));
+    assert.ok(responses.at(-1)?.includes("ENOENT:parent placement not found"), "跨缓冲区引用必须被拒绝");
+    await engine.write(`${ESC}[?1049l`);
+
+    // 深度上限一致：用全新 id 建 100→101→102→103→104→105→106 的 6 层链（含根 7 个节点，恰在上限内）。
+    for (const imageId of [100, 101, 102, 103, 104, 105, 106, 107]) {
+      await engine.write(apc(`a=t,f=100,i=${imageId},q=2;${bitmap(0, 255, 0)}`));
+    }
+    await engine.write(apc("a=p,i=100,p=1,c=1,r=1,C=1"));
+    let parentId = 100;
+    for (const imageId of [101, 102, 103, 104, 105, 106]) {
+      await engine.write(apc(`a=p,i=${imageId},p=1,P=${parentId},Q=1,H=0,V=0,c=1,r=1,C=1`));
+      assert.equal(responses.at(-1), apc(`i=${imageId},p=1;OK`), `子放置 ${imageId} 应成功`);
+      parentId = imageId;
+    }
+    // 107/1 是独立的根。替换根 100/1 为指向 107/1 后，106 的链变成 8 个节点，必须被拒绝。
+    await engine.write(apc("a=p,i=107,p=1,c=1,r=1,C=1"));
+    await engine.write(apc("a=p,i=100,p=1,P=107,Q=1,H=0,V=0,c=1,r=1,C=1"));
+    assert.ok(responses.at(-1)?.includes("EINVAL:relative placement depth"), "替换父节点使下游链超限必须被拒绝");
   } finally {
     await engine.close();
   }

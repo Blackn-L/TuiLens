@@ -189,6 +189,7 @@ export function installKittyRuntime(diacritics: number[]): void {
         const parent = placements.find(
           (candidate) =>
             !candidate.virtual &&
+            candidate.buffer === placement.buffer &&
             candidate.id === current.relative?.imageId &&
             candidate.placementId === current.relative?.placementId
         );
@@ -292,8 +293,11 @@ export function installKittyRuntime(diacritics: number[]): void {
     const place = async (keys: Record<string, string>, id: number): Promise<void> => {
       const image = images.get(id);
       if (!image) throw new Error("ENOENT:image not found");
+      const buffer = terminal.buffer.active;
       const virtual = number(keys, "U", 0) === 1;
       const placementId = number(keys, "p", 0);
+      const replacing = (p: Placement): boolean =>
+        p.id === id && p.placementId === placementId && p.virtual === virtual;
       // 首版虚拟位置不读取 underline-color 私有 API，只支持一个无 placement-id 的虚拟矩形。
       if (virtual && placementId !== 0) throw new Error("ENOTSUP:virtual placement id");
       // 数值列/行定位（X/Y）仍不在本子集内；裁剪、z 层与相对放置按协议解析。
@@ -314,8 +318,15 @@ export function installKittyRuntime(diacritics: number[]): void {
               dx: signed(keys, "H", 0),
               dy: signed(keys, "V", 0),
             };
+      // 相对放置只在同一缓冲区内解析；normal/alternate 的行号体系互不相干。
       const findParent = (imageId: number, pid: number): Placement | undefined =>
-        placements.find((candidate) => !candidate.virtual && candidate.id === imageId && candidate.placementId === pid);
+        placements.find(
+          (candidate) =>
+            !candidate.virtual &&
+            candidate.buffer === buffer.type &&
+            candidate.id === imageId &&
+            candidate.placementId === pid
+        );
       // 相对放置要求父放置已存在；父链成环或超过深度上限时立即拒绝。
       if (relative) {
         // 替换自身 (i,p) 时 findParent 会命中即将被替换的旧放置；显式拒绝自引用。
@@ -334,6 +345,28 @@ export function installKittyRuntime(diacritics: number[]): void {
           if (!cursor.relative) break;
           cursor = findParent(cursor.relative.imageId, cursor.relative.placementId);
           if (!cursor) throw new Error("ENOENT:parent placement not found");
+        }
+        // 替换父节点会拉长所有引用它的子孙链；每条下游链叠加后也不得超限。
+        for (const descendant of placements) {
+          if (!descendant.relative || descendant.virtual || descendant.buffer !== buffer.type) continue;
+          if (replacing(descendant)) continue;
+          const walk = new Set<string>([`${descendant.id}:${descendant.placementId}`]);
+          let node: Placement | undefined = descendant;
+          while (node?.relative) {
+            const next = findParent(node.relative.imageId, node.relative.placementId);
+            if (!next) break;
+            const key = `${next.id}:${next.placementId}`;
+            if (walk.has(key)) break;
+            walk.add(key);
+            // 走到即将被替换的 (id, placementId) 时，接上新链的长度。
+            if (next.id === id && next.placementId === placementId) {
+              walk.delete(key);
+              // 与 place() 自身的 chain.size >= MAX 判定保持一致。
+              if (walk.size + chain.size >= MAX_RELATIVE_DEPTH) throw new Error("EINVAL:relative placement depth");
+              break;
+            }
+            node = next;
+          }
         }
       }
       // 源矩形按协议夹紧到图像范围内；原点越界或夹紧后为空视为非法。
@@ -354,8 +387,6 @@ export function installKittyRuntime(diacritics: number[]): void {
       const columns = number(keys, "c", Math.ceil((source?.width ?? image.bitmap.width) / cw));
       const rows = number(keys, "r", Math.ceil((source?.height ?? image.bitmap.height) / ch));
       if (!columns || !rows || columns > 500 || rows > 250) throw new Error("EINVAL:placement size");
-      const replacing = (p: Placement): boolean =>
-        p.id === id && p.placementId === placementId && p.virtual === virtual;
       const replaced = placements.filter(replacing);
       const replacedCells = replaced.reduce((total, p) => total + p.columns * p.rows, 0);
       // 图片像素缓存之外，放置元数据也有独立累计预算；视口之外的声明面积同样计入。
@@ -363,7 +394,6 @@ export function installKittyRuntime(diacritics: number[]): void {
       if (placementCells - replacedCells + columns * rows > MAX_PLACEMENT_CELLS)
         throw new Error("ENOSPC:placement cell limit");
       if (placements.length - replaced.length >= MAX_PLACEMENTS) throw new Error("ENOSPC:placement limit");
-      const buffer = terminal.buffer.active;
       const x = buffer.cursorX;
       const absoluteY = buffer.baseY + buffer.cursorY;
       const signatures = new Map<string, string>();
@@ -662,6 +692,9 @@ export function installKittyRuntime(diacritics: number[]): void {
               if (char !== "\x1b") sequence += char;
               if (sequence.length > MAX_PAYLOAD + 4096) {
                 pending = undefined;
+                // 抛错前复位解析状态，否则后续 write 会被当成仍在 APC 内而全部吞掉。
+                sequence = "";
+                mode = "text";
                 throw new Error("图片控制序列超过 8 MiB 上限");
               }
             }
