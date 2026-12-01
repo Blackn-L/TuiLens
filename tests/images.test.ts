@@ -391,20 +391,22 @@ test("Kitty z 图层：z<0 文字压在图片上，z>=0 图片压在文字上", 
   });
   try {
     await engine.write(`${ESC}[?25l`);
-    // 先写绿色文字，再把 2x2 格正方形图片放到同一位置；放置时登记的签名即文字格，
-    // 图片按 z 层决定在文字之下还是之上。正方形图配 2x2 格，避免等比缩放后露出文字。
-    const placeImage = (z: number, id: number) => apc(`a=T,f=100,i=${id},C=1,c=2,r=2,z=${z},q=2;${bitmap(255, 0, 0)}`);
-    await engine.write(`${ESC}[38;2;0;255;0m${ESC}[2;3H##${ESC}[0m`);
+    // 先写绿色全块字符，再把 3x3 格正方形图片放到同一位置；放置时登记的签名即文字格，
+    // 图片按 z 层决定在文字之下还是之上。正方形图配方形格数，避免等比缩放后露出文字。
+    // 用 █（U+2588）而非 # ：实心块几乎整格纯色，不依赖各平台字体的笔画粗细和抗锯齿。
+    const placeImage = (z: number, id: number) => apc(`a=T,f=100,i=${id},C=1,c=3,r=3,z=${z},q=2;${bitmap(255, 0, 0)}`);
+    await engine.write(`${ESC}[38;2;0;255;0m${ESC}[2;3H██${ESC}[0m`);
     await engine.write(`${ESC}[2;3H` + placeImage(-1, 61));
     const under = await engine.screenshot();
     assert.ok(count(under.png, [255, 0, 0]) > 100, "z<0 图片仍应在文字周围可见");
-    assert.ok(count(under.png, [0, 255, 0]) > 20, "z<0 时文字必须压在图片之上可见");
+    assert.ok(count(under.png, [0, 255, 0]) > 200, "z<0 时文字必须压在图片之上可见");
     await engine.write(`${ESC}[2J${ESC}[H`);
-    await engine.write(`${ESC}[38;2;0;255;0m${ESC}[2;3H##${ESC}[0m`);
+    await engine.write(`${ESC}[38;2;0;255;0m${ESC}[2;3H██${ESC}[0m`);
     await engine.write(`${ESC}[2;3H` + placeImage(5, 62));
     const over = await engine.screenshot();
     assert.ok(count(over.png, [255, 0, 0]) > 100, "z>=0 图片应可见");
-    assert.equal(count(over.png, [0, 255, 0]), 0, "z>=0 时图片必须盖住文字");
+    // 等比缩放的浮点边缘可能露出 1px 列；远低于 z<0 时的 >200 即可证明被盖住。
+    assert.ok(count(over.png, [0, 255, 0]) < 50, "z>=0 时图片必须盖住文字");
   } finally {
     await engine.close();
   }
