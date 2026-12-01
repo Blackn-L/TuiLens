@@ -202,12 +202,15 @@ async function runScenarioSingle(
             if (!comparison.pass) throw new TuiLensError("VISUAL_MISMATCH", "视觉比较超过允许差异", comparison);
           }
         }
+        let captured: Awaited<ReturnType<typeof captureStepDiff>>;
         if (baselineFrameId !== undefined) {
-          const diff = await captureStepDiff(manager, id, baselineFrameId, signal);
-          if (diff) record.diff = diff;
+          captured = await captureStepDiff(manager, id, baselineFrameId, signal);
+          if (captured?.diff) record.diff = captured.diff;
         }
-        // 以本步结束后的帧作为下一步基线；observe/wait 已返回帧时复用，避免多余整屏读取。
-        baselineFrameId = stepFrameId ?? record.diff?.targetFrameId ?? baselineFrameId;
+        // 以本步结束后的帧作为下一步基线。observe 成功即回传当前帧，无论是否有文本变化，
+        // 否则基线会停留在已被淘汰的旧帧上，后续步骤永久丢失 Diff。
+        // 优先用 diff 的 targetFrameId（与 observe 严格同一帧），其次步骤自身帧。
+        baselineFrameId = captured?.frameId ?? stepFrameId ?? baselineFrameId;
       } catch (error) {
         record.error = errorRecord(error);
         throw error;
@@ -268,15 +271,16 @@ async function captureStepDiff(
   id: string,
   fromFrameId: number,
   signal?: AbortSignal
-): Promise<StepDiff | undefined> {
+): Promise<{ diff?: StepDiff; frameId?: number } | undefined> {
   try {
     const observation = await manager.observe(
       id,
       { view: "diff", screenshot: false, fromFrameId },
       signal ? { signal } : {}
     );
+    const frameId = observation.snapshot.frameId;
     const diff = observation.diff;
-    if (!diff || diff.fallbackFull) return undefined;
+    if (!diff || diff.fallbackFull) return { frameId };
     const changedLines: SnapshotLineChange[] = [];
     let truncated = false;
     for (const line of diff.changedLines) {
@@ -293,17 +297,26 @@ async function captureStepDiff(
         after: after.slice(0, MAX_STEP_DIFF_LINE_CHARS),
       });
     }
-    if (!changedLines.length) return undefined;
-    // 区域只覆盖实际保留的行；截断后仍报完整区域会误导读者和按区域截图的 SDK 消费者。
+    if (!changedLines.length) return { frameId };
+    // 区域只覆盖实际保留的行，并夹紧在 diff.changedRegion 原本已合法裁剪的范围内：
+    // 缩窗 resize 后旧帧的 y 可能超出新视口，直接采用会产出越界区域。
     const rows = changedLines.map((line) => line.y);
-    const top = Math.min(...rows);
-    const bottom = Math.max(...rows) + 1;
+    let changedRegion = diff.changedRegion;
+    if (changedRegion) {
+      const limit = changedRegion.y + changedRegion.height;
+      const top = Math.min(Math.max(Math.min(...rows), changedRegion.y), limit);
+      const bottom = Math.max(Math.min(Math.max(...rows) + 1, limit), top);
+      changedRegion = { ...changedRegion, y: top, height: bottom - top };
+    }
     return {
-      baseFrameId: diff.baseFrameId,
-      targetFrameId: diff.targetFrameId,
-      changedLines,
-      ...(diff.changedRegion ? { changedRegion: { ...diff.changedRegion, y: top, height: bottom - top } } : {}),
-      ...(truncated ? { truncated: true } : {}),
+      frameId,
+      diff: {
+        baseFrameId: diff.baseFrameId,
+        targetFrameId: diff.targetFrameId,
+        changedLines,
+        ...(changedRegion ? { changedRegion } : {}),
+        ...(truncated ? { truncated: true } : {}),
+      },
     };
   } catch {
     return undefined;

@@ -251,6 +251,68 @@ test("scenario runner 按步骤捕获文本 Diff，并在 32 行 / 240 字符处
   }
 });
 
+test("缩窗 resize 后步骤 Diff 的 changedRegion 不越界，且后续步骤不再丢失 Diff", { timeout: 60000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-scenario-shrink-"));
+  const script = join(directory, "shrink.js");
+  await writeFile(
+    script,
+    [
+      "if (process.stdin.isTTY) process.stdin.setRawMode(true);",
+      "process.stdin.setEncoding('utf8');",
+      "let round = 0;",
+      "process.stdin.on('data', (chunk) => {",
+      "  for (const key of chunk) {",
+      "    if (key === 'q') { process.exit(0); return; }",
+      "    if (key !== 'x') continue;",
+      "    round += 1;",
+      "    const lines = [];",
+      "    for (let i = 0; i < 25; i += 1) lines.push(`r${round} line ${i}`);",
+      "    process.stdout.write('\\x1b[2J\\x1b[H' + lines.join('\\r\\n') + '\\r\\n');",
+      "  }",
+      "});",
+      "process.stdout.write('READY\\r\\n');",
+    ].join("\n")
+  );
+  const manager = new SessionManager({ artifactDir: directory });
+  try {
+    const result = await runScenario(
+      manager,
+      {
+        version: 1,
+        launch: { command: process.execPath, args: [script], cols: 40, rows: 30 },
+        steps: [
+          { type: "wait", name: "ready", conditions: [{ kind: "text", text: "READY" }] },
+          { type: "input", name: "flood", action: { type: "text", text: "x" } },
+          { type: "wait", name: "settled", conditions: [{ kind: "text", text: "r1 line 24" }] },
+          // 缩窗：30 行 → 10 行，旧帧第 10-29 行的 y 在新视口已不存在。
+          { type: "resize", name: "shrink", cols: 40, rows: 10 },
+          { type: "input", name: "flood again", action: { type: "text", text: "x" } },
+          // 缩窗后 25 行只保留末尾 10 行；等待一定在视口内的最后一行。
+          { type: "wait", name: "settled again", conditions: [{ kind: "text", text: "r2 line 24" }] },
+        ],
+      },
+      directory
+    );
+    assert.ok(!("matrix" in result));
+    const [, , settled, shrink, floodAgain, settledAgain] = (result as ScenarioResult).steps;
+    assert.ok(settled && shrink && floodAgain && settledAgain);
+    assert.ok(settled.diff, "缩窗前的 flood 应有 diff");
+    // 缩窗步骤：若有 diff，changedRegion 必须完全落在新视口 10 行内。
+    for (const step of [shrink, floodAgain, settledAgain]) {
+      if (!step.diff?.changedRegion) continue;
+      const { y, height } = step.diff.changedRegion;
+      assert.ok(y >= 0 && y + height <= 10, `步骤 ${step.name} 的 changedRegion 越界: y=${y} height=${height}`);
+    }
+    // 基线不能卡死在缩窗前被淘汰的旧帧上：缩窗后的 flood 必须仍能产出 diff。
+    assert.ok(settledAgain.diff, "缩窗后后续步骤仍应有 diff");
+    assert.ok(settledAgain.diff.changedLines.some((line) => line.after.includes("r2 line")));
+    if (shrink.diff) assert.ok(settledAgain.diff.baseFrameId >= shrink.diff.targetFrameId);
+  } finally {
+    await manager.closeAll();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("HTML 报告按单图和总预算降级图片，不使报告失败", { timeout: 30000 }, async () => {
   const directory = await mkdtemp(join(tmpdir(), "tuilens-html-budget-"));
   try {
@@ -398,6 +460,56 @@ test("perf HTML 报告包含指标、SVG 图表、RSS 时间线和基线回归",
     assert.match(report.html, /Baseline comparison/u);
     assert.match(report.html, /regression/u);
     assert.match(report.html, /data-tab="perf-run-1"/u);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("离线 JSON 的数值/状态字段被转义，恶意值不能注入 HTML", { timeout: 30000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-html-xss-"));
+  const payload = "<img src=x onerror=alert(1)>";
+  try {
+    // 模拟 tuilens report 读入被篡改的 JSON：本应为数值的字段被换成字符串。
+    const perf = JSON.parse(JSON.stringify(perfResult(directory))) as Record<string, unknown>;
+    const metric = (perf.metrics as Record<string, unknown>[])[0]!;
+    metric.samples = payload;
+    metric.elapsedMs = { p50: payload, p95: "1<script>", p99: Number.NaN, max: {} };
+    const tree = perf.processTree as Record<string, unknown>;
+    tree.intervalMs = payload;
+    const run = (perf.rounds as Record<string, unknown>[])[0]!;
+    const roundMetric = (run.metrics as Record<string, unknown>[])[0]!;
+    roundMetric.elapsedMs = { p50: payload, p95: payload };
+    perf.comparisons = [
+      {
+        phase: "p",
+        name: "n",
+        baselineP50: payload,
+        currentP50: payload,
+        baselineP95: payload,
+        currentP95: payload,
+        changeRatio: payload,
+        regression: true,
+      },
+    ];
+    perf.regressions = ["p/n: regression"];
+    const perfReport = await renderPerfHtmlReport(perf as unknown as PerfResult, {
+      generatedAt: "2026-01-01T00:00:00.000Z",
+    });
+    assert.doesNotMatch(perfReport.html, /<img src=x onerror/u);
+    // 报告自身含合法的内联 <script>；只断言恶意载荷以转义形式出现、且不存在未转义的注入。
+    assert.doesNotMatch(perfReport.html, /1<script>/u);
+    assert.match(perfReport.html, /&lt;img src=x onerror=alert\(1\)&gt;/u, "恶意值应被转义显示");
+    assert.match(perfReport.html, /1&lt;script&gt;/u);
+    assert.match(perfReport.html, /—/u, "非有限数值显示为占位符");
+    assert.doesNotMatch(perfReport.html, /NaN/u);
+
+    const scenario = {
+      pass: false,
+      reportPath: join(directory, "scenario.json"),
+      steps: [{ index: payload, type: "step", elapsedMs: 0, error: { code: "X" } }],
+    };
+    const scenarioReport = await renderScenarioHtmlReport(scenario as unknown as ScenarioResult);
+    assert.doesNotMatch(scenarioReport.html, /<img src=x onerror/u);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
