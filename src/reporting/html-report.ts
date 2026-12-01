@@ -306,7 +306,7 @@ async function scenarioRunSection(
       `<li class="timeline-item ${failed ? "fail" : "pass"}">
         <div class="timeline-dot"></div>
         <div class="timeline-content">
-          <div class="row-between"><strong>${step.index + 1}. ${escapeHtml(step.type)}${step.name ? ` · ${escapeHtml(step.name)}` : ""}</strong><span class="badge ${failed ? "bad" : "good"}">${failed ? "failed" : "passed"}</span></div>
+<div class="row-between"><strong>${escapeHtml(numberText(safeNumber(step.index) + 1))}. ${escapeHtml(step.type)}${step.name ? ` · ${escapeHtml(step.name)}` : ""}</strong><span class="badge ${failed ? "bad" : "good"}">${failed ? "failed" : "passed"}</span></div>
           ${step.detail ? `<div class="step-detail">${escapeHtml(step.detail)}</div>` : ""}
           <div class="muted">${formatDuration(step.elapsedMs)}</div>
           ${step.error === undefined ? "" : `<pre class="error">${escapeHtml(boundedJson(step.error, 6000))}</pre>`}
@@ -359,7 +359,7 @@ function perfRunSection(run: PerfMatrixRun, index: number): string {
   }
   const first = run.metrics[0];
   const startup = run.rounds.length
-    ? run.rounds.reduce((sum, round) => sum + round.startupMs, 0) / run.rounds.length
+    ? run.rounds.reduce((sum, round) => sum + safeNumber(round.startupMs), 0) / run.rounds.length
     : 0;
   return `<section class="card run-section">
     <div class="row-between"><h2>${escapeHtml(run.environment.terminalProfile ?? `Run ${index + 1}`)}</h2><span class="badge ${run.pass ? "good" : "bad"}">${run.pass ? "passed" : "failed"}</span></div>
@@ -370,11 +370,11 @@ function perfRunSection(run: PerfMatrixRun, index: number): string {
       ["Report", run.reportPath],
     ])}
     ${summaryCards([
-      ["p50", first ? `${first.elapsedMs.p50} ms` : "n/a", "neutral"],
-      ["p95", first ? `${first.elapsedMs.p95} ms` : "n/a", "neutral"],
-      ["p99", first ? `${first.elapsedMs.p99} ms` : "n/a", "neutral"],
+      ["p50", first ? `${numberText(first.elapsedMs.p50)} ms` : "n/a", "neutral"],
+      ["p95", first ? `${numberText(first.elapsedMs.p95)} ms` : "n/a", "neutral"],
+      ["p99", first ? `${numberText(first.elapsedMs.p99)} ms` : "n/a", "neutral"],
       ["Stability", first?.stability.verdict ?? "n/a", first?.stability.verdict === "stable" ? "good" : "warn"],
-      ["Startup", `${round(startup, 1)} ms`, "neutral"],
+      ["Startup", `${numberText(startup, 1)} ms`, "neutral"],
       ["Peak RSS", formatBytes(run.processTree.peakRssBytes), "neutral"],
       ["Peak root RSS", formatBytes(run.processTree.peakRootRssBytes), "neutral"],
     ])}
@@ -384,7 +384,7 @@ function perfRunSection(run: PerfMatrixRun, index: number): string {
     <p class="muted">SVG bars show p50; the thin overlay marks p95. Startup card is the average across measured rounds.</p>
     <h3>RSS timeline</h3>
     ${rssTimelineChart(run.processTree.timeline ?? [])}
-    <p class="muted">Sampling interval ${run.processTree.intervalMs} ms; peaks are lower bounds. Timeline is capped at 512 points.</p>
+<p class="muted">Sampling interval ${escapeHtml(numberText(run.processTree.intervalMs))} ms; peaks are lower bounds. Timeline is capped at 512 points.</p>
     ${run.comparisons.length ? `<h3>Baseline comparison</h3>${comparisonTable(run.comparisons)}` : ""}
     ${run.regressions.length ? `<div class="warning"><strong>Regressions</strong><ul>${run.regressions.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul></div>` : ""}
     ${run.errors.length ? `<details class="error-details"><summary>${run.errors.length} round error(s)</summary><pre class="error">${escapeHtml(boundedJson(run.errors, 8000))}</pre></details>` : ""}
@@ -439,7 +439,7 @@ function perfMatrixTable(result: PerfMatrixResult, successes: PerfResult[]): str
     const values = profiles.map((profile) => {
       const value = row.values.find((item) => item.profile === profile);
       return value
-        ? `<td>${value.p50} / ${value.p95} ms <span class="badge ${value.stability === "stable" ? "good" : "warn"}">${value.stability}</span></td>`
+        ? `<td>${escapeHtml(numberText(value.p50))} / ${escapeHtml(numberText(value.p95))} ms <span class="badge ${value.stability === "stable" ? "good" : "warn"}">${escapeHtml(value.stability)}</span></td>`
         : "<td>—</td>";
     });
     return `<tr><td>${escapeHtml(row.phase)}</td><td>${escapeHtml(row.name)}</td>${values.join("")}</tr>`;
@@ -452,7 +452,7 @@ function perfMetricsTable(metrics: MetricSummary[]): string {
   return `<div class="table-wrap"><table><thead><tr><th>Phase</th><th>Metric</th><th>Samples</th><th>p50</th><th>p95</th><th>p99</th><th>Max</th></tr></thead><tbody>${metrics
     .map(
       (metric) =>
-        `<tr><td>${escapeHtml(metric.phase)}</td><td>${escapeHtml(metric.name)}</td><td>${metric.samples}</td><td>${metric.elapsedMs.p50} ms</td><td>${metric.elapsedMs.p95} ms</td><td>${metric.elapsedMs.p99} ms</td><td>${metric.elapsedMs.max} ms</td></tr>`
+        `<tr><td>${escapeHtml(metric.phase)}</td><td>${escapeHtml(metric.name)}</td><td>${escapeHtml(numberText(metric.samples))}</td><td>${escapeHtml(numberText(metric.elapsedMs.p50))} ms</td><td>${escapeHtml(numberText(metric.elapsedMs.p95))} ms</td><td>${escapeHtml(numberText(metric.elapsedMs.p99))} ms</td><td>${escapeHtml(numberText(metric.elapsedMs.max))} ms</td></tr>`
     )
     .join("")}</tbody></table></div>`;
 }
@@ -461,7 +461,7 @@ function comparisonTable(comparisons: PerfResult["comparisons"]): string {
   return `<div class="table-wrap"><table><thead><tr><th>Phase</th><th>Metric</th><th>Baseline p50</th><th>Current p50</th><th>Change</th><th>Status</th></tr></thead><tbody>${comparisons
     .map(
       (item) =>
-        `<tr class="${item.regression ? "regression" : ""}"><td>${escapeHtml(item.phase)}</td><td>${escapeHtml(item.name)}</td><td>${item.baselineP50} ms</td><td>${item.currentP50} ms</td><td>${round(item.changeRatio * 100, 1)}%</td><td><span class="badge ${item.regression ? "bad" : "good"}">${item.regression ? "regression" : "ok"}</span></td></tr>`
+        `<tr class="${item.regression ? "regression" : ""}"><td>${escapeHtml(item.phase)}</td><td>${escapeHtml(item.name)}</td><td>${escapeHtml(numberText(item.baselineP50))} ms</td><td>${escapeHtml(numberText(item.currentP50))} ms</td><td>${escapeHtml(numberText(safeNumber(item.changeRatio) * 100, 1))}%</td><td><span class="badge ${item.regression ? "bad" : "good"}">${item.regression ? "regression" : "ok"}</span></td></tr>`
     )
     .join("")}</tbody></table></div>`;
 }
@@ -474,11 +474,14 @@ function metricBarChart(metrics: MetricSummary[]): string {
   const labelWidth = 235;
   const chartWidth = 590;
   const height = visible.length * rowHeight + 28;
-  const max = Math.max(1, ...visible.flatMap((metric) => [metric.elapsedMs.p50, metric.elapsedMs.p95]));
+  const samples = visible.flatMap((metric) => [safeNumber(metric.elapsedMs.p50), safeNumber(metric.elapsedMs.p95)]);
+  const max = Math.max(1, ...samples.filter((value) => !Number.isNaN(value)));
   const bars = visible.map((metric, index) => {
     const y = index * rowHeight + 12;
-    const p50Width = (metric.elapsedMs.p50 / max) * chartWidth;
-    const p95X = (metric.elapsedMs.p95 / max) * chartWidth;
+    const p50 = safeNumber(metric.elapsedMs.p50);
+    const p95 = safeNumber(metric.elapsedMs.p95);
+    const p50Width = ((Number.isNaN(p50) ? 0 : p50) / max) * chartWidth;
+    const p95X = ((Number.isNaN(p95) ? 0 : p95) / max) * chartWidth;
     return `<g><title>${escapeHtml(`${metric.phase}/${metric.name}: p50 ${metric.elapsedMs.p50} ms, p95 ${metric.elapsedMs.p95} ms`)}</title><text x="0" y="${y + 13}" class="chart-label">${escapeHtml(truncate(`${metric.phase}/${metric.name}`, 30))}</text><rect x="${labelWidth}" y="${y}" width="${Math.max(1, p50Width)}" height="18" rx="3" class="chart-bar"></rect><line x1="${labelWidth + p95X}" y1="${y - 2}" x2="${labelWidth + p95X}" y2="${y + 20}" class="chart-p95"></line></g>`;
   });
   return `<div class="chart-wrap"><svg viewBox="0 0 ${width} ${height}" role="img" aria-label="Latency by metric">${bars.join("")}</svg></div>`;
@@ -671,6 +674,19 @@ function formatDuration(ms: number): string {
 function round(value: number, digits: number): number {
   const factor = 10 ** digits;
   return Math.round(value * factor) / factor;
+}
+
+/**
+ * 离线 JSON 里的数值字段未经运行时校验；非有限数值一律显示为 "—"，
+ * 避免字符串/对象被插值进 HTML 或参与算术后产出 NaN。
+ */
+function safeNumber(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : Number.NaN;
+}
+
+function numberText(value: unknown, digits = 0): string {
+  const number = safeNumber(value);
+  return Number.isNaN(number) ? "—" : round(number, digits).toString();
 }
 
 function truncate(value: string, max: number): string {
