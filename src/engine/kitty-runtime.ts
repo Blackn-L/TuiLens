@@ -65,9 +65,9 @@ export function installKittyRuntime(diacritics: number[]): void {
     const canvas = document.createElement("canvas");
     canvas.className = "tuilens-kitty-layer";
     Object.assign(canvas.style, { position: "absolute", left: "0", top: "0", pointerEvents: "none", zIndex: "20" });
-    // 负 z 层必须压在终端文字之下。DOM 渲染器的 .xterm-rows 是 static 且 z-index:auto，
-    // 而绝对定位元素默认画在 static 内容之上；只有负 z-index 才能落到文字之下。
-    // .xterm-screen 开启 isolation 把负 z-index 限制在屏幕容器内，不会穿到页面背景之下。
+    // 负 z 层必须压在终端文字之下。不依赖 z-index 推理：把底层画布作为 .xterm-screen 的
+    // 前置兄弟节点（同在 position:relative 的 .xterm 内，left/top 与 screen 对齐），
+    // 它整体在 screen 子树之前绘制，自然落在所有文字/选区/辅助层之下，且无需改动 xterm 任何样式。
     const underlay = document.createElement("canvas");
     underlay.className = "tuilens-kitty-underlay";
     Object.assign(underlay.style, {
@@ -75,13 +75,10 @@ export function installKittyRuntime(diacritics: number[]): void {
       left: "0",
       top: "0",
       pointerEvents: "none",
-      zIndex: "-1",
     });
     const screen = terminal.element?.querySelector<HTMLElement>(".xterm-screen");
     if (!screen) throw new Error("终端画布尚未创建");
-    const previousIsolation = screen.style.isolation;
-    screen.style.isolation = "isolate";
-    screen.prepend(underlay);
+    screen.before(underlay);
     screen.append(canvas);
     const context = canvas.getContext("2d");
     const underlayContext = underlay.getContext("2d");
@@ -674,7 +671,6 @@ export function installKittyRuntime(diacritics: number[]): void {
         clear();
         canvas.remove();
         underlay.remove();
-        screen.style.isolation = previousIsolation;
       },
     };
   };
