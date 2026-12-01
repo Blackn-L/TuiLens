@@ -33,8 +33,14 @@ const MAX_LINK_URI_CHARS = 2048;
 const MAX_LINK_ID_CHARS = 128;
 /** 跟踪中的链接区间上限；按 FIFO 淘汰，避免长会话无限增长。 */
 const MAX_TRACKED_LINKS = 2048;
+/** 单个链接可记录的最大单元格数；超出部分不纳入 span。 */
+const MAX_LINK_CELLS = 4096;
+/** 所有跟踪中 span 的单元格总数预算；超限按 FIFO 淘汰最旧 span。 */
+const MAX_TRACKED_LINK_CELLS = 65536;
 /** 单个链接可跨越的最大行数；超出部分不纳入 span，防止异常跨度拖慢快照。 */
 const MAX_LINK_LINES = 256;
+/** 单次 snapshot() 收集链接时最多访问的单元格总数，防止大量 span 同步空转。 */
+const MAX_LINK_COLLECT_CELLS = 262144;
 /** 单个剪贴板槽解码后的字节上限（256 KiB）。 */
 export const MAX_CLIPBOARD_BYTES = 256 * 1024;
 /** 同时保留的剪贴板 selection 数上限。 */
@@ -239,6 +245,8 @@ export class HeadlessTerminalCore {
   };
   private activeLink: ActiveLink | undefined;
   private readonly linkSpans: LinkSpan[] = [];
+  /** linkSpans 中记录的单元格总数，用于 MAX_TRACKED_LINK_CELLS 预算。 */
+  private trackedLinkCells = 0;
 
   constructor(private readonly options: HeadlessCoreOptions) {
     this.profile = options.profile ?? defaultTerminalProfile();
@@ -512,6 +520,7 @@ export class HeadlessTerminalCore {
       this.terminal.buffer.onBufferChange(() => {
         this.activeLink = undefined;
         this.linkSpans.length = 0;
+        this.trackedLinkCells = 0;
       })
     );
   }
@@ -522,7 +531,14 @@ export class HeadlessTerminalCore {
     if (!active) return;
     this.activeLink = undefined;
     const span = this.buildLinkSpan(active, endLine, endCol);
+    // 没有任何可见非空白字符的 span 永远不会产出链接，却会占用预算并拖慢每次 snapshot。
+    if (!span.cells.some((text) => text.trim())) return;
     if (this.linkSpans.length >= MAX_TRACKED_LINKS) this.linkSpans.shift();
+    this.trackedLinkCells += span.cells.length;
+    while (this.linkSpans.length && this.trackedLinkCells > MAX_TRACKED_LINK_CELLS) {
+      const evicted = this.linkSpans.shift();
+      if (evicted) this.trackedLinkCells -= evicted.cells.length;
+    }
     this.linkSpans.push(span);
   }
 
@@ -538,6 +554,7 @@ export class HeadlessTerminalCore {
     // 否则 100 列终端上跨 20 行的链接就会被截断。
     while (line < endLine || (line === endLine && column < endCol)) {
       if (line - active.startLine >= MAX_LINK_LINES) break;
+      if (cells.length >= MAX_LINK_CELLS) break;
       const row = buffer.getLine(line);
       const cell = row?.getCell(column, reusableCell);
       const width = cell?.getWidth() ?? 1;
@@ -572,18 +589,22 @@ export class HeadlessTerminalCore {
     let spans: LinkSpan[] = this.linkSpans;
     if (this.activeLink) {
       const cursor = this.terminal.buffer.active;
-      spans = [...this.linkSpans, this.buildLinkSpan(this.activeLink, cursor.baseY + cursor.cursorY, cursor.cursorX)];
+      const active = this.buildLinkSpan(this.activeLink, cursor.baseY + cursor.cursorY, cursor.cursorX);
+      if (active.cells.some((text) => text.trim())) spans = [...this.linkSpans, active];
     }
     const buffer = this.terminal.buffer.active;
     const reusableCell = buffer.getNullCell();
     const viewportTop = buffer.viewportY;
     const links: TerminalLink[] = [];
+    let visited = 0;
     for (const span of spans) {
       if (links.length >= MAX_SNAPSHOT_LINKS) break;
       if (span.buffer !== buffer.type) continue;
       if (span.endLine < viewportTop) continue;
       const viewportBottom = viewportTop + this.terminal.rows;
       if (span.startLine >= viewportBottom) continue;
+      // 总访问守卫：即使大量 span 同时在视口内，也不能让单次 snapshot 空转数百万格。
+      if (visited >= MAX_LINK_COLLECT_CELLS) break;
       let line = span.startLine;
       let column = span.startCol;
       let index = 0;
@@ -592,8 +613,9 @@ export class HeadlessTerminalCore {
         if (!run) return;
         // 链接内部匹配区间内的空格属于链接文本；只在行尾/离开链接/被覆写时结算，
         // 并去掉首尾多余空白、同步修正 region 起点与宽度。
-        const leading = run.text.length - run.text.trimStart().length;
-        const text = run.text.trim();
+        // 只修剪 ASCII 空格（宽度恒为 1）；全角空格等宽字符属于链接文本，不能按字符数扣宽度。
+        const leading = run.text.length - run.text.replace(/^ +/u, "").length;
+        const text = run.text.replace(/^ +/u, "").replace(/ +$/u, "");
         if (!text) {
           run = undefined;
           return;
@@ -612,8 +634,10 @@ export class HeadlessTerminalCore {
       while (
         (line < span.endLine || (line === span.endLine && column < span.endCol)) &&
         index < span.cells.length &&
-        line - span.startLine < MAX_LINK_LINES
+        line - span.startLine < MAX_LINK_LINES &&
+        visited < MAX_LINK_COLLECT_CELLS
       ) {
+        visited += 1;
         const y = line - viewportTop;
         const row = buffer.getLine(line);
         const cell = row?.getCell(column, reusableCell);
@@ -682,16 +706,14 @@ export class HeadlessTerminalCore {
       this.clipboardMetrics.clipboardRejected += 1;
       return;
     }
-    const truncated = Buffer.byteLength(decoded, "utf8") > MAX_CLIPBOARD_BYTES;
-    const content = truncated ? Buffer.from(decoded).subarray(0, MAX_CLIPBOARD_BYTES).toString("utf8") : decoded;
+    // decodeClipboardPayload 已保证解码结果不超过上限，超限写入在上方被整体拒绝。
     if (this.clipboard.has(selection)) this.clipboard.delete(selection);
     else if (this.clipboard.size >= MAX_CLIPBOARD_SELECTIONS)
       this.clipboard.delete(this.clipboard.keys().next().value!);
     this.clipboard.set(selection, {
-      content,
+      content: decoded,
       selection,
       updatedAt: new Date().toISOString(),
-      ...(truncated ? { truncated: true } : {}),
     });
     this.clipboardMetrics.clipboardWrites += 1;
   }
@@ -715,7 +737,7 @@ export class HeadlessTerminalCore {
     }
     const bytes = Buffer.from(text, "utf8");
     const truncated = bytes.length > MAX_CLIPBOARD_BYTES;
-    const content = truncated ? bytes.subarray(0, MAX_CLIPBOARD_BYTES).toString("utf8") : text;
+    const content = truncated ? truncateUtf8(bytes, MAX_CLIPBOARD_BYTES) : text;
     if (this.clipboard.has(key)) this.clipboard.delete(key);
     else if (this.clipboard.size >= MAX_CLIPBOARD_SELECTIONS)
       this.clipboard.delete(this.clipboard.keys().next().value!);
@@ -1032,6 +1054,8 @@ function decodeClipboardPayload(payload: string): string | undefined {
   if (!payload) return undefined;
   const normalized = payload.replace(/=+$/u, "").replace(/[\r\n]/gu, "");
   if (!/^[A-Za-z0-9+/]*$/u.test(normalized)) return undefined;
+  // 合法 Base64 去掉 padding 后长度不可能余 1；这种输入无法由编码器产生，直接拒绝。
+  if (normalized.length % 4 === 1) return undefined;
   // Base64 每 4 个字符解码 3 字节；先按去掉 padding 的编码长度做上限预检，
   // 避免为超大输入分配解码缓冲，同时不把恰好到达上限的合法写入误判为超限。
   if (Math.floor((normalized.length * 3) / 4) > MAX_CLIPBOARD_BYTES) return undefined;
@@ -1039,4 +1063,12 @@ function decodeClipboardPayload(payload: string): string | undefined {
   if (buffer.length > MAX_CLIPBOARD_BYTES) return undefined;
   if (buffer.length === 0 && normalized.length > 0) return undefined;
   return buffer.toString("utf8");
+}
+
+/** 按字节上限截断 UTF-8，并回退到完整字符边界，避免留下半截多字节序列。 */
+function truncateUtf8(bytes: Buffer, limit: number): string {
+  let end = Math.min(limit, bytes.length);
+  // 续字节形如 10xxxxxx；若 end 落在字符中间，向前回退到该字符首字节之前。
+  while (end > 0 && (bytes[end]! & 0xc0) === 0x80) end -= 1;
+  return bytes.subarray(0, end).toString("utf8");
 }

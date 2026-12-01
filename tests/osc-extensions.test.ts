@@ -145,6 +145,66 @@ test("OSC 8 含空格的链接文本保持为一条完整链接", async () => {
   });
 });
 
+test("OSC 8 全角空格属于链接文本，裁剪只针对 ASCII 空格", async () => {
+  await withCore({ cols: 40, rows: 5 }, async (core) => {
+    // U+3000 宽度为 2；不能被 trim 掉，也不能按 1 格扣减宽度。
+    await core.write("\x1b[2J\x1b[H\x1b]8;;https://example.com/ideo\x07A\u3000B\x1b]8;;\x07");
+    const links = core.snapshot(1).links ?? [];
+    assert.equal(links.length, 1);
+    assert.equal(links[0]?.text, "A\u3000B");
+    assert.equal(links[0]?.region.x, 0);
+    assert.equal(links[0]?.region.width, 4, "A(1) + U+3000(2) + B(1)");
+  });
+});
+
+test("OSC 52 Base64 长度余 1 被拒绝，UTF-8 截断落在字符边界", async () => {
+  await withCore({ clipboard: "write-only" }, async (core) => {
+    // "A" 编码为 QQ==，去掉 padding 是 QQ（余 2）；"AB" → Qui（余 3）；余 1 无法由编码器产生。
+    await core.write("\x1b]52;c;Q\x07");
+    assert.equal(core.clipboardState("c").content, "", "余 1 的 Base64 必须被拒绝");
+    // 直接写入超过 256 KiB 的多字节文本：截断后不得留下半截 UTF-8 序列。
+    const huge = "中".repeat(MAX_CLIPBOARD_BYTES / 3 + 100);
+    const state = core.setClipboardState(huge);
+    assert.equal(state.truncated, true);
+    const bytes = Buffer.from(state.content, "utf8");
+    assert.ok(bytes.length <= MAX_CLIPBOARD_BYTES);
+    assert.equal(state.content.endsWith("中"), true, "应在完整字符边界截断");
+    assert.equal(state.content.includes("\uFFFD"), false, "不得出现替换字符");
+  });
+});
+
+test("OSC 8 全空白跨度被丢弃，单元格总量受预算约束", async () => {
+  await withCore({ cols: 500, rows: 250 }, async (core) => {
+    // 攻击形态：在 (1,1) 开链接、跳到 (250,500) 再关闭，跨度 12.5 万格但无任何可见文本。
+    // 重复 2048 次若全部记录会堆积 2.56 亿元素；全空白 span 必须在 finalize 时丢弃。
+    for (let round = 0; round < 2048; round += 1) {
+      await core.write("\x1b[1;1H\x1b]8;;https://example.com/blank\x07\x1b[250;500H\x1b]8;;\x07");
+    }
+    const started = performance.now();
+    const snapshot = core.snapshot(1);
+    const elapsed = performance.now() - started;
+    assert.equal(snapshot.links, undefined, "全空白跨度不得产出链接");
+    assert.ok(elapsed < 2000, `snapshot 不应空转，实际 ${elapsed.toFixed(0)} ms`);
+    // 有文本的链接仍正常工作，预算淘汰只针对 FIFO 旧 span。
+    await core.write("\x1b[2J\x1b[H" + link("https://example.com/after", "AFTER"));
+    assert.equal(core.snapshot(2).links?.[0]?.text, "AFTER");
+  });
+});
+
+test("OSC 8 单个 span 的单元格数受 MAX_LINK_CELLS 约束", async () => {
+  await withCore({ cols: 200, rows: 50 }, async (core) => {
+    // 200 列 × 30 行 = 6000 格，超过单 span 4096 上限；span 应在 4096 格附近截断而非无限记录。
+    await core.write("\x1b[2J\x1b[H\x1b]8;;https://example.com/huge\x07");
+    for (let row = 0; row < 30; row += 1) await core.write("x".repeat(200));
+    await core.write("\x1b]8;;\x07");
+    const links = core.snapshot(1).links ?? [];
+    assert.ok(links.length >= 20, "至少前 20 行仍在 span 内");
+    assert.ok(links.length < 30, "span 应在 4096 格处截断，不覆盖全部 30 行");
+    // 截断处之后的行不再属于链接，不会把剩余 1900 格也空转出来。
+    assert.ok(links.at(-1)!.region.y < 21);
+  });
+});
+
 test("OSC 8 超过 300 字符的跨行链接按行守卫，不被 256 字符截断", async () => {
   await withCore({ cols: 20, rows: 30 }, async (core) => {
     // 20 列 × 20 行 = 400 格，远超 MAX_LINK_LINES 按单元格误判时的 256 格上限。
