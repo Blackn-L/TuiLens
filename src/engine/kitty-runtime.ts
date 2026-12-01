@@ -318,6 +318,9 @@ export function installKittyRuntime(diacritics: number[]): void {
         placements.find((candidate) => !candidate.virtual && candidate.id === imageId && candidate.placementId === pid);
       // 相对放置要求父放置已存在；父链成环或超过深度上限时立即拒绝。
       if (relative) {
+        // 替换自身 (i,p) 时 findParent 会命中即将被替换的旧放置；显式拒绝自引用。
+        if (relative.imageId === id && relative.placementId === placementId)
+          throw new Error("EINVAL:relative placement cycle");
         const parent = findParent(relative.imageId, relative.placementId);
         if (!parent) throw new Error("ENOENT:parent placement not found");
         const chain = new Set<string>([`${id}:${placementId}`]);

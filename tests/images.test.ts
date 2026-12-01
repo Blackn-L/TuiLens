@@ -499,6 +499,9 @@ test("Kitty 相对放置 P/Q/H/V 跟随父放置，非法与循环引用拒绝",
     assert.equal(responses.at(-1), apc("i=83,p=1;OK"));
     await engine.write(apc("a=p,i=82,p=1,P=83,Q=1,H=1,V=1,C=1"));
     assert.ok(responses.at(-1)?.includes("EINVAL:relative placement cycle"), "循环引用必须被拒绝");
+    // 自引用替换：已有 81/1 时，用 i=81,p=1,P=81,Q=1 替换自身必须被拒绝，不能写入自环。
+    await engine.write(apc("a=p,i=81,p=1,P=81,Q=1,H=1,V=1,C=1"));
+    assert.ok(responses.at(-1)?.includes("EINVAL:relative placement cycle"), "自引用替换必须被拒绝");
   } finally {
     await engine.close();
   }
