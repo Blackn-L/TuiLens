@@ -255,6 +255,47 @@ process.stdin.resume();
   }
 });
 
+test("expectLink/expectClipboard 在 timeoutMs=0 时至少检查一次，带 g 标志的正则可重复匹配", {
+  timeout: 60_000,
+}, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-harness-zero-timeout-"));
+  const linkFixture = [
+    "-e",
+    String.raw`
+process.stdin.setRawMode(true);
+process.stdout.write("\x1b[2J\x1b[H\x1b]8;;https://example.com/a\x07Alpha\x1b]8;;\x07\r\n");
+process.stdout.write("\x1b]52;c;" + Buffer.from("ready-now").toString("base64") + "\x07");
+process.stdin.resume();
+`,
+  ];
+  try {
+    await withTerminal(
+      { command: process.execPath, args: linkFixture, cols: 40, rows: 8, clipboard: "write-only" },
+      async (app) => {
+        // 等内容到位后，timeoutMs=0 的断言必须仍然观察到已存在的链接/剪贴板。
+        await app.expectLink("https://example.com/a", { timeoutMs: 5000 });
+        await app.expectClipboard("ready-now", { timeoutMs: 5000 });
+        assert.equal((await app.expectLink("https://example.com/a", { timeoutMs: 0 })).text, "Alpha");
+        assert.equal((await app.expectClipboard(/^ready-now$/u, { timeoutMs: 0 })).content, "ready-now");
+        // 带 g 标志的正则在多次调用间不得因 lastIndex 推进而漏匹配。
+        const globalPattern = /ready-now/gu;
+        assert.equal((await app.expectClipboard(globalPattern)).content, "ready-now");
+        assert.equal((await app.expectClipboard(globalPattern)).content, "ready-now");
+        assert.equal((await app.expectClipboard(globalPattern)).content, "ready-now");
+        const stickyPattern = /Alpha/uy;
+        assert.equal((await app.expectLink(stickyPattern)).text, "Alpha");
+        assert.equal((await app.expectLink(stickyPattern)).text, "Alpha");
+        // ExpectLinkOptions 不再暴露未实现的 style 字段（类型层约束，运行时传了也不生效）。
+        const link = await app.expectLink("Alpha");
+        assert.equal(link.uri, "https://example.com/a");
+      },
+      { artifactDir: directory }
+    );
+  } finally {
+    await rm(directory, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
 test("withTerminal 失败时保留原断言信息、cause 堆栈，且报告写失败不吞原始错误", { timeout: 60_000 }, async () => {
   const directory = await mkdtemp(join(tmpdir(), "tuilens-harness-preserve-"));
   try {

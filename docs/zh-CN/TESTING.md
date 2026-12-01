@@ -42,8 +42,11 @@ node --test terminal.test.mjs
 
 当回调抛出且 `htmlOnFailure` 不为 `false` 时，夹具会抓取失败时刻的画面（截图和快照，能取到时），
 把单文件 HTML 报告写入 `artifactDir`，并以 `error.assertion.htmlReport` 携带报告路径重新抛出。
-原始错误保留为 `cause`；非断言错误会被包装为 `TuiLensAssertionError`，保留原始 `code` 与消息。
-把 `{ htmlOnFailure: false }` 作为第三个参数传入可保留原始错误。
+原始错误保留为 `cause`；已有的 `TuiLensAssertionError` 保留其 `expected`/`actual`/`artifact`/`screen`，
+只追加 `htmlReport`。非断言错误会被包装为 `TuiLensAssertionError`，保留原始 `code` 与消息。
+报告生成为尽力而为：若 HTML 文件无法写出，仍会抛出原始错误且不带 `htmlReport`。
+把 `{ htmlOnFailure: false }` 作为第三个参数传入可完全跳过证据采集；此时若已是
+`TuiLensAssertionError` 则原样抛出，否则包装并设置 `cause`。
 
 ## Vitest
 

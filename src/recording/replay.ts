@@ -61,7 +61,7 @@ export interface ReplayResult {
   truncated: boolean;
   /** 实际应用的最后一条事件的时间戳；没有任何可应用事件时为 0。 */
   stoppedAtMs: number;
-  /** 录制文件中 end 之外的事件总数，不受 untilMs/untilEvent 影响。 */
+  /** 录制文件中的事件总数（含 end），不受 untilMs/untilEvent 影响。 */
   totalEvents: number;
   /** 录制文件 end 事件的时间戳；不受 untilMs/untilEvent 影响。 */
   totalDurationMs: number;

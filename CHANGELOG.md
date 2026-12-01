@@ -2,14 +2,16 @@
 
 ## Unreleased
 
-- `tuilens mcp-config --prompt` prints a setup prompt to paste into an agent. The agent checks the
-  runtime, generates the configuration, writes only the `tuilens` entry after showing the change, and
-  stops because stdio servers load on the next client start. After the restart it runs a one-session
-  smoke test. Absolute paths reject line breaks and backticks.
+Nothing yet.
 
 ## 0.7.0
 
 ### Added
+
+- `tuilens mcp-config --prompt` prints a setup prompt to paste into an agent. The agent checks the
+  runtime, generates the configuration, writes only the `tuilens` entry after showing the change, and
+  stops because stdio servers load on the next client start. After the restart it runs a one-session
+  smoke test. Absolute paths reject line breaks and backticks.
 - `tuilens/testing` subpath export ships `createTestHarness` and `withTerminal`. Callbacks get a
   Playwright-style `Terminal` handle; failures capture the screen and write a single-file HTML
   evidence report, with the path attached to `TuiLensAssertionError.assertion.htmlReport`.
@@ -37,6 +39,7 @@
   All text is HTML-escaped. `ScenarioResult.steps[].diff` exposes the same summary to the SDK.
 
 ### Changed
+
 - `ReplayResult.screenshot` widens to `... | null`. Existing callers that always pass the default
   `screenshot: true` keep receiving a PNG path.
 
@@ -56,6 +59,7 @@ On Windows, finish active sessions and run `tuilens shutdown` before updating th
 ## 0.6.0
 
 ### Added
+
 - Scenario, performance and recording outputs now share a versioned Evidence Bundle with explicit
   artifact roles for screenshots, failure evidence, compare images, baselines and recordings.
 - `scenario --html` and `perf --html` render zero-dependency single-file HTML reports with timelines,
@@ -71,6 +75,7 @@ On Windows, finish active sessions and run `tuilens shutdown` before updating th
   absolute executable modes.
 
 ### Changed
+
 - Text sessions now use a browser-free `@xterm/headless` terminal core by default.
   Chromium and the xterm.js DOM/WebGL surface load lazily for explicit renderers, image protocols,
   screenshots and visual comparisons.
@@ -95,6 +100,7 @@ On Windows, finish active sessions and run `tuilens shutdown` before updating th
   action/condition detail plus grid dimensions.
 
 ### Fixed
+
 - Visual replay now rebases its initial grid when evicted resize events are no longer available, and
   releases the replay buffer after the visual renderer attaches.
 - `watch` retries after `FRAME_PENDING` instead of waiting for an unrelated frame notification.
@@ -108,6 +114,7 @@ On Windows, finish active sessions and run `tuilens shutdown` before updating th
   in `details`.
 
 ### Removed
+
 - Removed the per-request short IPC connection protocol.
 - Removed `observe.compact`, `includeCells`, CLI `--compact`, `--cells` and `--no-screenshot`.
 - Removed `launch.images`, CLI `--images`, `ImageProfile` and `imageProfileGraphics`.
@@ -117,6 +124,7 @@ On Windows, finish active sessions and run `tuilens shutdown` before updating th
 ## 0.5.5
 
 ### Fixed
+
 - macOS performance runs now sample the real process tree through `ps`; `peakRssBytes` and
   `peakProcesses` no longer collapse to zero.
 - Multi-condition waits retry `FRAME_PENDING`, advance backoff once per poll, and perform a final
@@ -138,6 +146,7 @@ On Windows, finish active sessions and run `tuilens shutdown` before updating th
 - Replay participates in the same admission and exited-session reclamation path as launch.
 
 ### Changed
+
 - Replaced the full `playwright` package with `playwright-core`; Chromium remains an explicit runtime
   prerequisite installed with `npx playwright-core install chromium`.
 - Stable dependencies use SemVer ranges. `node-pty` moves to `1.2.0-beta.18` and remains the only exact
@@ -149,6 +158,7 @@ On Windows, finish active sessions and run `tuilens shutdown` before updating th
   package version and CLI entry.
 
 ### Added
+
 - Tag-driven npm publish/provenance, GitHub Release, version/tag validation and clean-install smoke
   workflows.
 - Biome lint and formatting gates, coverage thresholds, scheduled soak runs, dependency drift artifacts
@@ -158,11 +168,13 @@ On Windows, finish active sessions and run `tuilens shutdown` before updating th
 ## 0.5.0
 
 ### Performance
+
 - **Snapshot transport rewritten.** Character grids are packed into two strings inside the browser and unpacked in Node. A 160×50 `observe` dropped from ~770 ms to ~4 ms; `find` from ~940 ms to ~5 ms.
 - `observe`/`snapshot` accept `cells:false`; `find`, `wait`, `compare`, `inputAndWait` and `timeoutEvidence` skip the grid when they do not need it. `observe` over CLI/MCP now builds the grid only when `includeCells` is requested.
 - Wait polling uses adaptive backoff (2 ms → 50 ms) instead of a fixed 50 ms tick, so `wait` and `perf` measurements are no longer quantized by the poll interval. Timeouts are now honored (~1.1 s for a 1 s timeout, previously ~2 s).
 
 ### Added
+
 - `doctor` command for local runtime, browser, `node-pty`, storage and daemon diagnostics without starting the daemon.
 - `ping` now reports daemon uptime plus live session, launch and replay counts; `shutdown` is idempotent when no daemon is running.
 - `observe --compact` trims line ends, omits cells and defaults to no screenshot; `watch` streams changed frames as JSONL and supports explicit `--control` TTY handoff.
@@ -194,6 +206,7 @@ On Windows, finish active sessions and run `tuilens shutdown` before updating th
 - `LICENSE` (MIT) and `package.json` `files`/`license`/`repository` metadata.
 
 ### Changed
+
 - Daemon shutdown handles `SIGBREAK` on Windows and `SIGHUP` on POSIX in addition to `SIGINT`/`SIGTERM`.
 - CI now covers Node.js 22 and 24 on Windows, Linux and macOS.
 - Pinned `node-pty@1.2.0-beta.14`: 1.1.0 ships a non-executable macOS `spawn-helper` and leaks file descriptors across repeated PTY spawns, which prevents the macOS CI job from launching any PTY.

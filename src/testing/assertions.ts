@@ -43,7 +43,7 @@ export interface ExpectOptions {
 }
 
 /** expectLink 的匹配选项。 */
-export interface ExpectLinkOptions extends Omit<ExpectOptions, "region"> {
+export interface ExpectLinkOptions extends Omit<ExpectOptions, "region" | "style"> {
   /** 同时要求链接 id 等于该值；Windows ConPTY 会改写 id，跨平台请改用 idIncludes。 */
   id?: string;
   /** 同时要求链接 id 包含该子串；兼容 ConPTY 的 `u-<id>%<n>` 改写格式。 */
@@ -59,7 +59,10 @@ export interface ExpectClipboardOptions extends Omit<ExpectOptions, "region" | "
 }
 
 function matchesExpected(actual: string, expected: string | RegExp): boolean {
-  return expected instanceof RegExp ? expected.test(actual) : actual === expected;
+  if (!(expected instanceof RegExp)) return actual === expected;
+  // 带 g/y 标志的正则会跨调用推进 lastIndex，轮询断言时必须每次重置。
+  expected.lastIndex = 0;
+  return expected.test(actual);
 }
 
 function describeExpected(expected: string | RegExp): string {
@@ -276,7 +279,8 @@ export class Terminal {
     const deadline = performance.now() + timeoutMs;
     let observed: TerminalLink[] = [];
     let unavailable: unknown;
-    while (performance.now() < deadline) {
+    // timeoutMs 为 0 时也至少观察一次，避免"零超时等于不检查"。
+    do {
       try {
         const observation = await this.manager.observe(
           this.id,
@@ -303,7 +307,7 @@ export class Terminal {
       }
       const remaining = deadline - performance.now();
       if (remaining > 0) await new Promise<void>((resolve) => setTimeout(resolve, Math.min(50, remaining)));
-    }
+    } while (performance.now() < deadline);
     const wanted = describeExpected(uriOrText);
     const listing = observed.map((link) => link.uri).join(", ");
     throw await this.fail(
@@ -332,7 +336,7 @@ export class Terminal {
     const deadline = performance.now() + timeoutMs;
     let state: ClipboardState | undefined;
     let unavailable: unknown;
-    while (performance.now() < deadline) {
+    do {
       try {
         state = await this.manager.clipboard(this.id, options.selection);
         if (matchesExpected(state.content, expected)) return state;
@@ -343,7 +347,7 @@ export class Terminal {
       }
       const remaining = deadline - performance.now();
       if (remaining > 0) await new Promise<void>((resolve) => setTimeout(resolve, Math.min(50, remaining)));
-    }
+    } while (performance.now() < deadline);
     const wanted = describeExpected(expected);
     throw await this.fail(
       "EXPECT_CLIPBOARD_FAILED",

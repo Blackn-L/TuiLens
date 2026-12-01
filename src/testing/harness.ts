@@ -151,8 +151,10 @@ async function failureEvidence(
   let screen: string | undefined;
   let snapshotJson: unknown;
   try {
-    const observation = await manager.observe(app.id, { view: "compact", screenshot: true }, { timeoutMs: 5000 });
-    screenshot = observation.screenshot?.path;
+    // 已有断言错误自带失败截图时直接复用，不重复截图；只补一份文本快照供报告展示。
+    const reuse = previous?.artifact;
+    const observation = await manager.observe(app.id, { view: "compact", screenshot: !reuse }, { timeoutMs: 5000 });
+    screenshot = reuse ?? observation.screenshot?.path;
     screen = excerpt(observation.snapshot.lines);
     snapshotJson = {
       cols: observation.snapshot.cols,

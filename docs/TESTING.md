@@ -44,8 +44,12 @@ session in `finally` whether the callback passes or throws. The callback receive
 When the callback throws and `htmlOnFailure` is not `false`, the harness captures the failing frame
 (screenshot and snapshot when available), writes a single-file HTML report into `artifactDir`, and
 rethrows with the report path at `error.assertion.htmlReport`. The original error is kept as `cause`;
-non-assertion errors are wrapped in a `TuiLensAssertionError` with their original `code` and message.
-Pass `{ htmlOnFailure: false }` as the third argument to keep the plain error.
+an existing `TuiLensAssertionError` keeps its `expected`/`actual`/`artifact`/`screen` and only gains
+`htmlReport`. Non-assertion errors are wrapped in a `TuiLensAssertionError` with their original `code`
+and message. Report rendering is best-effort: if the HTML file cannot be written, the original error is
+still thrown without `htmlReport`. Pass `{ htmlOnFailure: false }` as the third argument to skip
+evidence capture entirely; the error is then rethrown as-is if it is already a `TuiLensAssertionError`,
+otherwise wrapped with `cause` set.
 
 ## Vitest
 
