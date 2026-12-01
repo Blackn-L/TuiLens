@@ -232,6 +232,25 @@ export function installKittyRuntime(diacritics: number[]): void {
         .map((placement, index) => ({ placement, index }))
         .sort((a, b) => a.placement.z - b.placement.z || a.index - b.index)
         .map((entry) => entry.placement);
+      // 第一遍：先结算本轮所有普通放置的签名，更新 damaged。
+      // 必须早于 resolveOrigin()，否则父放置刚被覆写时子放置要等下一次 render 才会隐藏。
+      // 相对放置没有独立签名，其作废由父放置的 damaged 承担。
+      for (const placement of placements) {
+        if (placement.virtual || placement.relative || placement.buffer !== buffer.type) continue;
+        if (placement.marker?.isDisposed) continue;
+        const originY = (placement.marker?.line ?? placement.absoluteY) - buffer.viewportY;
+        for (let row = 0; row < placement.rows; row += 1) {
+          const y = originY + row;
+          if (y < 0 || y >= terminal.rows) continue;
+          const line = buffer.getLine(buffer.viewportY + y);
+          for (let col = 0; col < placement.columns; col += 1) {
+            const x = placement.x + col;
+            if (x < 0 || x >= terminal.cols) continue;
+            const key = `${col},${row}`;
+            if (signature(line?.getCell(x, reusable)) !== placement.signatures.get(key)) placement.damaged.add(key);
+          }
+        }
+      }
       const visible: { placement: Placement; origin: { x: number; y: number } }[] = [];
       for (const placement of ordered) {
         if (placement.virtual || placement.buffer !== buffer.type || placement.marker?.isDisposed) continue;
@@ -250,14 +269,10 @@ export function installKittyRuntime(diacritics: number[]): void {
           for (let row = 0; row < placement.rows; row += 1) {
             const y = originY + row;
             if (y < 0 || y >= terminal.rows) continue;
-            const line = buffer.getLine(buffer.viewportY + y);
             for (let col = 0; col < placement.columns; col += 1) {
               const x = origin.x + col;
               if (x < 0 || x >= terminal.cols) continue;
               const key = `${col},${row}`;
-              // 相对放置没有独立签名，字符格作废由父放置承担。
-              if (!placement.relative && signature(line?.getCell(x, reusable)) !== placement.signatures.get(key))
-                placement.damaged.add(key);
               if (!placement.damaged.has(key)) paintTile(target, image, placement, row, col, x, y, cw, ch);
             }
           }
