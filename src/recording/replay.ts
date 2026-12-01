@@ -56,6 +56,7 @@ export interface ReplayResult {
   /** `screenshot:false` 时为 null；此时不生成 PNG，也不启动浏览器。 */
   screenshot: { path: string; width: number; height: number; frameId: number } | null;
   renderer?: RendererKind;
+  /** 实际应用到引擎的事件数；受 untilMs/untilEvent 截断影响。 */
   events: number;
   truncated: boolean;
   /** 实际应用的最后一条事件的时间戳；没有任何可应用事件时为 0。 */
@@ -307,7 +308,7 @@ export async function replayRecording(
       snapshot,
       screenshot,
       ...(engine.renderer ? { renderer: engine.renderer } : {}),
-      events: events.length,
+      events: applied.length,
       truncated,
       stoppedAtMs,
       totalEvents: events.length,

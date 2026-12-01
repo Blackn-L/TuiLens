@@ -379,7 +379,8 @@ test("--at-ms 与 --at-event 停在时间轴中间帧，并报告 stoppedAt/tota
     assert.equal(atMs.stoppedAtMs, 30);
     assert.equal(atMs.totalEvents, 7);
     assert.equal(atMs.totalDurationMs, 70);
-    assert.equal(atMs.events, 7);
+    // events 只计实际应用的条数；totalEvents 保留录制文件的全量计数。
+    assert.equal(atMs.events, 3);
     assert.equal(atMs.screenshot?.frameId, 3);
     const metadata = JSON.parse(await readFile(atMs.screenshot!.path.replace(/\.png$/, ".json"), "utf8")) as Record<
       string,
