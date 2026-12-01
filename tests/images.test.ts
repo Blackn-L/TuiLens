@@ -449,6 +449,13 @@ test("Kitty 源矩形裁剪 x/y/w/h 只绘制选定区域", { timeout: 30000 }, 
       await probe.write(apc(`a=t,f=100,i=74,q=2;${split}`));
       await probe.write(apc("a=p,i=74,C=1,x=99,w=1"));
       assert.ok(responses.some((data) => data.includes("EINVAL:crop origin")));
+      // 协议约定 w=0 / h=0 表示「到图像末尾」，等价于不裁剪，不应被拒绝。
+      responses.length = 0;
+      await probe.write(apc("a=p,i=74,p=2,C=1,x=8,w=0"));
+      assert.equal(responses.at(-1), apc("i=74,p=2;OK"), "w=0 应被接受");
+      responses.length = 0;
+      await probe.write(apc("a=p,i=74,p=3,C=1,y=8,h=0"));
+      assert.equal(responses.at(-1), apc("i=74,p=3;OK"), "h=0 应被接受");
     } finally {
       await probe.close();
     }
@@ -502,6 +509,15 @@ test("Kitty 相对放置 P/Q/H/V 跟随父放置，非法与循环引用拒绝",
     // 自引用替换：已有 81/1 时，用 i=81,p=1,P=81,Q=1 替换自身必须被拒绝，不能写入自环。
     await engine.write(apc("a=p,i=81,p=1,P=81,Q=1,H=1,V=1,C=1"));
     assert.ok(responses.at(-1)?.includes("EINVAL:relative placement cycle"), "自引用替换必须被拒绝");
+    // 间接环：先建立根 84/1 → 子 85/1（指向 84/1），再把根 84/1 替换为指向其子孙 85/1。
+    // 旧根无 relative，旧链在走到它时必须先做环检查再退出，否则 A→B→A 被写入。
+    await engine.write(apc(`a=t,f=100,i=84,q=2;${bitmap(255, 0, 0)}`));
+    await engine.write(apc(`a=t,f=100,i=85,q=2;${bitmap(0, 0, 255)}`));
+    await engine.write(`${ESC}[5;2H` + apc("a=p,i=84,p=1,c=2,r=2,C=1"));
+    await engine.write(apc("a=p,i=85,p=1,P=84,Q=1,H=4,V=0,c=2,r=2,C=1"));
+    assert.equal(responses.at(-1), apc("i=85,p=1;OK"), "子放置应成功");
+    await engine.write(apc("a=p,i=84,p=1,P=85,Q=1,H=0,V=0,c=2,r=2,C=1"));
+    assert.ok(responses.at(-1)?.includes("EINVAL:relative placement cycle"), "替换根为指向其子孙必须被拒绝");
   } finally {
     await engine.close();
   }

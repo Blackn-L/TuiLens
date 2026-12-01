@@ -325,11 +325,13 @@ export function installKittyRuntime(diacritics: number[]): void {
         if (!parent) throw new Error("ENOENT:parent placement not found");
         const chain = new Set<string>([`${id}:${placementId}`]);
         let cursor: Placement | undefined = parent;
-        while (cursor?.relative) {
+        // 旧根放置（无 relative）也必须在检查后才能退出：替换根为指向其子孙时会形成 A→B→A 间接环。
+        while (cursor) {
           const key = `${cursor.id}:${cursor.placementId}`;
           if (chain.has(key)) throw new Error("EINVAL:relative placement cycle");
           chain.add(key);
           if (chain.size >= MAX_RELATIVE_DEPTH) throw new Error("EINVAL:relative placement depth");
+          if (!cursor.relative) break;
           cursor = findParent(cursor.relative.imageId, cursor.relative.placementId);
           if (!cursor) throw new Error("ENOENT:parent placement not found");
         }
@@ -340,8 +342,11 @@ export function installKittyRuntime(diacritics: number[]): void {
         const sx = number(keys, "x", 0);
         const sy = number(keys, "y", 0);
         if (sx >= image.bitmap.width || sy >= image.bitmap.height) throw new Error("EINVAL:crop origin");
-        const width = Math.min(number(keys, "w", image.bitmap.width - sx), image.bitmap.width - sx);
-        const height = Math.min(number(keys, "h", image.bitmap.height - sy), image.bitmap.height - sy);
+        // 协议约定 w/h 为 0 表示「到图像末尾」；缺省同样取剩余尺寸。
+        const requestedWidth = number(keys, "w", 0);
+        const requestedHeight = number(keys, "h", 0);
+        const width = Math.min(requestedWidth || image.bitmap.width - sx, image.bitmap.width - sx);
+        const height = Math.min(requestedHeight || image.bitmap.height - sy, image.bitmap.height - sy);
         if (width <= 0 || height <= 0) throw new Error("EINVAL:crop size");
         source = { x: sx, y: sy, width, height };
       }
@@ -597,7 +602,13 @@ export function installKittyRuntime(diacritics: number[]): void {
         const last = mode === 1 ? buffer.cursorX : terminal.cols - 1;
         for (const placement of placements) {
           const start = placement.marker?.line ?? placement.absoluteY;
-          if (!placement.virtual && placement.buffer === buffer.type && row >= start && row < start + placement.rows) {
+          if (
+            !placement.virtual &&
+            !placement.relative &&
+            placement.buffer === buffer.type &&
+            row >= start &&
+            row < start + placement.rows
+          ) {
             const from = Math.max(0, first - placement.x);
             const to = Math.min(placement.columns - 1, last - placement.x);
             for (let col = from; col <= to; col += 1) placement.damaged.add(`${col},${row - start}`);
