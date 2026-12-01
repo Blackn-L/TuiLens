@@ -167,6 +167,43 @@ test("OSC 8 内容覆写后链接失效", async () => {
   });
 });
 
+test("OSC 8 链接按 normal/alternate 缓冲区隔离，切换时整体作废", async () => {
+  await withCore({ cols: 40, rows: 5 }, async (core) => {
+    await core.write("\x1b[2J\x1b[H" + link("https://example.com/normal", "NORMAL"));
+    assert.equal(core.snapshot(1).links?.[0]?.text, "NORMAL");
+    // 进入备用屏：同样的第 1 行不再属于 normal 的链接。
+    await core.write("\x1b[?1049h\x1b[2J\x1b[HXXXX");
+    assert.equal(core.snapshot(2).links, undefined, "备用屏不应看到 normal 缓冲区的链接");
+    await core.write("\x1b[1;1H" + link("https://example.com/alt", "ALT"));
+    assert.equal(core.snapshot(3).links?.[0]?.text, "ALT");
+    // 回到 normal：alternate 的链接作废，normal 的内容仍在但链接已随切换清空。
+    await core.write("\x1b[?1049l");
+    const links = core.snapshot(4).links ?? [];
+    assert.ok(!links.some((item) => item.uri.includes("/alt")), "alternate 链接不得泄漏到 normal");
+  });
+});
+
+test("OSC 52 非法 selection 被拒绝且不进入应答，空载荷清空槽位", async () => {
+  await withCore({ clipboard: "read-write" }, async (core, replies) => {
+    // 带控制字符/分号的选择符不能写入，也不能被拼进 read-write 应答。
+    await core.write(`\x1b]52;evil;${encode("injected")}\x07`);
+    await core.write("\x1b]52;evil;?");
+    assert.equal((await Promise.resolve(core.clipboardState("c"))).content, "", "非法 selection 不得写入 c 槽");
+    assert.ok(!replies.some((data) => data.includes("evil")), "非法 selection 不得出现在应答中");
+    // 含控制字符的选择符同样拒绝，不得进入 OSC 回包。
+    await core.write(`\x1b]52;c\tx;${encode("ctrl")}\x07`);
+    assert.equal(core.clipboardState("c").content, "");
+    // 合法选择符写入后，空载荷是协议定义的清空。
+    await core.write(osc52("p", encode("primary")));
+    assert.equal(core.clipboardState("p").content, "primary");
+    await core.write("\x1b]52;p;\x07");
+    assert.equal(core.clipboardState("p").content, "", "空载荷应清空槽位");
+    // 带空格的选择符：协议层 trim 后按合法键写入，与 clipboardState 查询键一致。
+    await core.write(`\x1b]52; s ;${encode("select")}\x07`);
+    assert.equal(core.clipboardState("s").content, "select");
+  });
+});
+
 test("OSC 8 清屏后链接失效", async () => {
   await withCore({}, async (core) => {
     await core.write(link("https://example.com/clear", "GONE"));

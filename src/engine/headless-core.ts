@@ -123,6 +123,8 @@ interface ActiveLink {
 interface LinkSpan {
   uri: string;
   id?: string;
+  /** 记录时所在的缓冲区；normal/alternate 的行号体系互不相干。 */
+  buffer: "normal" | "alternate";
   startLine: number;
   startCol: number;
   endLine: number;
@@ -505,6 +507,13 @@ export class HeadlessTerminalCore {
         return false;
       })
     );
+    // normal/alternate 的行号体系互不相干；切换时旧链接无从对应，整体作废。
+    this.listeners.push(
+      this.terminal.buffer.onBufferChange(() => {
+        this.activeLink = undefined;
+        this.linkSpans.length = 0;
+      })
+    );
   }
 
   /** 结算当前链接：把 [start, end) 区间内的单元格文本固化为一个 span。 */
@@ -523,6 +532,8 @@ export class HeadlessTerminalCore {
     const cells: string[] = [];
     let line = active.startLine;
     let column = active.startCol;
+    let stopLine = line;
+    let stopCol = column;
     // 终端 buffer 行数本身有界；守卫只防御异常的大跨度，按行而非单元格计数，
     // 否则 100 列终端上跨 20 行的链接就会被截断。
     while (line < endLine || (line === endLine && column < endCol)) {
@@ -533,18 +544,25 @@ export class HeadlessTerminalCore {
       // 只记录真实字符格；宽字符的占位格不单独计数，避免两遍遍历的索引错位。
       if (width !== 0) cells.push(cell?.getChars() ?? "");
       column += Math.max(1, width);
+      // 记录实际覆盖到的最后一格；守卫 break 时 span 不得超出这里。
+      stopLine = line;
+      stopCol = column;
       if (column >= this.terminal.cols) {
         column = 0;
         line += 1;
+        stopLine = line;
+        stopCol = 0;
       }
     }
+    // 守卫提前 break 时 endLine/endCol 必须是实际停止位置，否则 collectLinks 会按原始跨度空转。
     return {
       uri: active.uri,
       ...(active.id === undefined ? {} : { id: active.id }),
+      buffer: buffer.type,
       startLine: active.startLine,
       startCol: active.startCol,
-      endLine,
-      endCol,
+      endLine: stopLine,
+      endCol: stopCol,
       cells,
     };
   }
@@ -562,6 +580,7 @@ export class HeadlessTerminalCore {
     const links: TerminalLink[] = [];
     for (const span of spans) {
       if (links.length >= MAX_SNAPSHOT_LINKS) break;
+      if (span.buffer !== buffer.type) continue;
       if (span.endLine < viewportTop) continue;
       const viewportBottom = viewportTop + this.terminal.rows;
       if (span.startLine >= viewportBottom) continue;
@@ -590,7 +609,11 @@ export class HeadlessTerminalCore {
         });
         run = undefined;
       };
-      while (line < span.endLine || (line === span.endLine && column < span.endCol)) {
+      while (
+        (line < span.endLine || (line === span.endLine && column < span.endCol)) &&
+        index < span.cells.length &&
+        line - span.startLine < MAX_LINK_LINES
+      ) {
         const y = line - viewportTop;
         const row = buffer.getLine(line);
         const cell = row?.getCell(column, reusableCell);
@@ -628,17 +651,28 @@ export class HeadlessTerminalCore {
 
   private handleClipboardSequence(data: string): void {
     const parts = data.split(";");
-    const selection = (parts[0] ?? "").slice(0, MAX_CLIPBOARD_SELECTION_CHARS) || "c";
+    const rawSelection = (parts[0] ?? "").trim();
+    const selection = rawSelection || "c";
     const payload = parts.slice(1).join(";");
+    // 选择符会被拼入 read-write 应答发回 PTY，必须先过白名单，不能让任意字符进入 OSC 回包。
+    if (!CLIPBOARD_SELECTION.test(selection)) {
+      this.clipboardMetrics.clipboardRejected += 1;
+      return;
+    }
     if (payload === "?") {
       this.clipboardMetrics.clipboardQueries += 1;
       if (this.clipboardPolicy !== "read-write") return;
       const state = this.clipboard.get(selection);
       if (!state) return;
-      this.options.onData(`\x1b]52;${selection};${Buffer.from(state.content, "utf8").toString("base64")}\x07`);
+      this.options.onData(`\x1b]52;${state.selection};${Buffer.from(state.content, "utf8").toString("base64")}\x07`);
       return;
     }
     if (this.clipboardPolicy === "off") return;
+    // 空载荷是协议定义的「清空该 selection」，不是非法 Base64。
+    if (payload === "") {
+      if (this.clipboard.delete(selection)) this.clipboardMetrics.clipboardWrites += 1;
+      return;
+    }
     if (this.clipboard.size >= MAX_CLIPBOARD_SELECTIONS && !this.clipboard.has(selection)) {
       this.clipboardMetrics.clipboardRejected += 1;
       return;
@@ -986,8 +1020,12 @@ export async function createHeadlessEngine(options: HeadlessCoreOptions): Promis
 
 function normalizeClipboardSelection(selection: string): string {
   const trimmed = selection.trim().slice(0, MAX_CLIPBOARD_SELECTION_CHARS);
-  return trimmed || "c";
+  // 编程接口（SessionManager.clipboard/setClipboard）的宽容规范化；协议层另行严格校验。
+  return CLIPBOARD_SELECTION.test(trimmed) ? trimmed : "c";
 }
+
+/** OSC 52 选择符白名单：xterm 的 c/p/s 加 0-7 缓冲区，1–8 个字符。 */
+const CLIPBOARD_SELECTION = /^[cps0-7]{1,8}$/u;
 
 /** 有界解码 OSC 52 Base64；非法或解码后超过 256 KiB 时返回 undefined。 */
 function decodeClipboardPayload(payload: string): string | undefined {
