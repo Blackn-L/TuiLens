@@ -397,15 +397,24 @@ async function scenarioRunSection(
  */
 function stepDiffBlock(diff: ScenarioResult["steps"][number]["diff"]): string | undefined {
   if (!diff || !Array.isArray(diff.changedLines) || !diff.changedLines.length) return undefined;
+  // 离线 JSON 的元素可能是任意值；只渲染带 before/after 字符串的对象行。
+  const changedLines = (diff.changedLines as unknown[]).filter(
+    (line): line is { y?: unknown; before: string; after: string } =>
+      line !== null &&
+      typeof line === "object" &&
+      typeof (line as { before?: unknown }).before === "string" &&
+      typeof (line as { after?: unknown }).after === "string"
+  );
+  if (!changedLines.length) return undefined;
   const region = diff.changedRegion;
   const regionLabel = region ? `region ${region.x},${region.y} ${region.width}x${region.height}` : "region unavailable";
-  const rows = diff.changedLines
+  const rows = changedLines
     .map((line) => {
       const y = Number.isInteger(line.y) ? line.y : 0;
       return `<tr class="diff-row"><td class="diff-y">${y}</td><td class="diff-cell"><del>- ${escapeHtml(line.before)}</del><ins>+ ${escapeHtml(line.after)}</ins></td></tr>`;
     })
     .join("");
-  const summary = `Text diff · ${diff.changedLines.length} line(s) changed${diff.truncated ? " · truncated" : ""}`;
+  const summary = `Text diff · ${changedLines.length} line(s) changed${diff.truncated ? " · truncated" : ""}`;
   return `<details class="step-diff">
     <summary>${escapeHtml(summary)}</summary>
     <div class="muted diff-meta">frames ${escapeHtml(String(diff.baseFrameId))} → ${escapeHtml(String(diff.targetFrameId))} · <span class="badge neutral">${escapeHtml(regionLabel)}</span></div>
@@ -547,7 +556,9 @@ function metricBarChart(metrics: MetricSummary[]): string {
   return `<div class="chart-wrap"><svg viewBox="0 0 ${width} ${height}" role="img" aria-label="Latency by metric">${bars.join("")}</svg></div>`;
 }
 
-function rssTimelineChart(timeline: PerfRssPoint[]): string {
+function rssTimelineChart(allPoints: PerfRssPoint[]): string {
+  // 离线 JSON 可能带超大数组；只绘制前 512 个点，并用循环求峰值避免 Math.max(...arr) 栈溢出。
+  const timeline = allPoints.slice(0, 512);
   if (timeline.length < 2) return `<div class="empty">Not enough RSS samples for a timeline.</div>`;
   const width = 920;
   const height = 240;
@@ -561,16 +572,24 @@ function rssTimelineChart(timeline: PerfRssPoint[]): string {
       offset += previousAt;
       previousRound = point.round;
     }
-    previousAt = point.atMs;
-    elapsed.push(offset + point.atMs);
+    const atMs = Number.isNaN(safeNumber(point.atMs)) ? 0 : safeNumber(point.atMs);
+    previousAt = atMs;
+    elapsed.push(offset + atMs);
   }
   const maxTime = Math.max(1, elapsed.at(-1) ?? 1);
-  const maxRss = Math.max(1, ...timeline.map((point) => Math.max(point.rssBytes, point.rootRssBytes)));
+  let maxRss = 1;
+  for (const point of timeline) {
+    const rss = safeNumber(point.rssBytes);
+    const root = safeNumber(point.rootRssBytes);
+    if (rss > maxRss) maxRss = rss;
+    if (root > maxRss) maxRss = root;
+  }
   const points = (key: "rssBytes" | "rootRssBytes"): string =>
     timeline
       .map((point, index) => {
         const x = pad + ((elapsed[index] ?? 0) / maxTime) * (width - pad * 2);
-        const y = height - pad - (point[key] / maxRss) * (height - pad * 2);
+        const value = safeNumber(point[key]);
+        const y = height - pad - ((Number.isNaN(value) ? 0 : value) / maxRss) * (height - pad * 2);
         return `${round(x, 1)},${round(y, 1)}`;
       })
       .join(" ");

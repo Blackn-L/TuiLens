@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, rm, truncate, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -510,10 +510,25 @@ test("离线 JSON 的数值/状态字段被转义，恶意值不能注入 HTML",
     const scenario = {
       pass: false,
       reportPath: join(directory, "scenario.json"),
-      steps: [{ index: payload, type: "step", elapsedMs: 0, error: { code: "X" } }],
+      steps: [
+        {
+          index: payload,
+          type: "step",
+          elapsedMs: 0,
+          error: { code: "X" },
+          // changedLines 混入非对象元素：渲染层必须过滤而不是崩溃或注入。
+          diff: {
+            baseFrameId: 1,
+            targetFrameId: 2,
+            changedLines: [null, "<b>raw</b>", 42, { y: 0, before: "a", after: "b" }],
+          },
+        },
+      ],
     };
     const scenarioReport = await renderScenarioHtmlReport(scenario as unknown as ScenarioResult);
     assert.doesNotMatch(scenarioReport.html, /<img src=x onerror/u);
+    assert.match(scenarioReport.html, /Text diff · 1 line\(s\) changed/u, "只渲染合法对象行");
+    assert.doesNotMatch(scenarioReport.html, /<b>raw<\/b>/u, "非对象元素不得被插入");
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
@@ -638,6 +653,54 @@ test("Evidence Bundle 目录复制并重定位所有 artifact，且 matrix 回�
     };
     const perfManifest = await buildPerfEvidence(matrix);
     assert.equal(perfManifest.summary.regressions, 2);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("Evidence Bundle 按角色校验扩展名，角色不符的条目不进清单也不复制", { timeout: 30000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-bundle-role-"));
+  try {
+    const report = join(directory, "scenario.json");
+    const screenshot = join(directory, "shot.png");
+    const secret = join(directory, "secret.env");
+    const mislabeled = join(directory, "not-an-image.png");
+    await Promise.all([
+      writeFile(report, JSON.stringify({ ok: true })),
+      writeFile(screenshot, png),
+      writeFile(secret, "TOKEN=leak"),
+      writeFile(mislabeled, "plain text"),
+    ]);
+    // addArtifact 阶段：screenshot 角色配 .env 不得进入清单。
+    const scenario = scenarioResult(directory, {
+      reportPath: report,
+      steps: [{ index: 0, type: "observe", elapsedMs: 1, result: { path: screenshot, width: 1, height: 1 } }],
+      failureScreenshot: secret,
+    });
+    const manifest = await buildScenarioEvidence(scenario);
+    assert.ok(!manifest.artifacts.some((artifact) => artifact.path === secret), ".env 不得进入清单");
+    // writeEvidenceBundle 阶段：手工篡改清单把 report 角色指向 .env，入口复验必须跳过。
+    const tampered = {
+      ...manifest,
+      artifacts: [
+        ...manifest.artifacts,
+        { role: "report" as const, path: secret, mimeType: "application/json" },
+        { role: "screenshot" as const, path: mislabeled, mimeType: "image/png" },
+      ],
+    };
+    const bundleDir = join(directory, "bundle");
+    const written = await writeEvidenceBundle(tampered, scenario, bundleDir);
+    assert.ok(!written.manifest.artifacts.some((artifact) => artifact.path.includes("secret")), "篡改条目不得被复制");
+    assert.ok(!(written.manifest.artifacts ?? []).some((artifact) => artifact.path === "artifacts/secret.env"));
+    await assert.rejects(readFile(join(bundleDir, "artifacts", "secret.env")));
+    // 被复制出的文件权限收紧为 0o600（POSIX 生效；Windows 仅验证存在）。
+    for (const artifact of written.manifest.artifacts) {
+      if (artifact.path.startsWith("artifacts/")) {
+        const info = await stat(join(bundleDir, artifact.path));
+        assert.ok(info.isFile());
+        if (process.platform !== "win32") assert.equal(info.mode & 0o777, 0o600);
+      }
+    }
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

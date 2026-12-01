@@ -533,7 +533,8 @@ export class HeadlessTerminalCore {
     const span = this.buildLinkSpan(active, endLine, endCol);
     // 没有任何可见非空白字符的 span 永远不会产出链接，却会占用预算并拖慢每次 snapshot。
     if (!span.cells.some((text) => text.trim())) return;
-    if (this.linkSpans.length >= MAX_TRACKED_LINKS) this.linkSpans.shift();
+    const evictedByCount = this.linkSpans.length >= MAX_TRACKED_LINKS ? this.linkSpans.shift() : undefined;
+    if (evictedByCount) this.trackedLinkCells -= evictedByCount.cells.length;
     this.trackedLinkCells += span.cells.length;
     while (this.linkSpans.length && this.trackedLinkCells > MAX_TRACKED_LINK_CELLS) {
       const evicted = this.linkSpans.shift();

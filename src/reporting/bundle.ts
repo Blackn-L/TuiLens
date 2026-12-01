@@ -1,4 +1,4 @@
-import { copyFile, mkdir, stat, writeFile } from "node:fs/promises";
+import { mkdir, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { readBoundedFile } from "../core/bounded-file.js";
 import { TuiLensError } from "../core/errors.js";
@@ -30,6 +30,35 @@ export interface EvidenceArtifact {
   stepIndex?: number;
   profile?: string;
 }
+
+const IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".webp"]);
+const JSON_EXTENSIONS = new Set([".json"]);
+const RECORDING_EXTENSIONS = new Set([".jsonl", ".ndjson"]);
+
+/** 每种证据角色只接受对应的文件类型；角色与扩展名不符的路径不得进入清单或被复制。 */
+function allowedExtensionsForRole(role: EvidenceArtifactRole): ReadonlySet<string> {
+  switch (role) {
+    case "report":
+    case "baseline":
+      return JSON_EXTENSIONS;
+    case "recording":
+      return RECORDING_EXTENSIONS;
+    case "screenshot":
+    case "failure-screenshot":
+    case "compare-baseline":
+    case "compare-actual":
+    case "compare-diff":
+      return IMAGE_EXTENSIONS;
+  }
+}
+
+function roleAcceptsPath(role: EvidenceArtifactRole, path: string): boolean {
+  return allowedExtensionsForRole(role).has(extname(path).toLowerCase());
+}
+
+/** 单个证据文件与整包复制的字节上限；防止异常大文件把 bundle 目录撑爆。 */
+const MAX_BUNDLE_ARTIFACT_BYTES = 64 * 1024 * 1024;
+const MAX_BUNDLE_TOTAL_BYTES = 256 * 1024 * 1024;
 
 export interface EvidenceEnvironment {
   platform: string;
@@ -242,17 +271,25 @@ export async function writeEvidenceBundle(
   await writeFile(payloadPath, JSON.stringify(payload, null, 2), { mode: 0o600 });
   const sourcePayload = resolve(manifest.payloadPath);
   const artifacts: EvidenceArtifact[] = [];
+  let totalBytes = 0;
   for (const [index, artifact] of manifest.artifacts.entries()) {
     const source = resolve(artifact.path);
     if (artifact.role === "report" && source === sourcePayload) {
       artifacts.push({ ...artifact, path: "payload.json" });
       continue;
     }
+    // 入口复验：清单可能来自外部 JSON，角色/扩展名不符的条目直接跳过，不复制。
+    if (!roleAcceptsPath(artifact.role, source)) continue;
     const artifactDir = join(target, "artifacts");
     await mkdir(artifactDir, { recursive: true, mode: 0o700 });
     const name = bundleFileName(artifact.role, artifact.path, index);
     const destination = join(artifactDir, name);
-    await copyFile(source, destination);
+    const data = await readBoundedFile(source, MAX_BUNDLE_ARTIFACT_BYTES);
+    totalBytes += data.length;
+    if (totalBytes > MAX_BUNDLE_TOTAL_BYTES) {
+      throw new TuiLensError("EVIDENCE_TOO_LARGE", "证据包总大小超过上限", { limit: MAX_BUNDLE_TOTAL_BYTES });
+    }
+    await writeFile(destination, data, { mode: 0o600 });
     artifacts.push({ ...artifact, path: join("artifacts", name) });
   }
   const next = { ...manifest, payloadPath: "payload.json", artifacts };
@@ -437,7 +474,7 @@ async function addArtifact(
   const target = resolve(path);
   const mimeType = mimeTypeForPath(target);
   // 证据产物只接受已知类型；未知扩展名（如 .env、密钥文件）不得进入清单并被复制进 bundle。
-  if (mimeType === "application/octet-stream") return;
+  if (mimeType === "application/octet-stream" || !roleAcceptsPath(role, target)) return;
   const info = await stat(target).catch(() => null);
   artifacts.push({
     role,

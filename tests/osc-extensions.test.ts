@@ -286,6 +286,29 @@ test("OSC 8 快照最多保留 512 条链接", async () => {
   });
 });
 
+test("OSC 8 超过 2048 条后按条数淘汰时同步扣减单元格预算", async () => {
+  await withCore({ cols: 200, rows: 60 }, async (core) => {
+    // 2100 条 32 字符链接：条数超过 MAX_TRACKED_LINKS=2048 触发按条淘汰；
+    // 2100 × 32 = 67200 格也超过 MAX_TRACKED_LINK_CELLS=65536，使单元格预算同时生效。
+    // 若按条淘汰时不扣减 trackedLinkCells，计数器只增不减会误判超预算，把仍在视口内的尾部链接也淘汰掉。
+    let data = "";
+    for (let index = 0; index < 2100; index += 1) {
+      data += link(`https://example.com/n${index}`, "x".repeat(32));
+      if (index % 5 === 4) data += "\r\n";
+    }
+    await core.write(data);
+    const links = core.snapshot(1).links ?? [];
+    // 视口 60 行每行 5 条 = 300 条；最后一条必须保留，且保留下来的不应包含按条淘汰掉的旧链接。
+    const uris = links.map((item) => item.uri);
+    assert.ok(uris.length > 0, "应有链接保留");
+    const numbers = uris.map((uri) => Number(/\/n(\d+)$/u.exec(uri)![1]));
+    assert.equal(Math.max(...numbers), 2099, "最后一条链接必须保留");
+    assert.ok(Math.min(...numbers) >= 52, `不应保留已淘汰的旧链接，实际最小 ${Math.min(...numbers)}`);
+    // 若计数器未扣减，误判超预算后会额外 FIFO 淘汰 ~50 条，视口内链接数会明显少于此值。
+    assert.ok(uris.length >= 250, `视口内应保留约 300 条链接，实际 ${uris.length}`);
+  });
+});
+
 test("OSC 8 超长 URI 与 id 被安全丢弃而不崩溃", async () => {
   await withCore({}, async (core) => {
     const longUri = `https://example.com/${"a".repeat(2100)}`;
