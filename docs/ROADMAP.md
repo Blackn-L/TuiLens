@@ -29,9 +29,10 @@ See [Testing fixtures](TESTING.md), [Images](IMAGES.md), [Recording](RECORDING.m
 [Evidence reports](REPORTING.md) for the new surfaces.
 
 ## 0.5.x plan
-0.5.1–0.5.5 are landed. Version 0.6.0 completed the architecture and reporting work. The current
-release, 0.6.1, adds MCP session ownership and explicit handoff. It also fixes caller-relative paths,
-Unicode diff regions and performance baseline reporting.
+
+0.5.1–0.5.5 are landed. Version 0.6.0 completed the architecture and reporting work, 0.6.1 added MCP
+session ownership and explicit handoff, and the current release, 0.7.0, delivers the terminal protocol,
+replay seeking, step diff and testing fixture work listed under Implemented.
 
 ### 0.5.0 Delivery foundation (landed)
 

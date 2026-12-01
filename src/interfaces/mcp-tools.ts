@@ -44,7 +44,7 @@ const MCP_TOOLS_EN: McpToolDescriptions = {
   compare:
     "Compare a TUI screenshot PNG with a read-only baseline and emit a difference image. Use for visual regression checks; mask coordinates are screenshot pixels.",
   replay:
-    "Replay recorded terminal output offline and resize it without executing the program or recorded input. Use to inspect or test a captured TUI session; returns a screenshot.",
+    "Replay recorded terminal output offline and resize it without executing the program or recorded input. Use to inspect or test a captured TUI session. untilMs / untilEvent stop at a timeline point (events atMs <= untilMs, or the first N events); screenshot:false skips the PNG and never starts a browser, returning only the text snapshot. Without bounds a screenshot is returned.",
   scenario:
     "Run a repeatable TUI test from declarative steps. Use when the workflow should be rerun in CI or across profiles; retains failure evidence and releases the session. An optional profiles list runs the same scenario as a terminal matrix.",
   perf: "Measure interactive TUI performance: restart the program per round, sample input-to-visible-result latency and process-tree memory, compare with a baseline and fail on regression. Use for latency or memory regressions in terminal apps; an optional profiles list emits a comparison table.",
@@ -70,7 +70,8 @@ const MCP_TOOLS_ZH: McpToolDescriptions = {
   metrics: "读取 TuiLens 的字节、排队、背压和终端协议应答计数，不截图。用于诊断 TUI 输出缓慢或丢失。",
   close: "关闭当前 MCP 实例持有的会话，并释放进程和浏览器资源。",
   compare: "将 TUI 截图 PNG 与只读基准图比较，输出差异图。用于视觉回归检查；遮罩坐标以截图像素计量。",
-  replay: "离线重放录制的终端输出与 resize，不执行程序或输入。用于检查或测试已录制的 TUI 会话；返回截图。",
+  replay:
+    "离线重放录制的终端输出与 resize，不执行程序或输入。用于检查或测试已录制的 TUI 会话。untilMs / untilEvent 停在时间轴中间点（atMs <= untilMs 的事件，或前 N 条事件）；screenshot:false 跳过截图且不启动浏览器，只返回文本快照。不带边界时返回截图。",
   scenario:
     "从声明式步骤运行可重复的 TUI 测试。需要在 CI 或 profile 矩阵中复跑工作流时使用；自动记录失败证据并回收本次会话。可选 profiles 列表运行同一场景的终端矩阵。",
   perf: "测量交互式 TUI 性能：按轮次重启被测程序、采样输入到可见结果的耗时与进程树内存，可与基线比较并在劣化时失败。用于排查终端应用的延迟或内存回归；可选 profiles 列表输出对比表。",

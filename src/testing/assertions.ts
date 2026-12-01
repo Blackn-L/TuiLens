@@ -285,7 +285,8 @@ export class Terminal {
         const observation = await this.manager.observe(
           this.id,
           { view: "compact", screenshot: false },
-          { timeoutMs: Math.max(1, deadline - performance.now()) }
+          // timeoutMs 为 0 时 deadline - now 可能为 0；单次 observe 需要保底超时才能等到帧。
+          { timeoutMs: Math.max(500, deadline - performance.now()) }
         );
         observed = observation.snapshot.links ?? [];
         const match = observed.find(
@@ -439,15 +440,20 @@ export class Terminal {
       screen = excerpt(observation);
     } catch {
       if (cause instanceof TuiLensError && cause.code === "SESSION_NOT_FOUND") {
-        return new TuiLensAssertionError(code, message, { expected, actual });
+        return new TuiLensAssertionError(code, message, { expected, actual }, { cause });
       }
     }
-    return new TuiLensAssertionError(code, message, {
-      expected,
-      actual,
-      ...(artifact ? { artifact } : {}),
-      ...(screen === undefined ? {} : { screen }),
-    });
+    return new TuiLensAssertionError(
+      code,
+      message,
+      {
+        expected,
+        actual,
+        ...(artifact ? { artifact } : {}),
+        ...(screen === undefined ? {} : { screen }),
+      },
+      { cause }
+    );
   }
 }
 

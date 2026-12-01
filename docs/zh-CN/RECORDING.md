@@ -35,16 +35,18 @@ tuilens replay artifacts/session.recording.jsonl --at-event 40
 tuilens replay artifacts/session.recording.jsonl --at-event 40 --no-screenshot
 ```
 
-SDK：`replayRecording(path, { untilMs, untilEvent, screenshot })`。
+SDK：在 `SessionManager` 上调用 `await manager.replay(path, { untilMs, untilEvent, screenshot })`，
+或使用独立函数 `replayRecording(path, managerOptions, { untilMs, untilEvent, screenshot })`。
 
-| 选项 | 行为 |
-| --- | --- |
-| `untilMs` | 仅应用 `atMs <= untilMs` 的事件，其后事件跳过。整数 `0..604800000`。 |
-| `untilEvent` | 仅应用前 N 条事件。1 起算的整数 `1..100000`。 |
+| 选项         | 行为                                                                     |
+| ------------ | ------------------------------------------------------------------------ |
+| `untilMs`    | 仅应用 `atMs <= untilMs` 的事件，其后事件跳过。整数 `0..604800000`。     |
+| `untilEvent` | 仅应用前 N 条事件。1 起算的整数 `1..100000`。                            |
 | `screenshot` | 默认 `true`。设为 `false` 时走纯无头核心，不启动浏览器，只写 JSON 结果。 |
 
 `ReplayResult` 新增 `stoppedAtMs`（最后一条已应用事件的时间戳，未应用任何事件时为 `0`）、
-`totalEvents` 与 `totalDurationMs`（end 事件时间戳），三者描述整份录制，不受 `untilMs`/`untilEvent` 影响。
+`totalEvents` 与 `totalDurationMs`（end 事件时间戳）。`stoppedAtMs` 受 `untilMs`/`untilEvent` 影响；
+后两者描述整份录制，不受影响。
 `screenshot: false` 时 `screenshot` 为 `null`，JSON 结果仍包含最终 snapshot。
 `untilMs` 与 `untilEvent` 可同时指定，回放在先到达的边界停止。非法值在创建引擎前即被拒绝。
 

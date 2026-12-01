@@ -39,12 +39,13 @@ tuilens replay artifacts/session.recording.jsonl --at-event 40
 tuilens replay artifacts/session.recording.jsonl --at-event 40 --no-screenshot
 ```
 
-SDK: `replayRecording(path, { untilMs, untilEvent, screenshot })`.
+SDK: `await manager.replay(path, { untilMs, untilEvent, screenshot })` on a `SessionManager`, or the
+standalone `replayRecording(path, managerOptions, { untilMs, untilEvent, screenshot })`.
 
-| Option | Behavior |
-| --- | --- |
-| `untilMs` | Applies only events with `atMs <= untilMs`; later events are skipped. Integer `0..604800000`. |
-| `untilEvent` | Applies only the first N events. 1-based integer `1..100000`. |
+| Option       | Behavior                                                                                                                           |
+| ------------ | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `untilMs`    | Applies only events with `atMs <= untilMs`; later events are skipped. Integer `0..604800000`.                                      |
+| `untilEvent` | Applies only the first N events. 1-based integer `1..100000`.                                                                      |
 | `screenshot` | Defaults to `true`. With `false`, the replay runs on the headless core without starting a browser and writes only the JSON result. |
 
 `ReplayResult` reports `stoppedAtMs` (timestamp of the last applied event, `0` when none),
