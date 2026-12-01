@@ -228,7 +228,7 @@ export function buildRecordingEvidence(
 export async function writeEvidenceManifest(path: string, manifest: EvidenceManifest): Promise<void> {
   const target = resolve(path);
   await mkdir(dirname(target), { recursive: true, mode: 0o700 });
-  await writeFile(target, JSON.stringify(manifest, null, 2), { mode: 0o644 });
+  await writeFile(target, JSON.stringify(manifest, null, 2), { mode: 0o600 });
 }
 
 export async function writeEvidenceBundle(
@@ -239,7 +239,7 @@ export async function writeEvidenceBundle(
   const target = resolve(directory);
   await mkdir(target, { recursive: true, mode: 0o700 });
   const payloadPath = join(target, "payload.json");
-  await writeFile(payloadPath, JSON.stringify(payload, null, 2), { mode: 0o644 });
+  await writeFile(payloadPath, JSON.stringify(payload, null, 2), { mode: 0o600 });
   const sourcePayload = resolve(manifest.payloadPath);
   const artifacts: EvidenceArtifact[] = [];
   for (const [index, artifact] of manifest.artifacts.entries()) {
@@ -272,38 +272,52 @@ function bundleFileName(role: EvidenceArtifactRole, path: string, index: number)
 export async function readRecordingReport(path: string): Promise<RecordingReport> {
   const source = resolve(path);
   const text = (await readBoundedFile(source, MAX_RECORDING_REPORT_BYTES)).toString("utf8");
-  const lines = text.split(/\r?\n/u).filter((line) => line.length > 0);
-  if (!lines.length) throw new TuiLensError("INCOMPLETE_RECORDING", "录制文件为空");
-  const header = parseHeader(lines[0]!);
+  // 用游标按行扫描，不先 split 整个文件；百万空行输入不能越过事件上限分配对象。
+  let cursor = 0;
+  const nextLine = (): string | undefined => {
+    while (cursor < text.length) {
+      const end = text.indexOf("\n", cursor);
+      const stop = end < 0 ? text.length : end;
+      const line = text.slice(cursor, stop).replace(/\r$/u, "");
+      cursor = stop + 1;
+      if (line.length) return line;
+    }
+    return undefined;
+  };
+  const firstLine = nextLine();
+  if (firstLine === undefined) throw new TuiLensError("INCOMPLETE_RECORDING", "录制文件为空");
+  const header = parseHeader(firstLine);
   const events: RecordingReportEvent[] = [];
   let previous = 0;
   let complete = false;
   let truncated = false;
   let exitCode: number | undefined;
-  for (let index = 1; index < lines.length; index += 1) {
+  let record: string | undefined;
+  while ((record = nextLine()) !== undefined) {
     if (events.length >= MAX_RECORDING_REPORT_EVENTS) {
       throw new TuiLensError("RECORDING_EVENT_LIMIT", "录制事件超过报告上限", {
         maxEvents: MAX_RECORDING_REPORT_EVENTS,
       });
     }
-    const record = parseRecord(lines[index]!);
-    if (record.atMs < previous) throw new TuiLensError("INVALID_RECORDING", "录制时间戳未按序排列");
-    previous = record.atMs;
-    if (record.type === "end") {
+    const parsed = parseRecord(record);
+    if (parsed.atMs < previous) throw new TuiLensError("INVALID_RECORDING", "录制时间戳未按序排列");
+    previous = parsed.atMs;
+    if (parsed.type === "end") {
       complete = true;
-      truncated = record.truncated;
-      if (index !== lines.length - 1) throw new TuiLensError("INVALID_RECORDING", "录制中存在提前结束标记");
+      truncated = parsed.truncated;
+      // end 之后只允许空白；再出现任何记录即视为提前结束标记。
+      if (text.slice(cursor).trim()) throw new TuiLensError("INVALID_RECORDING", "录制中存在提前结束标记");
       break;
     }
-    if (record.type === "input") {
-      events.push({ type: "input", atMs: record.atMs, action: record.action });
-    } else if (record.type === "output") {
-      events.push({ type: "output", atMs: record.atMs, data: record.data });
-    } else if (record.type === "resize") {
-      events.push({ type: "resize", atMs: record.atMs, cols: record.cols, rows: record.rows });
+    if (parsed.type === "input") {
+      events.push({ type: "input", atMs: parsed.atMs, action: parsed.action });
+    } else if (parsed.type === "output") {
+      events.push({ type: "output", atMs: parsed.atMs, data: parsed.data });
+    } else if (parsed.type === "resize") {
+      events.push({ type: "resize", atMs: parsed.atMs, cols: parsed.cols, rows: parsed.rows });
     } else {
-      exitCode = record.code;
-      events.push({ type: "exit", atMs: record.atMs, code: record.code });
+      exitCode = parsed.code;
+      events.push({ type: "exit", atMs: parsed.atMs, code: parsed.code });
     }
   }
   if (!complete) truncated = true;
@@ -419,11 +433,14 @@ async function addArtifact(
   extra: Omit<EvidenceArtifact, "path" | "role" | "mimeType" | "bytes"> = {}
 ): Promise<void> {
   const target = resolve(path);
+  const mimeType = mimeTypeForPath(target);
+  // 证据产物只接受已知类型；未知扩展名（如 .env、密钥文件）不得进入清单并被复制进 bundle。
+  if (mimeType === "application/octet-stream") return;
   const info = await stat(target).catch(() => null);
   artifacts.push({
     role,
     path: target,
-    mimeType: mimeTypeForPath(target),
+    mimeType,
     ...(info?.isFile() ? { bytes: info.size } : {}),
     ...extra,
   });

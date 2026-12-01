@@ -1,5 +1,6 @@
 import { mkdir, stat, writeFile } from "node:fs/promises";
-import { dirname, extname, resolve } from "node:path";
+import { dirname, extname, relative, resolve, sep } from "node:path";
+import { realpath } from "node:fs/promises";
 import { readBoundedFile } from "../core/bounded-file.js";
 import { TuiLensError } from "../core/errors.js";
 import type { MetricSummary, PerfMatrixResult, PerfMatrixRun, PerfResult, PerfRssPoint } from "../perf/runner.js";
@@ -10,7 +11,6 @@ import {
   buildScenarioEvidence,
   isPerfMatrixResult,
   isScenarioMatrixResult,
-  mimeTypeForPath,
   readRecordingReport,
   type EvidenceArtifact,
   type EvidenceArtifactRole,
@@ -28,6 +28,33 @@ export interface HtmlReportOptions {
   maxSingleImageBytes?: number;
   maxTotalImageBytes?: number;
   maxRecordingTextBytes?: number;
+  /**
+   * 允许内联的图片根目录（realpath 后比较）。缺省不限制；离线 `tuilens report`
+   * 传入输入文件目录与 artifactDir，防止恶意 JSON 把任意本地文件嵌进报告。
+   */
+  inlineRoots?: string[];
+}
+
+const INLINE_IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".webp"]);
+
+/** 通过文件头魔数识别真实图片格式；扩展名可伪造，内容不能。 */
+function sniffImageMime(data: Buffer): string | undefined {
+  if (data.length >= 8 && data.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])))
+    return "image/png";
+  if (data.length >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) return "image/jpeg";
+  if (data.length >= 12 && data.toString("ascii", 0, 4) === "RIFF" && data.toString("ascii", 8, 12) === "WEBP")
+    return "image/webp";
+  return undefined;
+}
+
+function withinRoot(root: string, candidate: string): boolean {
+  if (candidate === root) return false;
+  const path = relative(root, candidate);
+  return path !== ".." && !path.startsWith(`..${sep}`) && !path.startsWith("../") && !isAbsoluteLike(path);
+}
+
+function isAbsoluteLike(path: string): boolean {
+  return /^[A-Za-z]:/u.test(path) || path.startsWith("\\\\") || path.startsWith("//");
 }
 
 export interface HtmlReportResult {
@@ -51,10 +78,34 @@ class ImageLoader {
   private inlineImageBytes = 0;
   private readonly maxSingle: number;
   private readonly maxTotal: number;
+  private readonly inlineRoots: string[] | undefined;
+  private readonly resolvedRoots = new Map<string, Promise<string | undefined>>();
 
   constructor(options: HtmlReportOptions) {
     this.maxSingle = Math.max(1, options.maxSingleImageBytes ?? MAX_SINGLE_INLINE_IMAGE_BYTES);
     this.maxTotal = Math.max(1, options.maxTotalImageBytes ?? MAX_INLINE_IMAGE_BYTES);
+    this.inlineRoots = options.inlineRoots?.map((root) => resolve(root));
+  }
+
+  /** 根目录 realpath 一次并缓存；解析失败视为该根不可用。 */
+  private rootRealPath(root: string): Promise<string | undefined> {
+    const pending = this.resolvedRoots.get(root);
+    if (pending) return pending;
+    const task = realpath(root).catch(() => undefined);
+    this.resolvedRoots.set(root, task);
+    return task;
+  }
+
+  /** 离线报告只允许内联根目录树内的真实路径，并用 realpath 防符号链接逃逸。 */
+  private async withinInlineRoots(target: string): Promise<boolean> {
+    if (!this.inlineRoots?.length) return true;
+    const actual = await realpath(target).catch(() => undefined);
+    if (!actual) return false;
+    for (const root of this.inlineRoots) {
+      const resolved = await this.rootRealPath(root);
+      if (resolved && withinRoot(resolved, actual)) return true;
+    }
+    return false;
   }
 
   async get(path: string): Promise<ImageAsset> {
@@ -77,7 +128,12 @@ class ImageLoader {
     const bytes = info?.isFile() ? info.size : undefined;
     let asset: ImageAsset;
     try {
+      const extension = extname(target).toLowerCase();
+      if (!INLINE_IMAGE_EXTENSIONS.has(extension)) throw new Error("not an allowed image extension");
+      if (!(await this.withinInlineRoots(target))) throw new Error("outside the allowed inline roots");
       const data = await readBoundedFile(target, this.maxSingle);
+      const mime = sniffImageMime(data);
+      if (!mime) throw new Error("file content is not PNG/JPEG/WebP");
       if (this.inlineImageBytes + data.length > this.maxTotal) {
         asset = {
           path: target,
@@ -90,7 +146,7 @@ class ImageLoader {
         asset = {
           path: target,
           ...(bytes === undefined ? {} : { bytes }),
-          dataUri: `data:${mimeTypeForPath(target)};base64,${data.toString("base64")}`,
+          dataUri: `data:${mime};base64,${data.toString("base64")}`,
         };
       }
     } catch (error) {
@@ -251,7 +307,11 @@ export async function renderEvidenceFileHtmlReport(
   options: HtmlReportOptions = {}
 ): Promise<HtmlReportResult> {
   const extension = extname(inputPath).toLowerCase();
-  if (extension === ".jsonl" || extension === ".ndjson") return renderRecordingHtmlReport(inputPath, options);
+  // 离线 JSON 来自不可信来源：只允许内联输入文件目录树与 artifactDir 内的真实图片。
+  const { inlineRoots: extraRoots, ...rest } = options;
+  const trusted = resolve(inputPath);
+  const offline: HtmlReportOptions = { ...rest, inlineRoots: [dirname(trusted), ...(extraRoots ?? [])] };
+  if (extension === ".jsonl" || extension === ".ndjson") return renderRecordingHtmlReport(inputPath, offline);
   const text = (await readBoundedFile(inputPath, 64 * 1024 * 1024)).toString("utf8");
   let value: unknown;
   try {
@@ -264,8 +324,8 @@ export async function renderEvidenceFileHtmlReport(
       "Report input is not valid JSON; use .jsonl for recordings."
     );
   }
-  if (isScenarioResult(value)) return renderScenarioHtmlReport(value, options);
-  if (isPerfResult(value)) return renderPerfHtmlReport(value, options);
+  if (isScenarioResult(value)) return renderScenarioHtmlReport(value, offline);
+  if (isPerfResult(value)) return renderPerfHtmlReport(value, offline);
   throw new TuiLensError(
     "INVALID_ARGUMENT",
     "无法从 JSON 识别 scenario 或 perf 报告",

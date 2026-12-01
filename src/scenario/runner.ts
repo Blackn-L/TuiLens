@@ -304,9 +304,10 @@ async function captureStepDiff(
     let changedRegion = diff.changedRegion;
     if (changedRegion) {
       const limit = changedRegion.y + changedRegion.height;
-      const top = Math.min(Math.max(Math.min(...rows), changedRegion.y), limit);
-      const bottom = Math.max(Math.min(Math.max(...rows) + 1, limit), top);
-      changedRegion = { ...changedRegion, y: top, height: bottom - top };
+      const top = Math.max(Math.min(...rows), changedRegion.y);
+      const bottom = Math.min(Math.max(...rows) + 1, limit);
+      // 所有变化行都落在新视口之外时交集为空；输出 height:0 的退化区域会越界，直接省略。
+      changedRegion = bottom > top ? { ...changedRegion, y: top, height: bottom - top } : undefined;
     }
     return {
       frameId,

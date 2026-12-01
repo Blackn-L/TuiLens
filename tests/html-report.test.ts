@@ -23,6 +23,7 @@ import {
 } from "../src/index.js";
 import {
   MAX_SINGLE_INLINE_IMAGE_BYTES,
+  renderEvidenceFileHtmlReport,
   renderPerfHtmlReport,
   renderRecordingHtmlReport,
   renderScenarioHtmlReport,
@@ -318,8 +319,9 @@ test("HTML 报告按单图和总预算降级图片，不使报告失败", { time
   try {
     const one = join(directory, "one.png");
     const two = join(directory, "two.png");
-    await writeFile(one, Buffer.alloc(40, 1));
-    await writeFile(two, Buffer.alloc(40, 2));
+    // 必须是带 PNG 魔数的真实图片；报告层会校验文件头，伪造字节不会被内联。
+    await writeFile(one, png);
+    await writeFile(two, solidPng(2, 2, [255, 0, 0]));
     const scenario = scenarioResult(directory, {
       steps: [
         {
@@ -333,13 +335,15 @@ test("HTML 报告按单图和总预算降级图片，不使报告失败", { time
     });
     const total = await renderScenarioHtmlReport(scenario, {
       maxSingleImageBytes: 100,
-      maxTotalImageBytes: 60,
+      // one.png 约 68 B 可内联；再叠加 two.png 即超出 70 B 总预算。
+      maxTotalImageBytes: 70,
     });
     assert.equal(total.inlineImages, 1);
     assert.match(total.html, /Not inlined: report image budget/u);
 
     const large = join(directory, "large.png");
-    await writeFile(large, "");
+    // 保留 PNG 魔数但超出单图上限：IEND 之后追加填充即可。
+    await writeFile(large, png);
     await truncate(large, MAX_SINGLE_INLINE_IMAGE_BYTES + 1);
     const tooLarge = await renderScenarioHtmlReport(scenarioResult(directory, { failureScreenshot: large }), {
       maxSingleImageBytes: 10,
@@ -511,6 +515,94 @@ test("离线 JSON 的数值/状态字段被转义，恶意值不能注入 HTML",
     const scenarioReport = await renderScenarioHtmlReport(scenario as unknown as ScenarioResult);
     assert.doesNotMatch(scenarioReport.html, /<img src=x onerror/u);
   } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("离线 report 只内联输入目录内的真实图片，拒绝任意路径与伪造扩展名", { timeout: 30000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-html-paths-"));
+  const outside = await mkdtemp(join(tmpdir(), "tuilens-html-outside-"));
+  try {
+    const secret = join(outside, "secret.txt");
+    await writeFile(secret, "TOKEN=do-not-leak");
+    const envAsPng = join(directory, "env.png");
+    await writeFile(envAsPng, "DATABASE_URL=postgres://user:pass@host/db");
+    const realPng = join(directory, "real.png");
+    await writeFile(realPng, png);
+    const scenario = scenarioResult(directory, {
+      steps: [
+        { index: 0, type: "observe", elapsedMs: 1, result: { path: realPng, width: 1, height: 1 } },
+        { index: 1, type: "observe", elapsedMs: 1, result: { path: envAsPng, width: 1, height: 1 } },
+      ],
+      failureScreenshot: secret,
+    });
+    const reportPath = join(directory, "scenario.json");
+    await writeFile(reportPath, JSON.stringify(scenario));
+    const report = await renderEvidenceFileHtmlReport(reportPath);
+    assert.match(report.html, /data:image\/png;base64,/u, "目录内的真实 PNG 应内联");
+    assert.doesNotMatch(report.html, /do-not-leak/u, "目录外文件内容不得被嵌入");
+    assert.doesNotMatch(report.html, /postgres:\/\/user:pass/u, "伪造 .png 扩展名的文本不得被嵌入");
+    assert.match(report.html, /Not inlined/u);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+    await rm(outside, { recursive: true, force: true });
+  }
+});
+
+test("缩窗后 changedRegion 要么省略要么完全落在新视口内，绝不输出退化区域", { timeout: 60000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-scenario-degenerate-"));
+  const script = join(directory, "tail.js");
+  await writeFile(
+    script,
+    [
+      "if (process.stdin.isTTY) process.stdin.setRawMode(true);",
+      "process.stdin.setEncoding('utf8');",
+      "let round = 0;",
+      "process.stdin.on('data', (chunk) => {",
+      "  for (const key of chunk) {",
+      "    if (key === 'q') { process.exit(0); return; }",
+      "    if (key !== 'x') continue;",
+      "    round += 1;",
+      "    // 只改写第 20-24 行；缩窗到 10 行后这些行全部消失，与旧视口的交集为空。",
+      "    const lines = [];",
+      "    for (let i = 0; i < 25; i += 1) lines.push(i >= 20 ? `r${round} tail ${i}` : `static ${i}`);",
+      "    process.stdout.write('\\x1b[2J\\x1b[H' + lines.join('\\r\\n') + '\\r\\n');",
+      "  }",
+      "});",
+      "process.stdout.write('READY\\r\\n');",
+    ].join("\n")
+  );
+  const manager = new SessionManager({ artifactDir: directory });
+  try {
+    const result = await runScenario(
+      manager,
+      {
+        version: 1,
+        launch: { command: process.execPath, args: [script], cols: 40, rows: 30 },
+        steps: [
+          { type: "wait", name: "ready", conditions: [{ kind: "text", text: "READY" }] },
+          { type: "input", name: "flood", action: { type: "text", text: "x" } },
+          { type: "wait", name: "settled", conditions: [{ kind: "text", text: "r1 tail 24" }] },
+          { type: "resize", name: "shrink", cols: 40, rows: 10 },
+        ],
+      },
+      directory
+    );
+    assert.ok(!("matrix" in result));
+    const shrink = (result as ScenarioResult).steps[3];
+    assert.ok(shrink);
+    if (shrink.diff) {
+      assert.ok(shrink.diff.changedLines.length > 0);
+      const region = shrink.diff.changedRegion;
+      // 交集为空时省略；否则 y/height 必须构成 [0, rows) 内的非空区间，不得是 height:0 或 y>=rows 的退化区域。
+      if (region) {
+        assert.ok(region.y >= 0 && region.y < 10, `y 越界: ${JSON.stringify(region)}`);
+        assert.ok(region.height > 0, `退化区域: ${JSON.stringify(region)}`);
+        assert.ok(region.y + region.height <= 10, `越界: ${JSON.stringify(region)}`);
+      }
+    }
+  } finally {
+    await manager.closeAll();
     await rm(directory, { recursive: true, force: true });
   }
 });
