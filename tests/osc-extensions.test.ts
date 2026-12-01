@@ -130,6 +130,34 @@ test("OSC 8 跨越多行的同一链接不被截断", async () => {
   });
 });
 
+test("OSC 8 含空格的链接文本保持为一条完整链接", async () => {
+  await withCore({ cols: 40, rows: 5 }, async (core) => {
+    await core.write("\x1b[2J\x1b[H\x1b]8;;https://example.com/open\x07Open Docs\x1b]8;;\x07");
+    await core.write(" plain \x1b]8;;https://example.com/report\x07View  Report\x1b]8;;\x07");
+    const links = core.snapshot(1).links ?? [];
+    assert.equal(links.length, 2, "含空格的链接不能被切碎");
+    assert.equal(links[0]?.text, "Open Docs");
+    assert.equal(links[0]?.region.x, 0);
+    assert.equal(links[0]?.region.width, 9, "Open Docs 共 9 格");
+    assert.equal(links[1]?.text, "View  Report", "连续空格按原样保留");
+    assert.equal(links[1]?.region.x, 16, "region 起点跳过前导空格后的真实文字");
+    assert.equal(links[1]?.region.width, 12);
+  });
+});
+
+test("OSC 8 超过 300 字符的跨行链接按行守卫，不被 256 字符截断", async () => {
+  await withCore({ cols: 20, rows: 30 }, async (core) => {
+    // 20 列 × 20 行 = 400 格，远超 MAX_LINK_LINES 按单元格误判时的 256 格上限。
+    await core.write("\x1b[2J\x1b[H\x1b]8;;https://example.com/very-long\x07");
+    for (let row = 0; row < 20; row += 1) await core.write("0123456789".repeat(2));
+    await core.write("\x1b]8;;\x07");
+    const links = core.snapshot(1).links ?? [];
+    assert.equal(links.length, 20, "每一行都应属于该链接");
+    assert.equal(links.at(-1)?.region.y, 19, "最后一行（第 400 格）仍属于该链接");
+    assert.ok(links.every((item) => item.region.width === 20));
+  });
+});
+
 test("OSC 8 内容覆写后链接失效", async () => {
   await withCore({}, async (core) => {
     await core.write(link("https://example.com/overwrite", "OPEN"));

@@ -525,9 +525,8 @@ export class HeadlessTerminalCore {
     let column = active.startCol;
     // 终端 buffer 行数本身有界；守卫只防御异常的大跨度，按行而非单元格计数，
     // 否则 100 列终端上跨 20 行的链接就会被截断。
-    let guard = 0;
     while (line < endLine || (line === endLine && column < endCol)) {
-      if (guard++ > MAX_LINK_LINES) break;
+      if (line - active.startLine >= MAX_LINK_LINES) break;
       const row = buffer.getLine(line);
       const cell = row?.getCell(column, reusableCell);
       const width = cell?.getWidth() ?? 1;
@@ -571,12 +570,23 @@ export class HeadlessTerminalCore {
       let index = 0;
       let run: { text: string; startX: number; y: number; width: number } | undefined;
       const flush = (): void => {
-        if (!run || !run.text.trim()) return;
+        if (!run) return;
+        // 链接内部匹配区间内的空格属于链接文本；只在行尾/离开链接/被覆写时结算，
+        // 并去掉首尾多余空白、同步修正 region 起点与宽度。
+        const leading = run.text.length - run.text.trimStart().length;
+        const text = run.text.trim();
+        if (!text) {
+          run = undefined;
+          return;
+        }
+        const startX = run.startX + leading;
+        // 每个被修剪的空白格宽度为 1，直接从总宽度中扣除。
+        const width = run.width - (run.text.length - text.length);
         links.push({
           uri: span.uri,
           ...(span.id === undefined ? {} : { id: span.id }),
-          text: run.text,
-          region: { x: run.startX, y: run.y, width: run.width, height: 1 },
+          text,
+          region: { x: startX, y: run.y, width, height: 1 },
         });
         run = undefined;
       };
@@ -590,15 +600,17 @@ export class HeadlessTerminalCore {
           column += 1;
         } else {
           const expected = span.cells[index++];
-          if (chars !== expected || !chars.trim() || y < 0 || y >= this.terminal.rows) {
+          if (chars !== expected || y < 0 || y >= this.terminal.rows) {
             flush();
           } else {
+            // 空格子 getChars() 为空串；按宽度补成空格以保留在链接文本中。
+            const piece = chars || (width === 1 ? " " : " ".repeat(width));
             if (run && run.y === y && run.startX + run.width === column) {
-              run.text += chars;
+              run.text += piece;
               run.width += width;
             } else {
               flush();
-              run = { text: chars, startX: column, y, width };
+              run = { text: piece, startX: column, y, width };
             }
           }
           column += width;
