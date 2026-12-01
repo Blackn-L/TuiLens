@@ -139,10 +139,13 @@ async function failureEvidence(
   const source = error instanceof Error ? error : new Error(String(error));
   const code = error instanceof TuiLensError ? error.code : "TEST_FAILED";
   const message = source.message;
+  const previous = error instanceof TuiLensAssertionError ? error.assertion : undefined;
+  const expected = previous?.expected ?? "callback succeeded";
+  const actual = previous?.actual ?? message;
   if (!htmlOnFailure) {
     return error instanceof TuiLensAssertionError
       ? error
-      : new TuiLensAssertionError(code, message, { expected: "callback succeeded", actual: message });
+      : new TuiLensAssertionError(code, message, { expected, actual }, { cause: source });
   }
   let screenshot: string | undefined;
   let screen: string | undefined;
@@ -160,40 +163,54 @@ async function failureEvidence(
   } catch {
     // 证据采集失败不能掩盖原始失败。
   }
-  // 报告路径指向实际写出的单文件 HTML；不留下从未落盘的悬空 JSON 路径。
-  const reportId = randomUUID();
-  const target = join(artifactDir, `harness-${reportId}.html`);
-  const result: ScenarioResult = {
-    pass: false,
-    reportPath: target,
-    ...(app.session.renderer ? { renderer: app.session.renderer } : {}),
-    ...(app.session.terminalProfile ? { terminalProfile: app.session.terminalProfile } : {}),
-    cols: app.session.cols,
-    rows: app.session.rows,
-    steps: [
-      {
-        index: 0,
-        type: "callback",
-        elapsedMs: 0,
-        detail: excerpt(screen === undefined ? [] : [screen]),
-        error: {
-          code,
-          message,
-          ...(screenshot ? { artifact: screenshot } : {}),
-          ...(snapshotJson === undefined ? {} : { snapshot: snapshotJson }),
+  // 报告生成与落盘是尽力而为：任何失败都不能掩盖测试本身抛出的原始异常。
+  let htmlReport: string | undefined;
+  try {
+    // 报告路径指向实际写出的单文件 HTML；不留下从未落盘的悬空 JSON 路径。
+    const target = join(artifactDir, `harness-${randomUUID()}.html`);
+    const result: ScenarioResult = {
+      pass: false,
+      reportPath: target,
+      ...(app.session.renderer ? { renderer: app.session.renderer } : {}),
+      ...(app.session.terminalProfile ? { terminalProfile: app.session.terminalProfile } : {}),
+      cols: app.session.cols,
+      rows: app.session.rows,
+      steps: [
+        {
+          index: 0,
+          type: "callback",
+          elapsedMs: 0,
+          detail: excerpt(screen === undefined ? [] : [screen]),
+          error: {
+            code,
+            message,
+            ...(previous ? { expected: previous.expected, actual: previous.actual } : {}),
+            ...(screenshot ? { artifact: screenshot } : {}),
+            ...(snapshotJson === undefined ? {} : { snapshot: snapshotJson }),
+          },
         },
-      },
-    ],
-    ...(screenshot ? { failureScreenshot: screenshot } : {}),
-  };
-  await mkdir(artifactDir, { recursive: true, mode: 0o700 });
-  const report = await renderScenarioHtmlReport(result);
-  await writeHtmlReport(target, report);
-  return new TuiLensAssertionError(code, message, {
-    expected: "callback succeeded",
-    actual: message,
-    ...(screenshot ? { artifact: screenshot } : {}),
-    ...(screen === undefined ? {} : { screen }),
-    htmlReport: target,
-  });
+      ],
+      ...(screenshot ? { failureScreenshot: screenshot } : {}),
+    };
+    await mkdir(artifactDir, { recursive: true, mode: 0o700 });
+    const report = await renderScenarioHtmlReport(result);
+    await writeHtmlReport(target, report);
+    htmlReport = target;
+  } catch {
+    // 证据报告失败不改变测试结论；下方仍抛出携带原始信息的错误。
+  }
+  const artifact = previous?.artifact ?? screenshot;
+  return new TuiLensAssertionError(
+    code,
+    message,
+    {
+      expected,
+      actual,
+      // 已有断言证据优先；新采集的截图/画面只在原来没有时补充。
+      ...(artifact ? { artifact } : {}),
+      ...(previous?.screen === undefined ? (screen === undefined ? {} : { screen }) : { screen: previous.screen }),
+      ...(htmlReport ? { htmlReport } : {}),
+    },
+    { cause: source }
+  );
 }

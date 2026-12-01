@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -250,6 +250,77 @@ process.stdin.resume();
       },
       { artifactDir: directory }
     );
+  } finally {
+    await rm(directory, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+test("withTerminal 失败时保留原断言信息、cause 堆栈，且报告写失败不吞原始错误", { timeout: 60_000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-harness-preserve-"));
+  try {
+    // 1) 回调内已有的断言错误：expected/actual/artifact 必须原样保留，仅追加 htmlReport。
+    let failure: unknown;
+    try {
+      await withTerminal(
+        { command: process.execPath, args: fixture, cols: 40, rows: 8 },
+        async (app) => {
+          await app.expectText("NEVER_THERE", { timeoutMs: 300 });
+        },
+        { artifactDir: directory }
+      );
+    } catch (error) {
+      failure = error;
+    }
+    assert.ok(failure instanceof TuiLensAssertionError);
+    assert.equal(failure.code, "EXPECT_TEXT_FAILED");
+    assert.match(failure.assertion.expected, /NEVER_THERE/u, "原 expected 不能被泛化文案覆盖");
+    assert.match(failure.assertion.actual, /not found/u, "原 actual 不能被泛化文案覆盖");
+    assert.ok(failure.assertion.artifact, "原断言附带的截图路径必须保留");
+    assert.match(failure.assertion.screen ?? "", /READY/u);
+    assert.ok(failure.assertion.htmlReport, "仍应追加 HTML 报告路径");
+    assert.ok(failure.cause instanceof TuiLensAssertionError, "原始断言错误应挂在 cause 上");
+    assert.equal((failure.cause as TuiLensAssertionError).code, "EXPECT_TEXT_FAILED");
+    assert.match((failure.cause as Error).stack ?? "", /expectText/u, "原始堆栈应可追溯");
+
+    // 2) 普通 Error：message/code 保留，cause 指向原始错误实例。
+    const original = new Error("plain boom");
+    let wrapped: unknown;
+    try {
+      await withTerminal(
+        { command: process.execPath, args: fixture, cols: 40, rows: 8 },
+        async () => {
+          throw original;
+        },
+        { artifactDir: directory }
+      );
+    } catch (error) {
+      wrapped = error;
+    }
+    assert.ok(wrapped instanceof TuiLensAssertionError);
+    assert.equal(wrapped.message, "plain boom");
+    assert.equal(wrapped.cause, original);
+    assert.equal(wrapped.assertion.expected, "callback succeeded");
+    assert.equal(wrapped.assertion.actual, "plain boom");
+
+    // 3) HTML 报告落盘失败：不得掩盖测试本身抛出的原始异常。
+    const blockingFile = join(directory, "not-a-directory");
+    await writeFile(blockingFile, "occupied");
+    let unwritten: unknown;
+    try {
+      await withTerminal(
+        { command: process.execPath, args: fixture, cols: 40, rows: 8 },
+        async () => {
+          throw new Error("real test failure");
+        },
+        { artifactDir: blockingFile }
+      );
+    } catch (error) {
+      unwritten = error;
+    }
+    assert.ok(unwritten instanceof TuiLensAssertionError);
+    assert.equal(unwritten.message, "real test failure", "原始失败原因必须原样抛出");
+    assert.equal(unwritten.assertion.htmlReport, undefined, "报告未能写出时不应伪造路径");
+    assert.ok(unwritten.cause instanceof Error);
   } finally {
     await rm(directory, { recursive: true, force: true, maxRetries: 5 });
   }

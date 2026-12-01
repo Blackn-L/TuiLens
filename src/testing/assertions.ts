@@ -27,9 +27,10 @@ export class TuiLensAssertionError extends TuiLensError {
       screen?: string;
       /** withTerminal 失败时自动生成的单文件 HTML 证据报告路径。 */
       htmlReport?: string;
-    }
+    },
+    options?: ErrorOptions
   ) {
-    super(code, message, assertion);
+    super(code, message, assertion, undefined, options);
     this.name = "TuiLensAssertionError";
   }
 }

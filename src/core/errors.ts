@@ -10,9 +10,10 @@ export class TuiLensError extends Error {
     public readonly code: string,
     message: string,
     public readonly details?: unknown,
-    messageEn = englishMessage(code)
+    messageEn = englishMessage(code),
+    options?: ErrorOptions
   ) {
-    super(message);
+    super(message, options);
     this.name = "TuiLensError";
     this.messageZh = message;
     this.messageEn = messageEn;
