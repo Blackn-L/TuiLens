@@ -37,10 +37,7 @@ screenshots, compare baseline/actual/diff images, performance baselines and the 
 The manifest is embedded in the HTML as `application/json`. The SDK can also write it separately:
 
 ```ts
-import {
-  buildPerfEvidence,
-  writeEvidenceManifest,
-} from "tuilens";
+import { buildPerfEvidence, writeEvidenceManifest } from "tuilens";
 
 const manifest = await buildPerfEvidence(result);
 await writeEvidenceManifest("artifacts/evidence.json", manifest);
@@ -74,6 +71,10 @@ tuilens report artifacts/session.recording.jsonl --out recording-report.html
 ```
 
 `report` does not start the daemon. It reads at most 64 MiB of JSON/JSONL.
+Because the input file is treated as untrusted, screenshots are only inlined when they are real
+PNG/JPEG/WebP files located inside the directory tree of the input file; anything else is shown as
+"Not inlined". Keep the JSON next to its screenshots (the default artifact layout) so the report
+keeps its images.
 
 ## Report contents
 

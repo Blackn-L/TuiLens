@@ -190,13 +190,14 @@ terminal_launch
 
 MCP 服务提供只读资源：
 
-| URI | 内容 |
-| --- | --- |
-| `tuilens://sessions` | 当前 MCP 实例持有的会话元数据。 |
-| `tuilens://sessions/{id}/screen` | 无浏览器的 compact 文本画面。 |
-| `tuilens://sessions/{id}/screenshot` | 当前 PNG，32 MiB 上限。 |
-| `tuilens://sessions/{id}/metrics` | 背压、队列与协议应答计数。 |
-| `tuilens://artifacts/{name}` | 报告、差异图、截图或录制，16 MiB 上限。 |
+| URI                                  | 内容                                               |
+| ------------------------------------ | -------------------------------------------------- |
+| `tuilens://sessions`                 | 当前 MCP 实例持有的会话元数据。                    |
+| `tuilens://sessions/{id}/screen`     | 无浏览器的 compact 文本画面。                      |
+| `tuilens://sessions/{id}/screenshot` | 当前 PNG，32 MiB 上限。                            |
+| `tuilens://sessions/{id}/metrics`    | 背压、队列与协议应答计数。                         |
+| `tuilens://sessions/{id}/clipboard`  | 只读 OSC 52 内存虚拟剪贴板，绝不触碰宿主机剪贴板。 |
+| `tuilens://artifacts/{name}`         | 报告、差异图、截图或录制，16 MiB 上限。            |
 
 artifact 名称必须相对于 `TUILENS_HOME/artifacts`。绝对路径、`..`、NUL 字节和符号链接逃逸会在
 `resolve` 与 `realpath` 两层包含检查后被拒绝。
@@ -266,18 +267,18 @@ Prompt 文案和描述跟随 `TUILENS_LANG`（默认英文，`zh-CN` 为中文�
 
 ## 常见问题
 
-| 现象 | 可能原因 | 处理方式 |
-| --- | --- | --- |
-| `spawn tuilens ENOENT` | GUI 客户端没有继承 shell `PATH` | 使用 `tuilens mcp-config --client <客户端> --mode absolute` |
-| `Cannot find module .../cli.js` | 绝对配置指向已删除的安装 | 重新安装 TuiLens 并用 `--mode absolute` 重新生成 |
-| Windows 上 npm 重命名全局 `tuilens` 目录时报 `EBUSY` | 正在运行的 daemon 可能仍占用 ConPTY 文件 | 等活动任务结束，运行 `tuilens shutdown`，待 daemon 退出后重试安装。[Windows 升级步骤](GETTING-STARTED.md#windows-全局升级) |
-| 升级后会话归属鉴权失败 | 旧版 daemon 仍在运行 | 完成现有工作后运行 `tuilens shutdown`，用新版程序重启 MCP 客户端。并行使用两个版本时，请分别使用独立的安装目录和 `TUILENS_HOME`。 |
-| 重启后没有工具 | 客户端没有重新加载 MCP 配置 | 重启客户端或新开会话 |
-| `node-pty` 安装失败 | pnpm/npm 阻止了构建脚本，或缺少 C++ 工具 | 用 `pnpm approve-builds -g` 批准 `node-pty`，或安装构建工具 |
-| 浏览器启动失败 | 没有检测到 Chrome/Edge/Chromium | 安装浏览器或运行 `npx playwright-core install chromium` |
-| 相对命令找不到 | 客户端工作目录与 shell 不同 | 在工具参数中使用绝对 `cwd` 和程序路径 |
-| `mcp` 看起来一直挂起 | stdio 服务正在等待 JSON-RPC 输入 | 通过 MCP 客户端测试，不要当成交互式命令 |
-| 不确定环境是否就绪 | 运行时、PTY、存储或 daemon 状态异常 | 运行 `tuilens doctor` |
+| 现象                                                 | 可能原因                                 | 处理方式                                                                                                                          |
+| ---------------------------------------------------- | ---------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `spawn tuilens ENOENT`                               | GUI 客户端没有继承 shell `PATH`          | 使用 `tuilens mcp-config --client <客户端> --mode absolute`                                                                       |
+| `Cannot find module .../cli.js`                      | 绝对配置指向已删除的安装                 | 重新安装 TuiLens 并用 `--mode absolute` 重新生成                                                                                  |
+| Windows 上 npm 重命名全局 `tuilens` 目录时报 `EBUSY` | 正在运行的 daemon 可能仍占用 ConPTY 文件 | 等活动任务结束，运行 `tuilens shutdown`，待 daemon 退出后重试安装。[Windows 升级步骤](GETTING-STARTED.md#windows-全局升级)        |
+| 升级后会话归属鉴权失败                               | 旧版 daemon 仍在运行                     | 完成现有工作后运行 `tuilens shutdown`，用新版程序重启 MCP 客户端。并行使用两个版本时，请分别使用独立的安装目录和 `TUILENS_HOME`。 |
+| 重启后没有工具                                       | 客户端没有重新加载 MCP 配置              | 重启客户端或新开会话                                                                                                              |
+| `node-pty` 安装失败                                  | pnpm/npm 阻止了构建脚本，或缺少 C++ 工具 | 用 `pnpm approve-builds -g` 批准 `node-pty`，或安装构建工具                                                                       |
+| 浏览器启动失败                                       | 没有检测到 Chrome/Edge/Chromium          | 安装浏览器或运行 `npx playwright-core install chromium`                                                                           |
+| 相对命令找不到                                       | 客户端工作目录与 shell 不同              | 在工具参数中使用绝对 `cwd` 和程序路径                                                                                             |
+| `mcp` 看起来一直挂起                                 | stdio 服务正在等待 JSON-RPC 输入         | 通过 MCP 客户端测试，不要当成交互式命令                                                                                           |
+| 不确定环境是否就绪                                   | 运行时、PTY、存储或 daemon 状态异常      | 运行 `tuilens doctor`                                                                                                             |
 
 ## 安全
 

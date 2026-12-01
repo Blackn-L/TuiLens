@@ -30,7 +30,8 @@ export interface HtmlReportOptions {
   maxRecordingTextBytes?: number;
   /**
    * 允许内联的图片根目录（realpath 后比较）。缺省不限制；离线 `tuilens report`
-   * 传入输入文件目录与 artifactDir，防止恶意 JSON 把任意本地文件嵌进报告。
+   * 自动加入输入文件所在目录，调用方可用此字段追加额外目录。
+   * 只应传入可信路径；绝不能让不可信 JSON 控制这个值。
    */
   inlineRoots?: string[];
 }
@@ -307,7 +308,8 @@ export async function renderEvidenceFileHtmlReport(
   options: HtmlReportOptions = {}
 ): Promise<HtmlReportResult> {
   const extension = extname(inputPath).toLowerCase();
-  // 离线 JSON 来自不可信来源：只允许内联输入文件目录树与 artifactDir 内的真实图片。
+  // 离线 JSON 来自不可信来源：默认只允许内联输入文件目录树内的真实图片；
+  // 调用方通过 options.inlineRoots 显式追加的目录也会被信任。
   const { inlineRoots: extraRoots, ...rest } = options;
   const trusted = resolve(inputPath);
   const offline: HtmlReportOptions = { ...rest, inlineRoots: [dirname(trusted), ...(extraRoots ?? [])] };

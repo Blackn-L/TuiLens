@@ -70,7 +70,8 @@ The browser adapter supports:
   underlay canvas, zero and positive layers above the text on the overlay canvas. Within one
   canvas, placements are drawn by ascending `z` and then by insertion order.
 - Source rectangle crop `x/y/w/h` (non-negative integers), clamped to the image bounds;
-  a crop origin outside the image or an empty clamped rectangle is rejected.
+  `w=0` or `h=0` extends to the image's right/bottom edge (protocol semantics).
+  A crop origin outside the image or an empty clamped rectangle is rejected.
 - Relative placement `P=<imageId>,Q=<placementId>,H=<dx>,V=<dy>` resolved against an existing
   parent placement, with a recursion depth limit of 8 and cycle detection. The child follows the
   parent while scrolling and stops drawing if the parent is deleted.

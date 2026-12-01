@@ -197,6 +197,9 @@ export function installKittyRuntime(diacritics: number[]): void {
         const key = `${parent.id}:${parent.placementId}`;
         if (visited.has(key)) return undefined;
         visited.add(key);
+        // 协议规定相对放置随父放置"被删除或其字符格被覆盖"而作废；
+        // 父放置的占位格全部 damaged 即视为已覆盖，子放置不再绘制。
+        if (!parent.virtual && parent.damaged.size >= parent.columns * parent.rows) return undefined;
         offsetX += current.relative.dx;
         offsetY += current.relative.dy;
         current = parent;

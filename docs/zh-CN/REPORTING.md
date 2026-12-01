@@ -35,10 +35,7 @@ kind 为 `scenario`、`scenario-matrix`、`perf`、`perf-matrix` 或 `recording`
 manifest 以 `application/json` 内嵌在 HTML 中，也可由 SDK 单独写出：
 
 ```ts
-import {
-  buildPerfEvidence,
-  writeEvidenceManifest,
-} from "tuilens";
+import { buildPerfEvidence, writeEvidenceManifest } from "tuilens";
 
 const manifest = await buildPerfEvidence(result);
 await writeEvidenceManifest("artifacts/evidence.json", manifest);
@@ -70,6 +67,9 @@ tuilens report artifacts/session.recording.jsonl --out recording-report.html
 ```
 
 `report` 不启动 daemon，JSON/JSONL 输入最多读取 64 MiB。
+输入文件被视为不可信来源：只有位于输入文件所在目录树内、且文件头为真实 PNG/JPEG/WebP 的截图
+才会被内联，其余显示为"Not inlined"。请让 JSON 与截图放在同一目录（默认 artifact 布局），
+报告才能保留图片。
 
 ## 报告内容
 

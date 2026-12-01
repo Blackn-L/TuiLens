@@ -518,6 +518,16 @@ test("Kitty 相对放置 P/Q/H/V 跟随父放置，非法与循环引用拒绝",
     assert.deepEqual(childCenter, [0, 0, 255], "子放置中心应为蓝色");
     const parentCenter = pixel(image.png, Math.floor(cellWidth * 1.5), Math.floor(cellHeight * 1.5));
     assert.deepEqual(parentCenter, [255, 0, 0], "父放置中心应为红色");
+    // 协议：父放置的字符格被全部覆盖后，相对子放置随之作废（无需显式 a=d）。
+    await engine.write(`${ESC}[2;2HXXXX${ESC}[3;2HXXXX`);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const orphan = await engine.screenshot();
+    assert.equal(count(orphan.png, [255, 0, 0]), 0, "父图应已被覆盖");
+    assert.equal(count(orphan.png, [0, 0, 255]), 0, "父放置全部覆盖后子放置必须级联作废");
+    // 恢复父放置，子放置应重新可见。
+    await engine.write(`${ESC}[2;2H` + apc("a=p,i=81,p=1,c=2,r=2,C=1"));
+    const restored = await engine.screenshot();
+    assert.ok(count(restored.png, [0, 0, 255]) > 50, "父放置恢复后子放置应重新绘制");
     // 父放置不存在时拒绝。
     await engine.write(apc("a=p,i=82,p=2,P=81,Q=99,H=1,V=1,C=1"));
     assert.ok(responses.at(-1)?.includes("ENOENT:parent placement not found"));

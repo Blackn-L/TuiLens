@@ -330,6 +330,7 @@ test("JSON CLI 跨进程会话与 MCP 共享核心，断开回收拥有的会话
     assert.ok(resourceUris.has(`tuilens://sessions/${mcpSession.id}/screen`));
     assert.ok(resourceUris.has(`tuilens://sessions/${mcpSession.id}/screenshot`));
     assert.ok(resourceUris.has(`tuilens://sessions/${mcpSession.id}/metrics`));
+    assert.ok(resourceUris.has(`tuilens://sessions/${mcpSession.id}/clipboard`));
     assert.ok(resources.resources.some((resource) => resource.uri.startsWith("tuilens://artifacts/")));
     const templates = await client.listResourceTemplates();
     assert.deepEqual(
