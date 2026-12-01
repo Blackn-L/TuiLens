@@ -82,6 +82,32 @@ tuilens report artifacts/session.recording.jsonl --out recording-report.html
 
 ![显示耗时和内存测量结果的性能证据报告](../assets/evidence-report.png)
 
+## 场景步骤 Diff
+
+场景时间轴现在会记录每一步在屏幕上改了什么。每条成功步骤执行后，执行器捕获相对上一步的
+轻量文本 Diff，HTML 报告在该步骤下方渲染为可折叠的 **Text diff** 块：
+
+- 每个变更行显示 `y` 行号、红色 `-` 前缀的旧行和绿色 `+` 前缀的新行。
+- `region x,y widthxheight` 标签显示变更包围盒；表格上方显示参与对比的帧范围。
+- 没有可见变化的步骤不渲染该块。
+
+Diff 有界，整屏刷新也不会撑爆报告：单步最多 **32 行变更**，每行 `before`/`after` 各不超过
+**240 字符**。触及任一上限时块标记 `truncated`，其余行被丢弃。
+
+SDK 层通过 `ScenarioResult.steps[].diff` 暴露同样的数据：
+
+```ts
+interface StepDiff {
+  baseFrameId: number;
+  targetFrameId: number;
+  changedLines: { y: number; before: string; after: string }[];
+  changedRegion?: { x: number; y: number; width: number; height: number };
+  truncated?: boolean;
+}
+```
+
+步骤没有文本变化，或基线帧已被淘汰时，省略 `diff`。Diff 采集失败不会导致步骤失败。
+
 ## 安全与边界
 
 - HTML 只使用内联 CSS、JavaScript 与 SVG，不请求 CDN、外部字体、外部脚本或远程图片，

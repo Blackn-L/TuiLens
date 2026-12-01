@@ -24,6 +24,30 @@ speed=0 立即应用；正数按比例保留间隔，单步延迟超过 30 秒�
 
 回放检验终端渲染；应用行为测试需要实际程序和受控负载。
 
+### 跳转到时间轴中间点
+
+CLI：`replay <录制文件> [--speed 0] [--at-ms <毫秒>] [--at-event <序号>] [--no-screenshot]`。
+`--at-ms` 与 `--at-event` 让回放停在中间帧；`--no-screenshot` 跳过 PNG 输出且不启动 Chromium。
+
+```sh
+tuilens replay artifacts/session.recording.jsonl --at-ms 1500
+tuilens replay artifacts/session.recording.jsonl --at-event 40
+tuilens replay artifacts/session.recording.jsonl --at-event 40 --no-screenshot
+```
+
+SDK：`replayRecording(path, { untilMs, untilEvent, screenshot })`。
+
+| 选项 | 行为 |
+| --- | --- |
+| `untilMs` | 仅应用 `atMs <= untilMs` 的事件，其后事件跳过。整数 `0..604800000`。 |
+| `untilEvent` | 仅应用前 N 条事件。1 起算的整数 `1..100000`。 |
+| `screenshot` | 默认 `true`。设为 `false` 时走纯无头核心，不启动浏览器，只写 JSON 结果。 |
+
+`ReplayResult` 新增 `stoppedAtMs`（最后一条已应用事件的时间戳，未应用任何事件时为 `0`）、
+`totalEvents` 与 `totalDurationMs`（end 事件时间戳），三者描述整份录制，不受 `untilMs`/`untilEvent` 影响。
+`screenshot: false` 时 `screenshot` 为 `null`，JSON 结果仍包含最终 snapshot。
+`untilMs` 与 `untilEvent` 可同时指定，回放在先到达的边界停止。非法值在创建引擎前即被拒绝。
+
 ## 场景
 
 场景包含 version:1、launch 和最多 500 个 steps。

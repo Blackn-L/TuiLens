@@ -283,7 +283,7 @@ test("profile 录制在源文件删除后仍保留图片能力", { timeout: 30_0
     await rm(profilePath);
     const replay = await manager.replay(session.recordingPath!);
     assert.equal(replay.renderer, "dom");
-    assert.equal(redPixels(await readFile(replay.screenshot.path)), 192);
+    assert.equal(redPixels(await readFile(replay.screenshot!.path)), 192);
   } finally {
     await manager.closeAll();
     await rm(directory, { recursive: true, force: true, maxRetries: 5 });

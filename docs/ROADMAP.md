@@ -18,9 +18,17 @@
 - Performance scenarios with baselines and regression gating (0.5).
 - Assertion layer, JUnit output and CI evidence archiving (0.5).
 - Local `doctor` diagnostics, daemon counters and idempotent shutdown (0.5).
+- OSC 8 hyperlink tracking, OSC 52 session virtual clipboard, Kitty `o=z` / `z` layering / source crop /
+  relative placement, replay seeking with `--at-ms` / `--at-event` / `--no-screenshot`, per-step text diffs
+  in scenario reports, and the `tuilens/testing` harness with `expectLink` / `expectClipboard` (0.7.0).
+
+## 0.7.0
+
+0.7.0 adds the terminal protocol depth, replay seeking, step diffs and testing fixtures listed above.
+See [Testing fixtures](TESTING.md), [Images](IMAGES.md), [Recording](RECORDING.md) and
+[Evidence reports](REPORTING.md) for the new surfaces.
 
 ## 0.5.x plan
-
 0.5.1–0.5.5 are landed. Version 0.6.0 completed the architecture and reporting work. The current
 release, 0.6.1, adds MCP session ownership and explicit handoff. It also fixes caller-relative paths,
 Unicode diff regions and performance baseline reporting.

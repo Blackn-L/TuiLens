@@ -7,12 +7,28 @@ import type {
   InputAction,
   LaunchOptions,
   ProgressReporter,
+  Region,
   RendererKind,
+  SnapshotLineChange,
   WaitCondition,
 } from "../core/types.js";
 import type { SessionManager } from "../session/manager.js";
 import { scenarioSchema, type ScenarioSpec } from "./schema.js";
 import type { VisualOptions } from "../visual/artifacts.js";
+
+/** 单步最多保留的文本变更行数；超出时记录 truncated，避免刷屏撑爆报告 JSON。 */
+export const MAX_STEP_DIFF_LINES = 32;
+/** 单行 before/after 各自的字符上限。 */
+export const MAX_STEP_DIFF_LINE_CHARS = 240;
+
+/** 步骤执行后相对上一步的轻量文本变更摘要；仅输出，不属于场景输入 schema。 */
+export interface StepDiff {
+  baseFrameId: number;
+  targetFrameId: number;
+  changedLines: SnapshotLineChange[];
+  changedRegion?: Region;
+  truncated?: boolean;
+}
 
 export interface ScenarioResult {
   pass: boolean;
@@ -29,6 +45,8 @@ export interface ScenarioResult {
     elapsedMs: number;
     result?: unknown;
     error?: unknown;
+    /** 相对上一条成功步骤的文本变更；无法取得基线帧时省略。 */
+    diff?: StepDiff;
   }[];
   failureScreenshot?: string;
   cleanupError?: unknown;
@@ -122,6 +140,8 @@ async function runScenarioSingle(
     result.rows = launched.rows;
     if (launched.terminalProfile) result.terminalProfile = launched.terminalProfile;
     if (launched.renderer) result.renderer = launched.renderer;
+    // 第一步的 diff 基线取启动后的首帧；失败时留空，由后续步骤重新建立基线。
+    let baselineFrameId = await initialFrameId(manager, id);
     for (const [index, step] of spec.steps.entries()) {
       const started = performance.now();
       const record: ScenarioResult["steps"][number] = {
@@ -134,6 +154,7 @@ async function runScenarioSingle(
       result.steps.push(record);
       try {
         if (signal?.aborted) throw new TuiLensError("ABORTED", "场景已取消");
+        let stepFrameId: number | undefined;
         switch (step.type) {
           case "input":
             await manager.input(id, step.action as InputAction, undefined, signal ? { signal } : {});
@@ -147,7 +168,8 @@ async function runScenarioSingle(
               ...(step.timeoutMs === undefined ? {} : { timeoutMs: step.timeoutMs }),
               ...(signal ? { signal } : {}),
             });
-            record.result = { frameId: waited.observation.snapshot.frameId };
+            stepFrameId = waited.observation.snapshot.frameId;
+            record.result = { frameId: stepFrameId };
             break;
           }
           case "observe": {
@@ -161,6 +183,7 @@ async function runScenarioSingle(
               },
               signal ? { signal } : {}
             );
+            stepFrameId = observation.snapshot.frameId;
             record.result = observation.screenshot;
             break;
           }
@@ -179,6 +202,12 @@ async function runScenarioSingle(
             if (!comparison.pass) throw new TuiLensError("VISUAL_MISMATCH", "视觉比较超过允许差异", comparison);
           }
         }
+        if (baselineFrameId !== undefined) {
+          const diff = await captureStepDiff(manager, id, baselineFrameId, signal);
+          if (diff) record.diff = diff;
+        }
+        // 以本步结束后的帧作为下一步基线；observe/wait 已返回帧时复用，避免多余整屏读取。
+        baselineFrameId = stepFrameId ?? record.diff?.targetFrameId ?? baselineFrameId;
       } catch (error) {
         record.error = errorRecord(error);
         throw error;
@@ -218,6 +247,67 @@ async function runScenarioSingle(
     await writeFile(result.reportPath, JSON.stringify(result, null, 2), { mode: 0o600 });
   }
   return result;
+}
+
+/** 启动后首帧作为第一步的 diff 基线；会话立即退出等情况返回 undefined，不阻断场景。 */
+async function initialFrameId(manager: SessionManager, id: string): Promise<number | undefined> {
+  try {
+    const observation = await manager.observe(id, { view: "compact", screenshot: false });
+    return observation.snapshot.frameId;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * 相对基线帧捕获轻量文本变更。基线帧已被会话帧历史淘汰（fallbackFull）或观察失败时返回 undefined；
+ * diff 采集是报告增强，不得把一个成功的步骤变成失败。
+ */
+async function captureStepDiff(
+  manager: SessionManager,
+  id: string,
+  fromFrameId: number,
+  signal?: AbortSignal
+): Promise<StepDiff | undefined> {
+  try {
+    const observation = await manager.observe(
+      id,
+      { view: "diff", screenshot: false, fromFrameId },
+      signal ? { signal } : {}
+    );
+    const diff = observation.diff;
+    if (!diff || diff.fallbackFull) return undefined;
+    const changedLines: SnapshotLineChange[] = [];
+    let truncated = false;
+    for (const line of diff.changedLines) {
+      if (changedLines.length >= MAX_STEP_DIFF_LINES) {
+        truncated = true;
+        break;
+      }
+      const before = line.before;
+      const after = line.after;
+      if (before.length > MAX_STEP_DIFF_LINE_CHARS || after.length > MAX_STEP_DIFF_LINE_CHARS) truncated = true;
+      changedLines.push({
+        y: line.y,
+        before: before.slice(0, MAX_STEP_DIFF_LINE_CHARS),
+        after: after.slice(0, MAX_STEP_DIFF_LINE_CHARS),
+      });
+    }
+    if (!changedLines.length) return undefined;
+    // 区域只覆盖实际保留的行；截断后仍报完整区域会误导读者和按区域截图的 SDK 消费者。
+    const rows = changedLines.map((line) => line.y);
+    const top = Math.min(...rows);
+    const bottom = Math.max(...rows) + 1;
+    return {
+      baseFrameId: diff.baseFrameId,
+      targetFrameId: diff.targetFrameId,
+      changedLines,
+      ...(diff.changedRegion ? { changedRegion: { ...diff.changedRegion, y: top, height: bottom - top } } : {}),
+      ...(truncated ? { truncated: true } : {}),
+    };
+  } catch {
+    return undefined;
+  }
 }
 
 function describeStep(step: ScenarioSpec["steps"][number]): string {

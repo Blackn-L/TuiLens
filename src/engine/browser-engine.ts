@@ -57,6 +57,7 @@ async function createEngine(
     onData: options.onData,
     profile,
     ...(options.maxVisualReplayBytes === undefined ? {} : { maxVisualReplayBytes: options.maxVisualReplayBytes }),
+    ...(options.clipboard === undefined ? {} : { clipboard: options.clipboard }),
   });
   let currentCols = options.cols;
   let currentRows = options.rows;
@@ -139,6 +140,8 @@ async function createEngine(
       const active = await activateVisual();
       return active.screenshot(region, screenshotOptions);
     },
+    clipboardState: (selection) => Promise.resolve(core.clipboardState(selection)),
+    setClipboardState: (text, selection) => Promise.resolve(core.setClipboardState(text, selection)),
     async close(): Promise<void> {
       if (closed) return;
       closed = true;

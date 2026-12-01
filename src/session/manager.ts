@@ -9,6 +9,7 @@ import { clickTarget } from "../core/click-target.js";
 import { resolveExecutable } from "../core/executable.js";
 import { progressEmitter } from "../core/progress.js";
 import type {
+  ClipboardState,
   ClickTextOptions,
   EngineFactory,
   InputAction,
@@ -270,6 +271,7 @@ export class SessionManager {
       ...(this.options.fontFamily ? { fontFamily: this.options.fontFamily } : {}),
       ...(this.options.fontFile ? { fontFile: this.options.fontFile } : {}),
       ...(options.renderer === undefined ? {} : { renderer: options.renderer }),
+      ...(options.clipboard === undefined ? {} : { clipboard: options.clipboard }),
     });
     try {
       if (this.disposed) throw new TuiLensError("MANAGER_CLOSED", "管理器在启动期间已关闭");
@@ -492,6 +494,16 @@ export class SessionManager {
   /** 无浏览器调用的计数快照，性能采样不能复用完整 observe。 */
   metrics(id: string): SessionMetrics {
     return this.session(id).metrics();
+  }
+
+  /** 读取会话级内存虚拟剪贴板；off 策略下始终为空。 */
+  clipboard(id: string, selection?: string): Promise<ClipboardState> {
+    return this.session(id).clipboard(selection);
+  }
+
+  /** 直接写入会话级内存虚拟剪贴板，供测试粘贴/读取场景使用。 */
+  setClipboard(id: string, text: string, selection?: string): Promise<ClipboardState> {
+    return this.session(id).setClipboard(text, selection);
   }
 
   async replay(path: string, options: ReplayOptions = {}) {

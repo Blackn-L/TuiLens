@@ -1,12 +1,14 @@
 import { TuiLensError } from "../core/errors.js";
 import { pick } from "../core/i18n.js";
 import type {
+  ClipboardState,
   CursorState,
   InputAction,
   MatchStyle,
   Observation,
   Region,
   SessionInfo,
+  TerminalLink,
   WaitCondition,
 } from "../core/types.js";
 import type { SessionManager } from "../session/manager.js";
@@ -23,6 +25,8 @@ export class TuiLensAssertionError extends TuiLensError {
       artifact?: string;
       /** 失败时刻的画面文本，截断到便于阅读的长度。 */
       screen?: string;
+      /** withTerminal 失败时自动生成的单文件 HTML 证据报告路径。 */
+      htmlReport?: string;
     }
   ) {
     super(code, message, assertion);
@@ -35,6 +39,39 @@ export interface ExpectOptions {
   timeoutMs?: number;
   region?: Region;
   style?: MatchStyle;
+}
+
+/** expectLink 的匹配选项。 */
+export interface ExpectLinkOptions extends Omit<ExpectOptions, "region"> {
+  /** 同时要求链接 id 等于该值；Windows ConPTY 会改写 id，跨平台请改用 idIncludes。 */
+  id?: string;
+  /** 同时要求链接 id 包含该子串；兼容 ConPTY 的 `u-<id>%<n>` 改写格式。 */
+  idIncludes?: string;
+  /** 限定链接所在区域（与链接 region 相交即算）。 */
+  region?: Region;
+}
+
+/** expectClipboard 的匹配选项。 */
+export interface ExpectClipboardOptions extends Omit<ExpectOptions, "region" | "style"> {
+  /** 剪贴板槽位，默认 "c"。 */
+  selection?: string;
+}
+
+function matchesExpected(actual: string, expected: string | RegExp): boolean {
+  return expected instanceof RegExp ? expected.test(actual) : actual === expected;
+}
+
+function describeExpected(expected: string | RegExp): string {
+  return expected instanceof RegExp ? expected.toString() : JSON.stringify(expected);
+}
+
+function intersects(inner: Region, outer: Region): boolean {
+  return (
+    inner.x < outer.x + outer.width &&
+    inner.x + inner.width > outer.x &&
+    inner.y < outer.y + outer.height &&
+    inner.y + inner.height > outer.y
+  );
 }
 
 export interface ScreenSnapshot {
@@ -227,6 +264,96 @@ export class Terminal {
         error
       );
     }
+  }
+
+  /**
+   * 等待并断言视口内存在匹配的 OSC 8 超链接。
+   * `uriOrText` 可以是完整 URI、链接文本，或匹配两者的正则。
+   */
+  async expectLink(uriOrText: string | RegExp, options: ExpectLinkOptions = {}): Promise<TerminalLink> {
+    const timeoutMs = options.timeoutMs ?? 5000;
+    const deadline = performance.now() + timeoutMs;
+    let observed: TerminalLink[] = [];
+    let unavailable: unknown;
+    while (performance.now() < deadline) {
+      try {
+        const observation = await this.manager.observe(
+          this.id,
+          { view: "compact", screenshot: false },
+          { timeoutMs: Math.max(1, deadline - performance.now()) }
+        );
+        observed = observation.snapshot.links ?? [];
+        const match = observed.find(
+          (link) =>
+            (matchesExpected(link.uri, uriOrText) || matchesExpected(link.text, uriOrText)) &&
+            (options.id === undefined || link.id === options.id) &&
+            (options.idIncludes === undefined || (link.id ?? "").includes(options.idIncludes)) &&
+            (options.region === undefined || intersects(link.region, options.region))
+        );
+        if (match) return match;
+      } catch (error) {
+        if (
+          !(error instanceof TuiLensError) ||
+          !["FRAME_PENDING", "OPERATION_TIMEOUT", "SESSION_NOT_FOUND"].includes(error.code)
+        )
+          throw error;
+        unavailable = error;
+        if (error.code === "SESSION_NOT_FOUND") break;
+      }
+      const remaining = deadline - performance.now();
+      if (remaining > 0) await new Promise<void>((resolve) => setTimeout(resolve, Math.min(50, remaining)));
+    }
+    const wanted = describeExpected(uriOrText);
+    const listing = observed.map((link) => link.uri).join(", ");
+    throw await this.fail(
+      "EXPECT_LINK_FAILED",
+      pick(
+        `Expected a hyperlink matching ${wanted}; ${waitedText(timeoutMs)}`,
+        `期望存在匹配 ${wanted} 的超链接，${waitedText(timeoutMs)}`
+      ),
+      pick(`link ${wanted}`, `链接 ${wanted}`),
+      listing
+        ? pick(`links: ${listing}`, `链接：${listing}`)
+        : pick(
+            unavailable ? "could not observe the screen" : "no hyperlinks on screen",
+            unavailable ? "无法读取画面" : "画面无超链接"
+          ),
+      unavailable
+    );
+  }
+
+  /**
+   * 等待并断言会话虚拟剪贴板内容匹配预期（字符串或正则）。
+   * 只读取 TuiLens 的内存剪贴板，不触碰宿主机系统剪贴板。
+   */
+  async expectClipboard(expected: string | RegExp, options: ExpectClipboardOptions = {}): Promise<ClipboardState> {
+    const timeoutMs = options.timeoutMs ?? 5000;
+    const deadline = performance.now() + timeoutMs;
+    let state: ClipboardState | undefined;
+    let unavailable: unknown;
+    while (performance.now() < deadline) {
+      try {
+        state = await this.manager.clipboard(this.id, options.selection);
+        if (matchesExpected(state.content, expected)) return state;
+      } catch (error) {
+        if (!(error instanceof TuiLensError) || error.code !== "SESSION_NOT_FOUND") throw error;
+        unavailable = error;
+        break;
+      }
+      const remaining = deadline - performance.now();
+      if (remaining > 0) await new Promise<void>((resolve) => setTimeout(resolve, Math.min(50, remaining)));
+    }
+    const wanted = describeExpected(expected);
+    throw await this.fail(
+      "EXPECT_CLIPBOARD_FAILED",
+      pick(
+        `Expected clipboard ${options.selection ?? "c"} to match ${wanted}; ${waitedText(timeoutMs)}`,
+        `期望剪贴板 ${options.selection ?? "c"} 匹配 ${wanted}，${waitedText(timeoutMs)}`
+      ),
+      wanted,
+      state ? JSON.stringify(state.content) : pick("clipboard unavailable", "剪贴板不可用"),
+      unavailable
+    );
   }
 
   /** 截图并返回路径，供测试框架归档。 */

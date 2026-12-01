@@ -20,6 +20,7 @@ All results are JSON; coordinates are zero-based character cells.
 
 launch --cwd <path> [--terminal-profile kitty|wezterm|...|<JSON>]
        [--renderer headless|dom|webgl] [--record]
+       [--clipboard off|write-only|read-write]
        [--protocol-replies auto|forward|suppress] [--protocol-reply-latency 250] -- <program> [args...]
                                      headless is the default; dom/webgl activate Chromium on demand
 launch --json <JSON>                 also accepts --file <path> or --stdin
@@ -46,7 +47,9 @@ input-wait <id> <text> [--text expected] [--timeout 10000] [--screenshot]
                                         send one input and wait for a visible result; no automatic retry
 metrics <id>                         counters without screenshots or full-screen reads
 compare <id> --baseline <PNG> [--region x,y,w,h] [--show-cursor]  generate a visual diff and report
-replay <recording> [--speed 0]       replay output offline; does not execute input or programs
+replay <recording> [--speed 0] [--at-ms <ms>] [--at-event <n>] [--no-screenshot]
+                                      replay output offline; does not execute input or programs
+                                      --at-ms/--at-event stop at a timeline point; --no-screenshot skips Chromium
 doctor                               diagnose runtime, browser, PTY, storage and daemon state
 probe [--font-file <path>] [--font-family <css>] [--strict-font]
                                      render fixed glyph samples and report font/grid fingerprints
@@ -83,6 +86,7 @@ const HELP_ZH = `TuiLens ${VERSION} — 面向 Agent 的终端观察与操作
 
 launch --cwd <路径> [--terminal-profile kitty|wezterm|...|<JSON>]
        [--renderer headless|dom|webgl] [--record]
+       [--clipboard off|write-only|read-write]
        [--protocol-replies auto|forward|suppress] [--protocol-reply-latency 250] -- <程序> [参数...]
                                      默认 headless；dom/webgl 按需激活 Chromium
 launch --json <JSON>                 也可使用 --file <文件> 或 --stdin
@@ -109,7 +113,9 @@ input-wait <id> <文本> [--text 确认文本] [--timeout 10000] [--screenshot]
                                         发送一次输入并等待可见结果，不自动重发
 metrics <id>                        无截图、无全屏读取的计数
 compare <id> --baseline <PNG> [--region x,y,w,h] [--show-cursor]  生成视觉差异和报告
-replay <录制文件> [--speed 0]        离线回放输出，不执行输入或程序
+replay <录制文件> [--speed 0] [--at-ms <毫秒>] [--at-event <序号>] [--no-screenshot]
+                                      离线回放输出，不执行输入或程序
+                                      --at-ms/--at-event 停在时间轴中间点；--no-screenshot 不启动 Chromium
 doctor                               诊断运行时、浏览器、PTY、存储和 daemon 状态
 probe [--font-file <路径>] [--font-family <CSS>] [--strict-font]
                                      渲染固定字形样本并报告字体/网格指纹
@@ -252,6 +258,9 @@ async function main(): Promise<void> {
       "max-diff": { type: "string" },
       speed: { type: "string" },
       "allow-truncated": { type: "boolean" },
+      "at-ms": { type: "string" },
+      "at-event": { type: "string" },
+      "no-screenshot": { type: "boolean" },
       nth: { type: "string" },
       unique: { type: "boolean" },
       shift: { type: "boolean" },
@@ -264,6 +273,7 @@ async function main(): Promise<void> {
       "after-frame": { type: "string" },
       "protocol-replies": { type: "string" },
       "protocol-reply-latency": { type: "string" },
+      clipboard: { type: "string" },
       "show-cursor": { type: "boolean" },
       screenshot: { type: "boolean" },
       "write-baseline": { type: "string" },
@@ -363,6 +373,7 @@ async function main(): Promise<void> {
           rows: Number(values.rows ?? 50),
           ...(values["color-mode"] ? { colorMode: values["color-mode"] } : {}),
           ...(values.renderer ? { renderer: values.renderer } : {}),
+          ...(values.clipboard ? { clipboard: values.clipboard } : {}),
           ...(values["terminal-profile"] ? { terminalProfile: values["terminal-profile"] } : {}),
           ...(values.record ? { recording: {} } : {}),
           ...(Object.keys(protocolReplies).length ? { protocolReplies } : {}),
@@ -501,7 +512,14 @@ async function main(): Promise<void> {
         break;
       }
       case "replay":
-        params = { path: id, speed: Number(values.speed ?? 0), allowTruncated: values["allow-truncated"] ?? false };
+        params = {
+          path: id,
+          speed: Number(values.speed ?? 0),
+          allowTruncated: values["allow-truncated"] ?? false,
+          ...(values["at-ms"] === undefined ? {} : { untilMs: Number(values["at-ms"]) }),
+          ...(values["at-event"] === undefined ? {} : { untilEvent: Number(values["at-event"]) }),
+          ...(values["no-screenshot"] ? { screenshot: false } : {}),
+        };
         break;
       case "metrics":
       case "handoff":

@@ -1,7 +1,10 @@
 import { resolveLocale, type Locale } from "../core/i18n.js";
 import type { Method } from "./schemas.js";
 
-export type McpMethod = Exclude<Method, "ping" | "shutdown" | "watch" | "releaseOwned" | "releaseAcquisition">;
+export type McpMethod = Exclude<
+  Method,
+  "ping" | "shutdown" | "watch" | "releaseOwned" | "releaseAcquisition" | "clipboard"
+>;
 
 type McpToolDescriptions = Record<McpMethod, string>;
 
@@ -17,7 +20,7 @@ const MCP_INSTRUCTIONS_ZH =
  */
 const MCP_TOOLS_EN: McpToolDescriptions = {
   launch:
-    "Start a TuiLens session for an interactive terminal UI. Use when you need to run and drive a full-screen or menu-driven CLI (Ink, Textual, ratatui, bubbletea, curses, prompts, pagers); use a normal shell for simple non-interactive commands. Returns a session ID. Each agent should launch and own its own session; do not reuse another agent's active session ID. terminalProfile selects a built-in preset or JSON profile; graphics overrides image protocols. renderer defaults to headless; dom or webgl eagerly activates Chromium, while screenshots activate it on demand. Windows bare commands resolve through PATH/PATHEXT. When the session budget is full, the oldest exited sessions are reclaimed automatically; running sessions still require terminal_close.",
+    "Start a TuiLens session for an interactive terminal UI. Use when you need to run and drive a full-screen or menu-driven CLI (Ink, Textual, ratatui, bubbletea, curses, prompts, pagers); use a normal shell for simple non-interactive commands. Returns a session ID. Each agent should launch and own its own session; do not reuse another agent's active session ID. terminalProfile selects a built-in preset or JSON profile; graphics overrides image protocols. renderer defaults to headless; dom or webgl eagerly activates Chromium, while screenshots activate it on demand. clipboard controls the in-memory OSC 52 virtual clipboard (off, write-only by default, or read-write); it never touches the host clipboard. Windows bare commands resolve through PATH/PATHEXT. When the session budget is full, the oldest exited sessions are reclaimed automatically; running sessions still require terminal_close.",
   list: "List sessions owned by this MCP instance. Set includeAll to see an inventory of the shared daemon. Other sessions require a handoff before use.",
   handoff:
     "Issue a one-time transfer token for a session you own. Pass the session ID and token to the intended recipient. Keep this MCP instance connected until adoption succeeds.",
@@ -49,7 +52,7 @@ const MCP_TOOLS_EN: McpToolDescriptions = {
 
 const MCP_TOOLS_ZH: McpToolDescriptions = {
   launch:
-    "在真实 PTY 中启动 TuiLens 交互式终端会话。需要运行并操作全屏或菜单式 CLI（Ink、Textual、ratatui、bubbletea、curses、提示符、分页器等）时使用；简单非交互命令请使用普通 shell。返回会话 ID；每个 agent 应自行 launch 并管理自己的会话，不要复用另一个 agent 正在使用的 ID。可用 terminalProfile 选择内置预设或 JSON profile，graphics 覆盖图片协议。renderer 默认 headless；显式 dom/webgl 会立即激活 Chromium，截图则按需激活。Windows 裸命令会按 PATH/PATHEXT 解析。会话额度满时会自动回收最旧的已退出会话；运行中的会话仍需 terminal_close。",
+    "在真实 PTY 中启动 TuiLens 交互式终端会话。需要运行并操作全屏或菜单式 CLI（Ink、Textual、ratatui、bubbletea、curses、提示符、分页器等）时使用；简单非交互命令请使用普通 shell。返回会话 ID；每个 agent 应自行 launch 并管理自己的会话，不要复用另一个 agent 正在使用的 ID。可用 terminalProfile 选择内置预设或 JSON profile，graphics 覆盖图片协议。renderer 默认 headless；显式 dom/webgl 会立即激活 Chromium，截图则按需激活。clipboard 控制 OSC 52 内存虚拟剪贴板（off、默认 write-only 或 read-write），绝不触碰宿主机剪贴板。Windows 裸命令会按 PATH/PATHEXT 解析。会话额度满时会自动回收最旧的已退出会话；运行中的会话仍需 terminal_close。",
   list: "列出当前 MCP 实例持有的会话。设置 includeAll 可查看共享 daemon 的会话概况，操作其他实例的会话需要先完成交接。",
   handoff: "为当前实例持有的会话签发一次性交接令牌。将会话 ID 和令牌交给接手方，接手成功前保持当前实例连接。",
   adopt: "凭会话 ID 和持有者提供的一次性令牌接手会话。当前 MCP 实例断开时会回收已接手的会话。",

@@ -70,6 +70,11 @@ export function launchOptions(options: LaunchOptions): void {
       received: options.renderer,
     });
   }
+  if (options.clipboard !== undefined && !["off", "write-only", "read-write"].includes(options.clipboard)) {
+    throw new TuiLensError("INVALID_ARGUMENT", "clipboard 必须是 off、write-only 或 read-write", {
+      received: options.clipboard,
+    });
+  }
   if (options.graphics !== undefined) {
     object(options.graphics, "graphics");
     if (Object.keys(options.graphics).some((key) => !["sixel", "kitty", "iterm"].includes(key))) {

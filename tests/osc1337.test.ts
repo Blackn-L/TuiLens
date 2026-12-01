@@ -299,7 +299,7 @@ test("IIP 经真实 PTY、启动协议与录制回放保持图片像素", { time
     await manager.input(session.id, { type: "key", key: "Enter" });
     await manager.wait(session.id, { conditions: [{ kind: "exited" }] });
     const replayed = await manager.replay(session.recordingPath!);
-    assert.equal(redPixels(await readFile(replayed.screenshot.path)), 192);
+    assert.equal(redPixels(await readFile(replayed.screenshot!.path)), 192);
   } finally {
     await manager.closeAll();
     await rm(directory, { recursive: true, force: true, maxRetries: 5 });

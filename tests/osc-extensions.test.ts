@@ -1,0 +1,459 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import type { SessionInfo } from "../src/core/types.js";
+import {
+  createHeadlessEngine,
+  HeadlessTerminalCore,
+  MAX_CLIPBOARD_BYTES,
+  MAX_SNAPSHOT_LINKS,
+} from "../src/engine/headless-core.js";
+import { SessionManager } from "../src/session/manager.js";
+
+const run = promisify(execFile);
+const cli = fileURLToPath(new URL("../src/interfaces/cli.js", import.meta.url));
+const fixture = fileURLToPath(new URL("./fixtures/terminal.js", import.meta.url));
+/**
+ * 收到 "COPY" 后由应用侧输出 OSC 52，模拟 TUI 的「按 y 复制」；
+ * OSC 52 必须出现在子进程的 stdout 上，不能作为 stdin 输入注入。
+ */
+const clipboardFixture = [
+  "-e",
+  String.raw`
+process.stdin.setRawMode(true);
+process.stdout.write("\x1b[2J\x1b[HTUILENS_READY\r\n");
+process.stdin.on("data", (chunk) => {
+  if (chunk.toString().includes("COPY")) {
+    process.stdout.write("\x1b]52;c;" + Buffer.from("from-pty").toString("base64") + "\x07");
+  }
+});
+process.stdin.resume();
+`,
+];
+
+function link(uri: string, text: string, id?: string): string {
+  const params = id === undefined ? "" : `id=${id}`;
+  return `\x1b]8;${params};${uri}\x07${text}\x1b]8;;\x07`;
+}
+
+function osc52(selection: string, payload: string): string {
+  return `\x1b]52;${selection};${payload}\x07`;
+}
+
+function encode(text: string): string {
+  return Buffer.from(text, "utf8").toString("base64");
+}
+
+async function withCore<T>(
+  options: Partial<ConstructorParameters<typeof HeadlessTerminalCore>[0]> & {
+    clipboard?: "off" | "write-only" | "read-write";
+  },
+  fn: (core: HeadlessTerminalCore, replies: string[]) => Promise<T>
+): Promise<T> {
+  const replies: string[] = [];
+  const core = new HeadlessTerminalCore({
+    cols: options.cols ?? 40,
+    rows: options.rows ?? 5,
+    onData: (data) => replies.push(data),
+    ...(options.clipboard === undefined ? {} : { clipboard: options.clipboard }),
+  });
+  try {
+    return await fn(core, replies);
+  } finally {
+    await core.close();
+  }
+}
+
+test("OSC 8 单行超链接在快照中按连续区间合并", async () => {
+  await withCore({}, async (core) => {
+    await core.write(`start ${link("https://example.com/a", "docs")} end`);
+    const snapshot = core.snapshot(1);
+    assert.equal(snapshot.links?.length, 1);
+    assert.equal(snapshot.links?.[0]?.uri, "https://example.com/a");
+    assert.equal(snapshot.links?.[0]?.text, "docs");
+    assert.deepEqual(snapshot.links?.[0]?.region, { x: 6, y: 0, width: 4, height: 1 });
+    assert.equal(snapshot.links?.[0]?.id, undefined);
+  });
+});
+
+test("OSC 8 跨宽字符链接按 cell 宽度累加 region", async () => {
+  await withCore({}, async (core) => {
+    await core.write(link("https://example.com/cjk", "中文🚀"));
+    const snapshot = core.snapshot(1);
+    assert.equal(snapshot.links?.length, 1);
+    assert.equal(snapshot.links?.[0]?.text, "中文🚀");
+    assert.equal(snapshot.links?.[0]?.region.width, 6, "两个 CJK 各 2 列 + 火箭 2 列");
+    assert.equal(snapshot.links?.[0]?.region.x, 0);
+  });
+});
+
+test("OSC 8 id 参数被保留，空 URI 关闭链接且不产生空链接", async () => {
+  await withCore({}, async (core) => {
+    await core.write(link("https://example.com/id", "label", "ref-1"));
+    await core.write("\x1b]8;;\x07");
+    const snapshot = core.snapshot(1);
+    assert.equal(snapshot.links?.length, 1);
+    assert.equal(snapshot.links?.[0]?.id, "ref-1");
+    assert.equal(snapshot.links?.[0]?.text, "label");
+  });
+});
+
+test("OSC 8 id 支持冒号分段的多参数格式", async () => {
+  await withCore({}, async (core) => {
+    // 协议允许 id 出现在任意冒号段；xterm 以 ':' 切分 params。
+    await core.write("\x1b]8;foo=bar:id=ref-2;https://example.com/colon\x07label\x1b]8;;\x07");
+    const snapshot = core.snapshot(1);
+    assert.equal(snapshot.links?.length, 1);
+    assert.equal(snapshot.links?.[0]?.id, "ref-2");
+    assert.equal(snapshot.links?.[0]?.uri, "https://example.com/colon");
+  });
+});
+
+test("OSC 8 跨越多行的同一链接不被截断", async () => {
+  await withCore({ cols: 10, rows: 30 }, async (core) => {
+    // 10 列终端，25 行共 250 个字符格属于同一个链接；旧守卫按单元格计数会在约 20 行处截断。
+    await core.write("\x1b[2J\x1b[H\x1b]8;;https://example.com/long\x07");
+    for (let row = 0; row < 25; row += 1) await core.write("0123456789");
+    await core.write("\x1b]8;;\x07");
+    const links = core.snapshot(1).links ?? [];
+    assert.equal(links.length, 25, "每行一个连续区间");
+    assert.ok(links.every((item) => item.uri === "https://example.com/long"));
+    assert.equal(links.at(-1)?.region.y, 24, "最后一行仍属于该链接");
+  });
+});
+
+test("OSC 8 内容覆写后链接失效", async () => {
+  await withCore({}, async (core) => {
+    await core.write(link("https://example.com/overwrite", "OPEN"));
+    assert.equal(core.snapshot(1).links?.length, 1);
+    await core.write("\x1b[1;1HXXXX");
+    assert.equal(core.snapshot(2).links, undefined, "被覆写的单元格不再属于链接");
+  });
+});
+
+test("OSC 8 清屏后链接失效", async () => {
+  await withCore({}, async (core) => {
+    await core.write(link("https://example.com/clear", "GONE"));
+    await core.write("\x1b[2J\x1b[H");
+    assert.equal(core.snapshot(1).links, undefined);
+  });
+});
+
+test("OSC 8 快照最多保留 512 条链接", async () => {
+  await withCore({ cols: 200, rows: 30 }, async (core) => {
+    let data = "";
+    for (let index = 0; index < 600; index += 1) {
+      data += `${index.toString().padStart(3, "0")}${link(`https://example.com/${index}`, "x")}`;
+      if (index % 20 === 19) data += "\r\n";
+    }
+    await core.write(data);
+    const links = core.snapshot(1).links ?? [];
+    assert.equal(links.length, MAX_SNAPSHOT_LINKS);
+    assert.equal(new Set(links.map((item) => item.uri)).size, MAX_SNAPSHOT_LINKS);
+  });
+});
+
+test("OSC 8 超长 URI 与 id 被安全丢弃而不崩溃", async () => {
+  await withCore({}, async (core) => {
+    const longUri = `https://example.com/${"a".repeat(2100)}`;
+    await core.write(`before ${link(longUri, "LONG")} after ${link("https://example.com/ok", "ok", "i".repeat(200))}`);
+    const snapshot = core.snapshot(1);
+    assert.equal(snapshot.links?.length, 1);
+    assert.equal(snapshot.links?.[0]?.uri, "https://example.com/ok");
+    assert.equal(snapshot.links?.[0]?.id, undefined, "超长 id 被忽略但链接保留");
+  });
+});
+
+test("OSC 52 off 策略忽略写入与查询", async () => {
+  await withCore({ clipboard: "off" }, async (core, replies) => {
+    await core.write(osc52("c", encode("SECRET")));
+    assert.equal(core.clipboardState().content, "");
+    await core.write(osc52("c", "?"));
+    assert.deepEqual(replies, []);
+    assert.equal(core.clipboardCounters().clipboardWrites, 0);
+  });
+});
+
+test("OSC 52 write-only 接受写入但不应答查询", async () => {
+  await withCore({ clipboard: "write-only" }, async (core, replies) => {
+    await core.write(osc52("c", encode("copied text")));
+    assert.equal(core.clipboardState().content, "copied text");
+    assert.equal(core.clipboardState().selection, "c");
+    assert.match(core.clipboardState().updatedAt, /^\d{4}-/u);
+    await core.write(osc52("c", "?"));
+    assert.deepEqual(replies, [], "write-only 不得回写应答");
+    assert.equal(core.clipboardCounters().clipboardQueries, 1);
+  });
+});
+
+test("OSC 52 read-write 用 Base64 回应查询", async () => {
+  await withCore({ clipboard: "read-write" }, async (core, replies) => {
+    await core.write(osc52("p", encode("primary?")));
+    await core.write(osc52("p", "?"));
+    assert.equal(replies.length, 1);
+    assert.equal(replies[0], osc52("p", encode("primary?")));
+    assert.equal(core.clipboardState("p").content, "primary?");
+  });
+});
+
+test("OSC 52 read-write 查询空槽时不回应", async () => {
+  await withCore({ clipboard: "read-write" }, async (core, replies) => {
+    await core.write(osc52("c", "?"));
+    assert.deepEqual(replies, []);
+  });
+});
+
+test("OSC 52 非法 Base64 与超限写入被静默丢弃并计数", async () => {
+  await withCore({ clipboard: "write-only" }, async (core) => {
+    await core.write(osc52("c", "not*valid*base64!"));
+    assert.equal(core.clipboardState().content, "");
+    assert.equal(core.clipboardCounters().clipboardRejected, 1);
+    const oversized = encode("x".repeat(MAX_CLIPBOARD_BYTES + 1));
+    await core.write(osc52("c", oversized));
+    assert.equal(core.clipboardState().content, "");
+    assert.equal(core.clipboardCounters().clipboardRejected, 2);
+    assert.equal(core.clipboardCounters().clipboardWrites, 0);
+  });
+});
+
+test("OSC 52 恰好 256 KiB 的写入被接受", async () => {
+  await withCore({ clipboard: "write-only" }, async (core) => {
+    const payload = "y".repeat(MAX_CLIPBOARD_BYTES);
+    await core.write(osc52("c", encode(payload)));
+    assert.equal(core.clipboardState().content.length, MAX_CLIPBOARD_BYTES);
+    assert.equal(core.clipboardState().truncated, undefined);
+  });
+});
+
+test("OSC 52 selection 彼此隔离且数量有界", async () => {
+  await withCore({ clipboard: "write-only" }, async (core) => {
+    for (const selection of ["c", "p", "s", "0", "1", "2", "3", "4"]) {
+      await core.write(osc52(selection, encode(`slot-${selection}`)));
+    }
+    assert.equal(core.clipboardState("p").content, "slot-p");
+    assert.equal(core.clipboardState("4").content, "slot-4");
+    await core.write(osc52("5", encode("overflow")));
+    assert.equal(core.clipboardState("5").content, "");
+    assert.equal(core.clipboardCounters().clipboardRejected, 1);
+    assert.equal(core.clipboardState("c").content, "slot-c", "已有槽位不被淘汰");
+  });
+});
+
+test("OSC 52 默认策略为 write-only", async () => {
+  await withCore({}, async (core, replies) => {
+    await core.write(osc52("c", encode("default")));
+    assert.equal(core.clipboardState().content, "default");
+    await core.write(osc52("c", "?"));
+    assert.deepEqual(replies, []);
+  });
+});
+
+test("setClipboardState 直接写入并截断超限文本，off 策略下拒绝", async () => {
+  await withCore({ clipboard: "write-only" }, async (core) => {
+    const state = core.setClipboardState("pasted 中文");
+    assert.equal(state.content, "pasted 中文");
+    assert.equal(core.clipboardState().content, "pasted 中文");
+    const truncated = core.setClipboardState("z".repeat(MAX_CLIPBOARD_BYTES + 10));
+    assert.equal(truncated.truncated, true);
+    assert.equal(truncated.content.length, MAX_CLIPBOARD_BYTES);
+  });
+  await withCore({ clipboard: "off" }, async (core) => {
+    const state = core.setClipboardState("denied");
+    assert.equal(state.content, "");
+    assert.equal(core.clipboardCounters().clipboardRejected, 1);
+  });
+});
+
+test("createHeadlessEngine 暴露虚拟剪贴板接口且不触碰文件", async () => {
+  const engine = await createHeadlessEngine({ cols: 10, rows: 3, onData() {}, clipboard: "read-write" });
+  try {
+    await engine.write(osc52("c", encode("via-engine")));
+    assert.equal((await engine.clipboardState?.())?.content, "via-engine");
+    assert.equal((await engine.setClipboardState?.("direct"))?.content, "direct");
+  } finally {
+    await engine.close();
+  }
+});
+
+async function withManager<T>(
+  options: { artifactDir: string; clipboard?: "off" | "write-only" | "read-write" },
+  fn: (manager: SessionManager) => Promise<T>
+): Promise<T> {
+  const manager = new SessionManager({ artifactDir: options.artifactDir });
+  try {
+    return await fn(manager);
+  } finally {
+    await manager.closeAll();
+  }
+}
+
+test("SessionManager 把 clipboard 策略透传给引擎并提供读写接口", { timeout: 60000 }, async () => {
+  const artifactDir = await mkdtemp(join(tmpdir(), "tuilens-osc-"));
+  try {
+    await withManager({ artifactDir, clipboard: "read-write" }, async (manager) => {
+      const session = await manager.launch({
+        command: process.execPath,
+        args: clipboardFixture,
+        cols: 40,
+        rows: 8,
+        clipboard: "read-write",
+      });
+      try {
+        await manager.wait(session.id, { conditions: [{ kind: "text", text: "TUILENS_READY" }] });
+        await manager.input(session.id, { type: "text", text: "COPY" });
+        const deadline = Date.now() + 5000;
+        while (Date.now() < deadline && (await manager.clipboard(session.id)).content !== "from-pty") {
+          await sleep(50);
+        }
+        assert.equal((await manager.clipboard(session.id)).content, "from-pty");
+        const set = await manager.setClipboard(session.id, "injected");
+        assert.equal(set.content, "injected");
+        assert.equal((await manager.clipboard(session.id, "c")).content, "injected");
+      } finally {
+        await manager.close(session.id);
+      }
+    });
+  } finally {
+    await rm(artifactDir, { recursive: true, force: true });
+  }
+});
+
+test("SessionManager off 策略下 clipboard 始终为空", { timeout: 60000 }, async () => {
+  const artifactDir = await mkdtemp(join(tmpdir(), "tuilens-osc-"));
+  try {
+    await withManager({ artifactDir, clipboard: "off" }, async (manager) => {
+      const session = await manager.launch({
+        command: process.execPath,
+        args: clipboardFixture,
+        cols: 40,
+        rows: 8,
+        clipboard: "off",
+      });
+      try {
+        await manager.wait(session.id, { conditions: [{ kind: "text", text: "TUILENS_READY" }] });
+        await manager.input(session.id, { type: "text", text: "COPY" });
+        await sleep(300);
+        assert.equal((await manager.clipboard(session.id)).content, "");
+        assert.equal((await manager.setClipboard(session.id, "blocked-too")).content, "");
+      } finally {
+        await manager.close(session.id);
+      }
+    });
+  } finally {
+    await rm(artifactDir, { recursive: true, force: true });
+  }
+});
+
+test("CLI launch --clipboard 透传策略", { timeout: 60000 }, async () => {
+  const artifactDir = await mkdtemp(join(tmpdir(), "tuilens-osc-"));
+  const env = Object.fromEntries(
+    Object.entries({ ...process.env, TUILENS_HOME: artifactDir, TUILENS_LANG: "en" }).filter(
+      (item): item is [string, string] => item[1] !== undefined
+    )
+  );
+  try {
+    const { stdout } = await run(
+      process.execPath,
+      [
+        cli,
+        "launch",
+        "--clipboard",
+        "read-write",
+        "--json",
+        JSON.stringify({ command: process.execPath, args: [fixture], cols: 40, rows: 8 }),
+      ],
+      { env }
+    );
+    const result = JSON.parse(stdout);
+    assert.equal(result.ok, true, result.error?.message);
+    const session = result.data as SessionInfo;
+    const list = JSON.parse((await run(process.execPath, [cli, "list"], { env })).stdout);
+    assert.ok(list.data.some((item: SessionInfo) => item.id === session.id));
+    await run(process.execPath, [cli, "close", session.id], { env });
+  } finally {
+    // daemon 在 TUILENS_HOME 内持有文件锁；先关闭服务再删目录。
+    await run(process.execPath, [cli, "shutdown"], { env }).catch(() => undefined);
+    await rm(artifactDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => undefined);
+  }
+});
+
+async function mcpReadText(client: Client, uri: string): Promise<string> {
+  const result = await client.readResource({ uri });
+  const [content] = result.contents;
+  assert.ok(content && "text" in content, uri);
+  assert.equal(content.mimeType, "text/plain");
+  return content.text!;
+}
+
+test("MCP clipboard 资源可读且受会话归属隔离保护", { timeout: 90000 }, async () => {
+  const home = await mkdtemp(join(tmpdir(), "tuilens-osc-mcp-"));
+  const env = Object.fromEntries(
+    Object.entries({ ...process.env, TUILENS_HOME: home, TUILENS_LANG: "en" }).filter(
+      (item): item is [string, string] => item[1] !== undefined
+    )
+  );
+  const owner = new Client({ name: "owner", version: "1" });
+  const recipient = new Client({ name: "recipient", version: "1" });
+  const launch = {
+    command: process.execPath,
+    args: clipboardFixture,
+    cols: 40,
+    rows: 8,
+    clipboard: "write-only" as const,
+  };
+  async function mcpCall<T>(client: Client, method: string, params: Record<string, unknown>): Promise<T> {
+    const result = await client.callTool({ name: `terminal_${method}`, arguments: params });
+    const [content] = result.content as { type: string; text?: string }[];
+    const data = JSON.parse(content!.text!);
+    if (result.isError) throw new Error(`${method}: ${JSON.stringify(data)}`);
+    return data as T;
+  }
+  try {
+    for (const client of [owner, recipient]) {
+      await client.connect(
+        new StdioClientTransport({ command: process.execPath, args: [cli, "mcp"], env, stderr: "pipe" })
+      );
+    }
+    const session = await mcpCall<SessionInfo>(owner, "launch", launch);
+    await mcpCall(owner, "wait", { id: session.id, conditions: [{ kind: "text", text: "TUILENS_READY" }] });
+    await mcpCall(owner, "input", { id: session.id, action: { type: "text", text: "COPY" } });
+    const resources = await owner.listResourceTemplates();
+    assert.ok(
+      resources.resourceTemplates.some((item) => item.uriTemplate === "tuilens://sessions/{id}/clipboard"),
+      "clipboard resource template must be listed"
+    );
+    const deadline = Date.now() + 5000;
+    let text = "";
+    while (Date.now() < deadline) {
+      text = await mcpReadText(owner, `tuilens://sessions/${session.id}/clipboard`);
+      if (text === "from-pty") break;
+      await sleep(50);
+    }
+    assert.equal(text, "from-pty");
+    const listed = await owner.listResources();
+    assert.ok(
+      listed.resources.some((item) => item.uri === `tuilens://sessions/${session.id}/clipboard`),
+      "owner must see its own clipboard resource"
+    );
+    const recipientResources = await recipient.listResources();
+    assert.ok(!recipientResources.resources.some((item) => item.uri.startsWith(`tuilens://sessions/${session.id}/`)));
+    await assert.rejects(
+      recipient.readResource({ uri: `tuilens://sessions/${session.id}/clipboard` }),
+      /SESSION_NOT_OWNED|not authorized|未获授权/u
+    );
+    await mcpCall(owner, "close", { id: session.id });
+  } finally {
+    await owner.close();
+    await recipient.close();
+    await run(process.execPath, [cli, "shutdown"], { env }).catch(() => undefined);
+    await rm(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => undefined);
+  }
+});

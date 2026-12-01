@@ -7,6 +7,7 @@ import { compactSnapshot } from "../core/compact.js";
 import { diffSnapshots, snapshotLineCells } from "../core/diff.js";
 import { encodeInput, encodeScrollBatches } from "../core/input.js";
 import type {
+  ClipboardState,
   CursorState,
   InputAction,
   InputGuard,
@@ -207,6 +208,24 @@ export class ManagedSession {
       pauseDurationMs:
         this.counters.pauseDurationMs + (this.pausedAt === undefined ? 0 : performance.now() - this.pausedAt),
     };
+  }
+
+  /** 读取会话级内存虚拟剪贴板；不访问宿主机剪贴板，也不等待绘制。 */
+  async clipboard(selection?: string): Promise<ClipboardState> {
+    this.assertUsable();
+    if (!this.engine.clipboardState) {
+      return { content: "", selection: selection?.trim().slice(0, 8) || "c", updatedAt: new Date(0).toISOString() };
+    }
+    return this.engine.clipboardState(selection);
+  }
+
+  /** 直接写入会话级内存虚拟剪贴板。 */
+  async setClipboard(text: string, selection?: string): Promise<ClipboardState> {
+    this.assertUsable();
+    if (!this.engine.setClipboardState) {
+      throw new TuiLensError("ENGINE_CLOSED", "当前终端引擎不支持虚拟剪贴板");
+    }
+    return this.engine.setClipboardState(text, selection);
   }
 
   private rememberFrame(snapshot: TerminalSnapshot, lineCells: Map<number, readonly string[]>): SnapshotFrame {

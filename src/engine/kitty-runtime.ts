@@ -29,12 +29,14 @@ export function installKittyRuntime(diacritics: number[]): void {
     const MAX_STORAGE = 32 * 1024 * 1024;
     const MAX_PLACEMENTS = 256;
     const MAX_PLACEMENT_CELLS = 65536;
+    const MAX_RELATIVE_DEPTH = 8;
     const indices = new Map(diacritics.map((code, index) => [code, index]));
     const placeholder = String.fromCodePoint(0x10eeee);
     const images = new Map<number, { bitmap: ImageBitmap; bytes: number }>();
     interface Placement {
       id: number;
       placementId: number;
+      sequence: number;
       columns: number;
       rows: number;
       virtual: boolean;
@@ -42,10 +44,17 @@ export function installKittyRuntime(diacritics: number[]): void {
       marker?: IMarker;
       absoluteY: number;
       x: number;
+      /** 源矩形裁剪；缺省表示整张图像。 */
+      source?: { x: number; y: number; width: number; height: number };
+      /** 图层：负数绘制在终端文字之下，零及正数绘制在文字之上。 */
+      z: number;
+      /** 相对父放置；父放置被删除时该放置随 render 时的解析失败而不再绘制。 */
+      relative?: { imageId: number; placementId: number; dx: number; dy: number };
       signatures: Map<string, string>;
       damaged: Set<string>;
     }
     const placements: Placement[] = [];
+    let placementSequence = 0;
     let placementCells = 0;
     let bytes = 0;
     let closed = false;
@@ -56,11 +65,27 @@ export function installKittyRuntime(diacritics: number[]): void {
     const canvas = document.createElement("canvas");
     canvas.className = "tuilens-kitty-layer";
     Object.assign(canvas.style, { position: "absolute", left: "0", top: "0", pointerEvents: "none", zIndex: "20" });
+    // 负 z 层必须压在终端文字之下。DOM 渲染器的 .xterm-rows 是 static 且 z-index:auto，
+    // 而绝对定位元素默认画在 static 内容之上；只有负 z-index 才能落到文字之下。
+    // .xterm-screen 开启 isolation 把负 z-index 限制在屏幕容器内，不会穿到页面背景之下。
+    const underlay = document.createElement("canvas");
+    underlay.className = "tuilens-kitty-underlay";
+    Object.assign(underlay.style, {
+      position: "absolute",
+      left: "0",
+      top: "0",
+      pointerEvents: "none",
+      zIndex: "-1",
+    });
     const screen = terminal.element?.querySelector<HTMLElement>(".xterm-screen");
     if (!screen) throw new Error("终端画布尚未创建");
+    const previousIsolation = screen.style.isolation;
+    screen.style.isolation = "isolate";
+    screen.prepend(underlay);
     screen.append(canvas);
     const context = canvas.getContext("2d");
-    if (!context) throw new Error("无法创建图片画布");
+    const underlayContext = underlay.getContext("2d");
+    if (!context || !underlayContext) throw new Error("无法创建图片画布");
     const nativeWrite = (data: string): Promise<void> => new Promise((resolve) => terminal.write(data, resolve));
     const signature = (cell: IBufferCell | undefined): string =>
       cell
@@ -98,6 +123,12 @@ export function installKittyRuntime(diacritics: number[]): void {
       if (quiet === 2 || (quiet === 1 && message === "OK")) return;
       reply(`\x1b_Gi=${number(keys, "i", 0)}${keys.p ? `,p=${number(keys, "p", 0)}` : ""};${message}\x1b\\`);
     };
+    /** 允许负数的整数键：z 层与相对偏移 H/V 都可以为负。 */
+    const signed = (keys: Record<string, string>, key: string, fallback: number): number => {
+      const value = keys[key] === undefined ? fallback : Number(keys[key]);
+      if (!Number.isSafeInteger(value) || Math.abs(value) > 0xffffffff) throw new Error(`EINVAL:invalid ${key}`);
+      return value;
+    };
     const geometry = () => {
       const rectangle = screen.getBoundingClientRect();
       return {
@@ -108,6 +139,7 @@ export function installKittyRuntime(diacritics: number[]): void {
       };
     };
     const paintTile = (
+      target: CanvasRenderingContext2D,
       image: ImageBitmap,
       placement: Placement,
       imageRow: number,
@@ -117,10 +149,14 @@ export function installKittyRuntime(diacritics: number[]): void {
       cw: number,
       ch: number
     ): void => {
-      // 虚拟矩形保留图像纵横比，留白由占位字符原背景提供。
-      const scale = Math.min((placement.columns * cw) / image.width, (placement.rows * ch) / image.height);
-      const imageWidth = image.width * scale;
-      const imageHeight = image.height * scale;
+      // 放置矩形保留源矩形纵横比，留白由占位字符原背景提供。
+      const sourceX = placement.source?.x ?? 0;
+      const sourceY = placement.source?.y ?? 0;
+      const sourceWidth = placement.source?.width ?? image.width;
+      const sourceHeight = placement.source?.height ?? image.height;
+      const scale = Math.min((placement.columns * cw) / sourceWidth, (placement.rows * ch) / sourceHeight);
+      const imageWidth = sourceWidth * scale;
+      const imageHeight = sourceHeight * scale;
       const sx = imageCol * cw;
       const sy = imageRow * ch;
       const width = Math.min(cw, imageWidth - sx);
@@ -132,10 +168,11 @@ export function installKittyRuntime(diacritics: number[]): void {
         top = Math.round(y * ch);
       const right = Math.round(x * cw + width),
         bottom = Math.round(y * ch + height);
-      context.drawImage(
+      // 9 参数 drawImage：源坐标平移到裁剪矩形内，目标按格像素边界取整避免接缝。
+      target.drawImage(
         image,
-        sx / scale,
-        sy / scale,
+        sourceX + sx / scale,
+        sourceY + sy / scale,
         width / scale,
         height / scale,
         left,
@@ -143,6 +180,33 @@ export function installKittyRuntime(diacritics: number[]): void {
         right - left,
         bottom - top
       );
+    };
+    /** 沿相对父链解析最终绘制原点；父缺失、成环或超过深度上限时不绘制。 */
+    const resolveOrigin = (placement: Placement): { x: number; y: number } | undefined => {
+      const viewportY = terminal.buffer.active.viewportY;
+      let current = placement;
+      let offsetX = 0;
+      let offsetY = 0;
+      const visited = new Set<string>([`${placement.id}:${placement.placementId}`]);
+      while (current.relative) {
+        const parent = placements.find(
+          (candidate) =>
+            !candidate.virtual &&
+            candidate.id === current.relative?.imageId &&
+            candidate.placementId === current.relative?.placementId
+        );
+        if (!parent || visited.size >= MAX_RELATIVE_DEPTH) return undefined;
+        const key = `${parent.id}:${parent.placementId}`;
+        if (visited.has(key)) return undefined;
+        visited.add(key);
+        offsetX += current.relative.dx;
+        offsetY += current.relative.dy;
+        current = parent;
+      }
+      return {
+        x: current.x + offsetX,
+        y: (current.marker?.line ?? current.absoluteY) - viewportY + offsetY,
+      };
     };
     const render = (): void => {
       if (closed || terminal.modes.synchronizedOutputMode) return;
@@ -157,23 +221,44 @@ export function installKittyRuntime(diacritics: number[]): void {
       if (canvas.width !== width) canvas.width = width;
       if (canvas.height !== height) canvas.height = height;
       context.clearRect(0, 0, width, height);
+      if (underlay.width !== width) underlay.width = width;
+      if (underlay.height !== height) underlay.height = height;
+      underlayContext.clearRect(0, 0, width, height);
       const buffer = terminal.buffer.active;
       const reusable = buffer.getNullCell();
-      for (const placement of placements) {
+      // 同层内先按 z 升序再按插入序绘制，保证稳定、可预测的遮挡关系。
+      const ordered = placements
+        .map((placement, index) => ({ placement, index }))
+        .sort((a, b) => a.placement.z - b.placement.z || a.index - b.index)
+        .map((entry) => entry.placement);
+      const visible: { placement: Placement; origin: { x: number; y: number } }[] = [];
+      for (const placement of ordered) {
         if (placement.virtual || placement.buffer !== buffer.type || placement.marker?.isDisposed) continue;
-        const image = images.get(placement.id)?.bitmap;
-        if (!image) continue;
-        const originY = (placement.marker?.line ?? placement.absoluteY) - buffer.viewportY;
-        for (let row = 0; row < placement.rows; row += 1) {
-          const y = originY + row;
-          if (y < 0 || y >= terminal.rows) continue;
-          const line = buffer.getLine(buffer.viewportY + y);
-          for (let col = 0; col < placement.columns; col += 1) {
-            const x = placement.x + col;
-            if (x < 0 || x >= terminal.cols) continue;
-            const key = `${col},${row}`;
-            if (signature(line?.getCell(x, reusable)) !== placement.signatures.get(key)) placement.damaged.add(key);
-            if (!placement.damaged.has(key)) paintTile(image, placement, row, col, x, y, cw, ch);
+        if (!images.get(placement.id)?.bitmap) continue;
+        const origin = resolveOrigin(placement);
+        if (origin) visible.push({ placement, origin });
+      }
+      // 先整体绘制负 z 层到底层画布，再绘制文字之上的放置。
+      for (const layer of ["under", "over"] as const) {
+        for (const { placement, origin } of visible) {
+          if ((placement.z < 0 ? "under" : "over") !== layer) continue;
+          const image = images.get(placement.id)?.bitmap;
+          if (!image) continue;
+          const target = layer === "under" ? underlayContext : context;
+          const originY = origin.y;
+          for (let row = 0; row < placement.rows; row += 1) {
+            const y = originY + row;
+            if (y < 0 || y >= terminal.rows) continue;
+            const line = buffer.getLine(buffer.viewportY + y);
+            for (let col = 0; col < placement.columns; col += 1) {
+              const x = origin.x + col;
+              if (x < 0 || x >= terminal.cols) continue;
+              const key = `${col},${row}`;
+              // 相对放置没有独立签名，字符格作废由父放置承担。
+              if (!placement.relative && signature(line?.getCell(x, reusable)) !== placement.signatures.get(key))
+                placement.damaged.add(key);
+              if (!placement.damaged.has(key)) paintTile(target, image, placement, row, col, x, y, cw, ch);
+            }
           }
         }
       }
@@ -202,7 +287,7 @@ export function installKittyRuntime(diacritics: number[]): void {
           const placement = placements.find((p) => p.id === id && p.virtual);
           const image = images.get(id)?.bitmap;
           if (placement && image && row < placement.rows && col < placement.columns) {
-            paintTile(image, placement, row, col, x, y, cw, ch);
+            paintTile(context, image, placement, row, col, x, y, cw, ch);
           }
         }
       }
@@ -214,12 +299,55 @@ export function installKittyRuntime(diacritics: number[]): void {
       const placementId = number(keys, "p", 0);
       // 首版虚拟位置不读取 underline-color 私有 API，只支持一个无 placement-id 的虚拟矩形。
       if (virtual && placementId !== 0) throw new Error("ENOTSUP:virtual placement id");
-      for (const key of ["x", "y", "w", "h", "X", "Y", "z", "P", "Q", "H", "V"]) {
+      // 数值列/行定位（X/Y）仍不在本子集内；裁剪、z 层与相对放置按协议解析。
+      for (const key of ["X", "Y"]) {
         if (keys[key] !== undefined && Number(keys[key]) !== 0) throw new Error(`ENOTSUP:${key}`);
       }
+      const z = signed(keys, "z", 0);
+      const parentImageId = keys.P === undefined ? undefined : number(keys, "P", 0);
+      const parentPlacementId = keys.Q === undefined ? undefined : number(keys, "Q", 0);
+      if ((parentImageId === undefined) !== (parentPlacementId === undefined))
+        throw new Error("EINVAL:relative placement");
+      const relative: Placement["relative"] =
+        parentImageId === undefined || parentPlacementId === undefined
+          ? undefined
+          : {
+              imageId: parentImageId,
+              placementId: parentPlacementId,
+              dx: signed(keys, "H", 0),
+              dy: signed(keys, "V", 0),
+            };
+      const findParent = (imageId: number, pid: number): Placement | undefined =>
+        placements.find((candidate) => !candidate.virtual && candidate.id === imageId && candidate.placementId === pid);
+      // 相对放置要求父放置已存在；父链成环或超过深度上限时立即拒绝。
+      if (relative) {
+        const parent = findParent(relative.imageId, relative.placementId);
+        if (!parent) throw new Error("ENOENT:parent placement not found");
+        const chain = new Set<string>([`${id}:${placementId}`]);
+        let cursor: Placement | undefined = parent;
+        while (cursor?.relative) {
+          const key = `${cursor.id}:${cursor.placementId}`;
+          if (chain.has(key)) throw new Error("EINVAL:relative placement cycle");
+          chain.add(key);
+          if (chain.size >= MAX_RELATIVE_DEPTH) throw new Error("EINVAL:relative placement depth");
+          cursor = findParent(cursor.relative.imageId, cursor.relative.placementId);
+          if (!cursor) throw new Error("ENOENT:parent placement not found");
+        }
+      }
+      // 源矩形按协议夹紧到图像范围内；原点越界或夹紧后为空视为非法。
+      let source: Placement["source"];
+      if (["x", "y", "w", "h"].some((key) => keys[key] !== undefined)) {
+        const sx = number(keys, "x", 0);
+        const sy = number(keys, "y", 0);
+        if (sx >= image.bitmap.width || sy >= image.bitmap.height) throw new Error("EINVAL:crop origin");
+        const width = Math.min(number(keys, "w", image.bitmap.width - sx), image.bitmap.width - sx);
+        const height = Math.min(number(keys, "h", image.bitmap.height - sy), image.bitmap.height - sy);
+        if (width <= 0 || height <= 0) throw new Error("EINVAL:crop size");
+        source = { x: sx, y: sy, width, height };
+      }
       const { cellWidth: cw, cellHeight: ch } = geometry();
-      const columns = number(keys, "c", Math.ceil(image.bitmap.width / cw));
-      const rows = number(keys, "r", Math.ceil(image.bitmap.height / ch));
+      const columns = number(keys, "c", Math.ceil((source?.width ?? image.bitmap.width) / cw));
+      const rows = number(keys, "r", Math.ceil((source?.height ?? image.bitmap.height) / ch));
       if (!columns || !rows || columns > 500 || rows > 250) throw new Error("EINVAL:placement size");
       const replacing = (p: Placement): boolean =>
         p.id === id && p.placementId === placementId && p.virtual === virtual;
@@ -235,7 +363,8 @@ export function installKittyRuntime(diacritics: number[]): void {
       const absoluteY = buffer.baseY + buffer.cursorY;
       const signatures = new Map<string, string>();
       const reusable = buffer.getNullCell();
-      if (!virtual) {
+      // 相对放置的字符格归属由父放置决定；子放置不登记签名，随父一起作废。
+      if (!virtual && !relative) {
         for (let row = 0; row < rows; row += 1) {
           const line = buffer.getLine(absoluteY + row);
           if (!line) continue;
@@ -249,6 +378,7 @@ export function installKittyRuntime(diacritics: number[]): void {
       placements.push({
         id,
         placementId,
+        sequence: placementSequence++,
         columns,
         rows,
         virtual,
@@ -256,18 +386,52 @@ export function installKittyRuntime(diacritics: number[]): void {
         ...(marker ? { marker } : {}),
         absoluteY,
         x,
+        ...(source ? { source } : {}),
+        z,
+        ...(relative ? { relative } : {}),
         signatures,
         damaged: new Set(),
       });
       placementCells += columns * rows;
-      if (!virtual && number(keys, "C", 0) !== 1) {
+      if (!virtual && !relative && number(keys, "C", 0) !== 1) {
         // 放置完成后向下移动至图像末行，再停到右侧下一格；超出右缘时由终端处理。
         await nativeWrite(`${"\n".repeat(rows - 1)}\x1b[${Math.min(terminal.cols, x + columns + 1)}G`);
       }
     };
+    /** 有界 zlib 解压：逐块累加，超过 MAX_PAYLOAD 立即取消并拒绝，免疫 Zip Bomb。 */
+    const inflate = async (compressed: Uint8Array<ArrayBuffer>): Promise<Uint8Array<ArrayBuffer>> => {
+      if (typeof DecompressionStream === "undefined") throw new Error("ENOTSUP:decompression");
+      const stream = new Blob([compressed]).stream().pipeThrough(new DecompressionStream("deflate"));
+      const reader = stream.getReader();
+      const chunks: Uint8Array<ArrayBuffer>[] = [];
+      let total = 0;
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          total += value.byteLength;
+          if (total > MAX_PAYLOAD) {
+            await reader.cancel();
+            throw new Error("E2BIG:payload limit");
+          }
+          chunks.push(value);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      const result = new Uint8Array(total);
+      let offset = 0;
+      for (const chunk of chunks) {
+        result.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      return result;
+    };
     const decode = async (keys: Record<string, string>, payload: string): Promise<ImageBitmap> => {
       if (!/^[A-Za-z0-9+/]*={0,2}$/.test(payload) || payload.length % 4 !== 0) throw new Error("EINVAL:base64");
-      const raw = Uint8Array.from(atob(payload), (char) => char.charCodeAt(0));
+      let raw: Uint8Array<ArrayBuffer> = Uint8Array.from(atob(payload), (char) => char.charCodeAt(0));
+      // o=z 载荷先有界解压再进入原有的格式校验；解压结果仍受 MAX_PAYLOAD 约束。
+      if (keys.o === "z") raw = await inflate(raw);
       const format = number(keys, "f", 32);
       if (format === 100) {
         const signature = [137, 80, 78, 71, 13, 10, 26, 10];
@@ -373,7 +537,9 @@ export function installKittyRuntime(diacritics: number[]): void {
         }
         if (!["t", "T", "q"].includes(action)) throw new Error("ENOTSUP:action");
         if (keys.t && keys.t !== "d") throw new Error("ENOTSUP:transmission medium");
-        if (keys.o || keys.I) throw new Error("ENOTSUP:compression or automatic id");
+        // 仅支持 o=z（zlib）；其他压缩方式与自动图像 ID 保持拒绝。
+        if (keys.o && keys.o !== "z") throw new Error("ENOTSUP:compression");
+        if (keys.I) throw new Error("ENOTSUP:automatic id");
         if (!id) throw new Error("EINVAL:image id");
         const bitmap = await decode(keys, payload);
         if (action === "q") {
@@ -507,6 +673,8 @@ export function installKittyRuntime(diacritics: number[]): void {
         for (const listener of listeners) listener.dispose();
         clear();
         canvas.remove();
+        underlay.remove();
+        screen.style.isolation = previousIsolation;
       },
     };
   };

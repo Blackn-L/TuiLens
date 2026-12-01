@@ -28,6 +28,31 @@ Replays share the manager's eight-operation limit and shutdown lifecycle.
 
 Replay checks terminal rendering. To test application behavior, run the actual program with a controlled workload.
 
+### Jumping to a timeline point
+
+CLI: `replay <recording> [--speed 0] [--at-ms <ms>] [--at-event <n>] [--no-screenshot]`.
+`--at-ms` and `--at-event` stop the replay at a middle frame; `--no-screenshot` skips PNG output and Chromium.
+
+```sh
+tuilens replay artifacts/session.recording.jsonl --at-ms 1500
+tuilens replay artifacts/session.recording.jsonl --at-event 40
+tuilens replay artifacts/session.recording.jsonl --at-event 40 --no-screenshot
+```
+
+SDK: `replayRecording(path, { untilMs, untilEvent, screenshot })`.
+
+| Option | Behavior |
+| --- | --- |
+| `untilMs` | Applies only events with `atMs <= untilMs`; later events are skipped. Integer `0..604800000`. |
+| `untilEvent` | Applies only the first N events. 1-based integer `1..100000`. |
+| `screenshot` | Defaults to `true`. With `false`, the replay runs on the headless core without starting a browser and writes only the JSON result. |
+
+`ReplayResult` reports `stoppedAtMs` (timestamp of the last applied event, `0` when none),
+`totalEvents` and `totalDurationMs` (end-marker timestamp) for the whole recording; these totals are not
+affected by `untilMs`/`untilEvent`. `screenshot` is `null` when `screenshot: false`; the JSON result still
+carries the final snapshot. `untilMs` and `untilEvent` may be combined; the replay stops at whichever bound comes first.
+Invalid values fail before any engine is created.
+
 ## Scenarios
 
 A scenario has `version:1`, `launch`, and up to 500 `steps`.

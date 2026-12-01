@@ -357,3 +357,176 @@ test("取消时引擎关闭悬挂也会有界失败并保留清理诊断", { tim
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test("--at-ms 与 --at-event 停在时间轴中间帧，并报告 stoppedAt/total 元数据", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-replay-seek-"));
+  const memory = fake();
+  try {
+    const path = await recording(directory, [
+      { type: "output", data: "a", atMs: 10 },
+      { type: "resize", cols: 20, rows: 4, atMs: 20 },
+      { type: "output", data: "b", atMs: 30 },
+      { type: "input", action: { type: "raw", data: "ignored" }, atMs: 40 },
+      { type: "output", data: "c", atMs: 50 },
+      { type: "exit", code: 0, atMs: 60 },
+      { type: "end", truncated: false, atMs: 70 },
+    ]);
+    const manager = { artifactDir: directory, engineFactory: async () => memory.engine };
+    const atMs = await replayRecording(path, manager, { untilMs: 30 });
+    assert.deepEqual(memory.calls.write, ["a", "b"]);
+    assert.deepEqual(memory.calls.resize, [[20, 4]]);
+    assert.equal(atMs.snapshot.frameId, 3);
+    assert.equal(atMs.stoppedAtMs, 30);
+    assert.equal(atMs.totalEvents, 7);
+    assert.equal(atMs.totalDurationMs, 70);
+    assert.equal(atMs.events, 7);
+    assert.equal(atMs.screenshot?.frameId, 3);
+    const metadata = JSON.parse(await readFile(atMs.screenshot!.path.replace(/\.png$/, ".json"), "utf8")) as Record<
+      string,
+      unknown
+    >;
+    assert.equal(metadata.stoppedAtMs, 30);
+    assert.equal(metadata.totalEvents, 7);
+    assert.equal(metadata.totalDurationMs, 70);
+
+    memory.calls.write.length = 0;
+    memory.calls.resize.length = 0;
+    const atEvent = await replayRecording(path, manager, { untilEvent: 2 });
+    assert.deepEqual(memory.calls.write, ["a"]);
+    assert.deepEqual(memory.calls.resize, [[20, 4]]);
+    assert.equal(atEvent.snapshot.frameId, 2);
+    assert.equal(atEvent.stoppedAtMs, 20);
+    assert.equal(atEvent.totalDurationMs, 70);
+    assert.equal(atEvent.truncated, false);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("--at-ms 边界：0 只保留 atMs=0 事件，超出录制末尾时等价于完整回放", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-replay-seek-edge-"));
+  const memory = fake();
+  try {
+    const path = await recording(directory, [
+      { type: "output", data: "zero", atMs: 0 },
+      { type: "output", data: "one", atMs: 1 },
+      { type: "end", truncated: false, atMs: 2 },
+    ]);
+    const manager = { artifactDir: directory, engineFactory: async () => memory.engine };
+    const zero = await replayRecording(path, manager, { untilMs: 0 });
+    assert.deepEqual(memory.calls.write, ["zero"]);
+    assert.equal(zero.snapshot.frameId, 1);
+    assert.equal(zero.stoppedAtMs, 0);
+    memory.calls.write.length = 0;
+    const beyond = await replayRecording(path, manager, { untilMs: 7 * 24 * 60 * 60 * 1000 });
+    assert.deepEqual(memory.calls.write, ["zero", "one"]);
+    assert.equal(beyond.stoppedAtMs, 2);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("untilMs/untilEvent/screenshot 非法值在创建引擎前拒绝", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-replay-seek-invalid-"));
+  let engines = 0;
+  const engineFactory: EngineFactory = async () => {
+    engines += 1;
+    return fake().engine;
+  };
+  const manager = { artifactDir: directory, engineFactory };
+  try {
+    const path = await recording(directory, [{ type: "end", truncated: false, atMs: 0 }]);
+    for (const options of [
+      { untilMs: -1 },
+      { untilMs: 1.5 },
+      { untilMs: 7 * 24 * 60 * 60 * 1000 + 1 },
+      { untilMs: Number.POSITIVE_INFINITY },
+      { untilEvent: 0 },
+      { untilEvent: 1.5 },
+      { untilEvent: 100001 },
+      { screenshot: "yes" as unknown as boolean },
+    ]) {
+      await assert.rejects(replayRecording(path, manager, options), { code: "INVALID_ARGUMENT" });
+    }
+    assert.equal(engines, 0);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("--no-screenshot 不调用浏览器引擎工厂、不产出 PNG，只写含定位元数据的 JSON", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-replay-no-screenshot-"));
+  let browserFactories = 0;
+  const engineFactory: EngineFactory = async () => {
+    browserFactories += 1;
+    throw new Error("browser engine factory must not be used with screenshot:false");
+  };
+  try {
+    const path = await recording(directory, [
+      { type: "output", data: "plain text frame", atMs: 5 },
+      { type: "resize", cols: 30, rows: 5, atMs: 10 },
+      { type: "end", truncated: false, atMs: 15 },
+    ]);
+    const result = await replayRecording(
+      path,
+      { artifactDir: directory, engineFactory },
+      {
+        screenshot: false,
+        untilMs: 10,
+      }
+    );
+    assert.equal(browserFactories, 0);
+    assert.equal(result.screenshot, null);
+    assert.equal(result.renderer, "headless");
+    assert.equal(result.snapshot.frameId, 2);
+    assert.equal(result.snapshot.cols, 30);
+    assert.equal(result.snapshot.rows, 5);
+    // 真实无头核心按 30 列换行；只断言内容被应用，不绑定行布局。
+    assert.match(result.snapshot.text, /plain text/u);
+    assert.equal(result.stoppedAtMs, 10);
+    assert.equal(result.totalEvents, 3);
+    assert.equal(result.totalDurationMs, 15);
+    const files = await readdir(directory);
+    assert.equal(
+      files.some((name) => name.endsWith(".png")),
+      false
+    );
+    const metadataName = files.find((name) => /^replay-.*\.json$/u.test(name));
+    assert.ok(metadataName);
+    const metadata = JSON.parse(await readFile(join(directory, metadataName), "utf8")) as Record<string, unknown>;
+    assert.equal(metadata.screenshot, null);
+    assert.equal(metadata.stoppedAtMs, 10);
+    assert.equal(metadata.totalEvents, 3);
+    assert.equal(metadata.totalDurationMs, 15);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("默认 screenshot 保持兼容：仍使用注入引擎并产出 PNG 与同名 JSON", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-replay-default-screenshot-"));
+  const memory = fake();
+  try {
+    const path = await recording(directory, [
+      { type: "output", data: "x", atMs: 1 },
+      { type: "end", truncated: false, atMs: 2 },
+    ]);
+    const result = await replayRecording(path, {
+      artifactDir: directory,
+      engineFactory: async () => memory.engine,
+    });
+    assert.ok(result.screenshot);
+    assert.equal(memory.calls.screenshot, 1);
+    const files = await readdir(directory);
+    assert.deepEqual(
+      files.filter((name) => name.startsWith("replay-")).map((name) => name.replace(/^replay-[0-9a-f-]+\./u, "")),
+      ["json", "png"]
+    );
+    // stoppedAtMs 是时间轴停止位置（含 end 事件），完整回放时等于录制总时长。
+    assert.equal(result.stoppedAtMs, 2);
+    assert.equal(result.totalEvents, 2);
+    assert.equal(result.totalDurationMs, 2);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});

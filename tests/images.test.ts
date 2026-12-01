@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdir, writeFile } from "node:fs/promises";
 import { test } from "node:test";
+import { deflateSync } from "node:zlib";
 import { PNG } from "pngjs";
 import { createBrowserEngine } from "../src/engine/browser-engine.js";
 
@@ -12,6 +13,17 @@ function bitmap(r: number, g: number, b: number, height = 16): string {
   for (let i = 0; i < png.data.length; i += 4) png.data.set([r, g, b, 255], i);
   return PNG.sync.write(png).toString("base64");
 }
+/** 左半红、右半蓝的 16x16 PNG，用于验证源矩形裁剪。 */
+function splitBitmap(): string {
+  const png = new PNG({ width: 16, height: 16 });
+  for (let y = 0; y < 16; y += 1) {
+    for (let x = 0; x < 16; x += 1) {
+      png.data.set(x < 8 ? [255, 0, 0, 255] : [0, 0, 255, 255], (y * 16 + x) * 4);
+    }
+  }
+  return PNG.sync.write(png).toString("base64");
+}
+const zlib = (data: Buffer): string => deflateSync(data).toString("base64");
 function count(png: Buffer, color: [number, number, number]): number {
   const decoded = PNG.sync.read(png);
   let pixels = 0;
@@ -291,6 +303,200 @@ test("图形会话的标准终端应答仍只由 TerminalCore 发送", { timeout
     assert.equal(responses.filter((data) => /^\x1b\[>[0-9;]*c$/u.test(data)).length, 1);
     await engine.write(apc("a=q,i=8,f=24,s=1,v=1;/wAA"));
     assert.ok(responses.includes(apc("i=8;OK")));
+  } finally {
+    await engine.close();
+  }
+});
+
+test("Kitty o=z 压缩传输的 PNG/RGB/RGBA 渲染与未压缩一致", { timeout: 30000 }, async () => {
+  const responses: string[] = [];
+  const engine = await createBrowserEngine({
+    cols: 20,
+    rows: 8,
+    graphics: { sixel: true, kitty: true, iterm: true },
+    onData: (data) => responses.push(data),
+  });
+  try {
+    await engine.write(`${ESC}[?25l`);
+    const red = Buffer.from(bitmap(255, 0, 0), "base64");
+    const uncompressed = apc(`a=T,f=100,i=31,C=1,q=2;${red.toString("base64")}`);
+    await engine.write(`${ESC}[1;1H` + uncompressed);
+    const plain = count((await engine.screenshot()).png, [255, 0, 0]);
+    assert.ok(plain > 150, "未压缩 PNG 应渲染出红色像素");
+    await engine.write(`${ESC}[2J${ESC}[H`);
+    assert.equal(count((await engine.screenshot()).png, [255, 0, 0]), 0);
+    await engine.write(`${ESC}[1;1H` + apc(`a=T,f=100,o=z,i=32,C=1,q=2;${zlib(red)}`));
+    assert.equal(count((await engine.screenshot()).png, [255, 0, 0]), plain, "压缩 PNG 像素应与未压缩完全一致");
+    await engine.write(`${ESC}[2J${ESC}[H`);
+    // 原始 RGB/RGBA：4x4 像素，与未压缩逐像素对照，验证非 PNG 格式同样可解压渲染。
+    const size = 4;
+    const rgb = Buffer.alloc(size * size * 3);
+    for (let pixel = 0; pixel < size * size; pixel += 1) rgb[pixel * 3] = 255;
+    await engine.write(`${ESC}[1;1H` + apc(`a=T,f=24,s=${size},v=${size},i=35,C=1,q=2;${rgb.toString("base64")}`));
+    const plainRgb = count((await engine.screenshot()).png, [255, 0, 0]);
+    assert.ok(plainRgb > 0, "未压缩 RGB 应渲染");
+    await engine.write(`${ESC}[2J${ESC}[H`);
+    await engine.write(`${ESC}[1;1H` + apc(`a=T,f=24,s=${size},v=${size},o=z,i=33,C=1,q=2;${zlib(rgb)}`));
+    assert.equal(count((await engine.screenshot()).png, [255, 0, 0]), plainRgb, "压缩 RGB 像素应与未压缩完全一致");
+    await engine.write(`${ESC}[2J${ESC}[H`);
+    const rgba = Buffer.alloc(size * size * 4);
+    for (let pixel = 0; pixel < size * size; pixel += 1) {
+      rgba[pixel * 4 + 1] = 255;
+      rgba[pixel * 4 + 3] = 255;
+    }
+    await engine.write(`${ESC}[1;1H` + apc(`a=T,f=32,s=${size},v=${size},i=36,C=1,q=2;${rgba.toString("base64")}`));
+    const plainRgba = count((await engine.screenshot()).png, [0, 255, 0]);
+    assert.ok(plainRgba > 0, "未压缩 RGBA 应渲染");
+    await engine.write(`${ESC}[2J${ESC}[H`);
+    await engine.write(`${ESC}[1;1H` + apc(`a=T,f=32,s=${size},v=${size},o=z,i=34,C=1,q=2;${zlib(rgba)}`));
+    assert.equal(count((await engine.screenshot()).png, [0, 255, 0]), plainRgba, "压缩 RGBA 像素应与未压缩完全一致");
+  } finally {
+    await engine.close();
+  }
+});
+
+test("Kitty o=z 解压超过 8 MiB 时有界拒绝且页面不崩溃", { timeout: 30000 }, async () => {
+  const responses: string[] = [];
+  const engine = await createBrowserEngine({
+    cols: 20,
+    rows: 8,
+    graphics: { sixel: true, kitty: true, iterm: true },
+    onData: (data) => responses.push(data),
+  });
+  try {
+    // 高压缩比载荷：9 MiB 全零解压后远超 8 MiB 上限，压缩后却很小。
+    const bomb = zlib(Buffer.alloc(9 * 1024 * 1024));
+    await engine.write(apc(`a=q,i=51,f=100,o=z;${bomb}`));
+    assert.ok(
+      responses.some((data) => data.includes("i=51;E2BIG:payload limit")),
+      "超限解压应返回 E2BIG"
+    );
+    // 拒绝后会话必须仍可写入、渲染并截图，证明没有把页面拖垮。
+    await engine.write(`${ESC}[1;1H` + apc(`a=T,f=100,i=52,C=1,q=2;${bitmap(0, 0, 255)}`));
+    assert.ok(count((await engine.screenshot()).png, [0, 0, 255]) > 150, "拒绝 Zip Bomb 后仍应正常渲染新图片");
+    // 其他压缩方式仍保持 ENOTSUP。
+    await engine.write(apc("a=q,i=53,f=100,o=x;AAAA"));
+    assert.ok(responses.some((data) => data.includes("i=53;ENOTSUP:compression")));
+  } finally {
+    await engine.close();
+  }
+});
+
+test("Kitty z 图层：z<0 文字压在图片上，z>=0 图片压在文字上", { timeout: 30000 }, async () => {
+  const engine = await createBrowserEngine({
+    cols: 20,
+    rows: 8,
+    graphics: { sixel: true, kitty: true, iterm: true },
+    onData() {},
+  });
+  try {
+    await engine.write(`${ESC}[?25l`);
+    // 先写绿色文字，再把 2x2 格正方形图片放到同一位置；放置时登记的签名即文字格，
+    // 图片按 z 层决定在文字之下还是之上。正方形图配 2x2 格，避免等比缩放后露出文字。
+    const placeImage = (z: number, id: number) => apc(`a=T,f=100,i=${id},C=1,c=2,r=2,z=${z},q=2;${bitmap(255, 0, 0)}`);
+    await engine.write(`${ESC}[38;2;0;255;0m${ESC}[2;3H##${ESC}[0m`);
+    await engine.write(`${ESC}[2;3H` + placeImage(-1, 61));
+    const under = await engine.screenshot();
+    assert.ok(count(under.png, [255, 0, 0]) > 100, "z<0 图片仍应在文字周围可见");
+    assert.ok(count(under.png, [0, 255, 0]) > 20, "z<0 时文字必须压在图片之上可见");
+    await engine.write(`${ESC}[2J${ESC}[H`);
+    await engine.write(`${ESC}[38;2;0;255;0m${ESC}[2;3H##${ESC}[0m`);
+    await engine.write(`${ESC}[2;3H` + placeImage(5, 62));
+    const over = await engine.screenshot();
+    assert.ok(count(over.png, [255, 0, 0]) > 100, "z>=0 图片应可见");
+    assert.equal(count(over.png, [0, 255, 0]), 0, "z>=0 时图片必须盖住文字");
+  } finally {
+    await engine.close();
+  }
+});
+
+test("Kitty 源矩形裁剪 x/y/w/h 只绘制选定区域", { timeout: 30000 }, async () => {
+  const engine = await createBrowserEngine({
+    cols: 20,
+    rows: 8,
+    graphics: { sixel: true, kitty: true, iterm: true },
+    onData() {},
+  });
+  try {
+    await engine.write(`${ESC}[?25l${ESC}[1;1H`);
+    const split = splitBitmap();
+    await engine.write(apc(`a=T,f=100,i=71,C=1,q=2;${split}`));
+    const whole = await engine.screenshot();
+    assert.ok(count(whole.png, [255, 0, 0]) > 50 && count(whole.png, [0, 0, 255]) > 50, "整图应同时含红蓝");
+    await engine.write(`${ESC}[2J${ESC}[H`);
+    // 只取右半（蓝色）：x=8,w=8。
+    await engine.write(apc(`a=T,f=100,i=72,C=1,x=8,w=8,q=2;${split}`));
+    const right = await engine.screenshot();
+    assert.equal(count(right.png, [255, 0, 0]), 0, "裁剪后不应出现左半红色");
+    assert.ok(count(right.png, [0, 0, 255]) > 50, "裁剪后应保留右半蓝色");
+    await engine.write(`${ESC}[2J${ESC}[H`);
+    // 越界裁剪自动夹紧：x=12,w=100 → 实际 w=4。
+    await engine.write(apc(`a=T,f=100,i=73,C=1,x=12,w=100,q=2;${split}`));
+    const clamped = await engine.screenshot();
+    assert.ok(count(clamped.png, [0, 0, 255]) > 10, "夹紧后的裁剪仍应绘制");
+    assert.equal(count(clamped.png, [255, 0, 0]), 0);
+    // 原点完全越界必须拒绝。
+    const responses: string[] = [];
+    const probe = await createBrowserEngine({
+      cols: 8,
+      rows: 4,
+      graphics: { kitty: true },
+      onData: (data) => responses.push(data),
+    });
+    try {
+      await probe.write(apc(`a=t,f=100,i=74,q=2;${split}`));
+      await probe.write(apc("a=p,i=74,C=1,x=99,w=1"));
+      assert.ok(responses.some((data) => data.includes("EINVAL:crop origin")));
+    } finally {
+      await probe.close();
+    }
+  } finally {
+    await engine.close();
+  }
+});
+
+test("Kitty 相对放置 P/Q/H/V 跟随父放置，非法与循环引用拒绝", { timeout: 30000 }, async () => {
+  const responses: string[] = [];
+  const engine = await createBrowserEngine({
+    cols: 20,
+    rows: 8,
+    graphics: { sixel: true, kitty: true, iterm: true },
+    onData: (data) => responses.push(data),
+  });
+  try {
+    await engine.write(`${ESC}[?25l`);
+    await engine.write(apc(`a=t,f=100,i=81,q=2;${bitmap(255, 0, 0)}`));
+    await engine.write(apc(`a=t,f=100,i=82,q=2;${bitmap(0, 0, 255)}`));
+    // 父放置在第 2 行第 2 列；子放置相对父偏移 H=6 列、V=1 行。
+    await engine.write(`${ESC}[2;2H` + apc("a=p,i=81,p=1,c=2,r=2,C=1"));
+    await engine.write(apc("a=p,i=82,p=1,P=81,Q=1,H=6,V=1,c=2,r=2,C=1"));
+    assert.equal(responses.at(-1), apc("i=82,p=1;OK"), "相对放置应成功");
+    const image = await engine.screenshot();
+    const cellWidth = image.width / 20;
+    const cellHeight = image.height / 8;
+    // 父图：第 2 行第 2-3 列。子图：第 3 行第 8-9 列。
+    assert.ok(count(image.png, [255, 0, 0]) > 50, "父放置应渲染");
+    assert.ok(count(image.png, [0, 0, 255]) > 50, "相对子放置应渲染在偏移位置");
+    const pixel = (png: Buffer, x: number, y: number): [number, number, number] => {
+      const decoded = PNG.sync.read(png);
+      const offset = (y * decoded.width + x) * 4;
+      return [decoded.data[offset]!, decoded.data[offset + 1]!, decoded.data[offset + 2]!];
+    };
+    const childCenter = pixel(image.png, Math.floor(cellWidth * 7.5), Math.floor(cellHeight * 2.5));
+    assert.deepEqual(childCenter, [0, 0, 255], "子放置中心应为蓝色");
+    const parentCenter = pixel(image.png, Math.floor(cellWidth * 1.5), Math.floor(cellHeight * 1.5));
+    assert.deepEqual(parentCenter, [255, 0, 0], "父放置中心应为红色");
+    // 父放置不存在时拒绝。
+    await engine.write(apc("a=p,i=82,p=2,P=81,Q=99,H=1,V=1,C=1"));
+    assert.ok(responses.at(-1)?.includes("ENOENT:parent placement not found"));
+    // 构造循环：82/1 依赖 83/1，83/1 再依赖 82/1。
+    await engine.write(apc(`a=t,f=100,i=83,q=2;${bitmap(0, 255, 0)}`));
+    await engine.write(apc("a=p,i=83,p=1,P=81,Q=1,H=2,V=2,C=1"));
+    assert.equal(responses.at(-1), apc("i=83,p=1;OK"));
+    await engine.write(apc("a=p,i=83,p=1,P=82,Q=1,H=2,V=2,C=1"));
+    assert.equal(responses.at(-1), apc("i=83,p=1;OK"));
+    await engine.write(apc("a=p,i=82,p=1,P=83,Q=1,H=1,V=1,C=1"));
+    assert.ok(responses.at(-1)?.includes("EINVAL:relative placement cycle"), "循环引用必须被拒绝");
   } finally {
     await engine.close();
   }

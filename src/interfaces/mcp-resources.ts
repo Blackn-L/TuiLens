@@ -6,7 +6,7 @@ import { z } from "zod";
 import { readBoundedFile } from "../core/bounded-file.js";
 import { TuiLensError } from "../core/errors.js";
 import { pick, resolveLocale } from "../core/i18n.js";
-import type { Observation, SessionInfo } from "../core/types.js";
+import type { ClipboardState, Observation, SessionInfo } from "../core/types.js";
 import { isDaemonUnavailable, type request as daemonRequest } from "../transport/client.js";
 import { runtimePaths } from "../transport/paths.js";
 
@@ -83,7 +83,7 @@ export function registerMcpResources(
   );
 
   const sessionResource = (
-    kind: "screen" | "screenshot" | "metrics",
+    kind: "screen" | "screenshot" | "metrics" | "clipboard",
     mimeType: string,
     en: string,
     zh: string
@@ -183,6 +183,35 @@ export function registerMcpResources(
         },
       ],
     })
+  );
+
+  server.registerResource(
+    "session-clipboard",
+    sessionResource("clipboard", "text/plain", "In-memory OSC 52 virtual clipboard", "OSC 52 内存虚拟剪贴板"),
+    {
+      title: description("Session clipboard", "会话虚拟剪贴板"),
+      description: description(
+        "Read-only view of the session's in-memory OSC 52 virtual clipboard. It never reads or writes the host system clipboard.",
+        "只读读取会话的 OSC 52 内存虚拟剪贴板；绝不读写宿主机系统剪贴板。"
+      ),
+      mimeType: "text/plain",
+    },
+    async (uri, variables, extra) => {
+      const state = (await request(
+        "clipboard",
+        { id: sessionId(variables.id) },
+        { autoStart: false, signal: extra.signal }
+      )) as ClipboardState;
+      return {
+        contents: [
+          {
+            uri: uri.toString(),
+            mimeType: "text/plain",
+            text: state.content,
+          },
+        ],
+      };
+    }
   );
 
   server.registerResource(

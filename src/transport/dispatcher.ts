@@ -56,6 +56,9 @@ export async function dispatch(
         onProgress: (progress) => emit("progress", progress),
         ...(args.speed === undefined ? {} : { speed: args.speed }),
         ...(args.allowTruncated === undefined ? {} : { allowTruncated: args.allowTruncated }),
+        ...(args.untilMs === undefined ? {} : { untilMs: args.untilMs }),
+        ...(args.untilEvent === undefined ? {} : { untilEvent: args.untilEvent }),
+        ...(args.screenshot === undefined ? {} : { screenshot: args.screenshot }),
       });
       const { cells: _cells, ...snapshot } = replayed.snapshot;
       return { ...replayed, snapshot };
@@ -134,6 +137,8 @@ async function runSessionMethod(
   switch (method) {
     case "metrics":
       return manager.metrics((data as Params<"metrics">).id);
+    case "clipboard":
+      return manager.clipboard((data as Params<"clipboard">).id, (data as Params<"clipboard">).selection);
     case "find": {
       const args = data as Params<"find">;
       return manager.find(args.id, args.text, args.region, { signal }, args.options as MatchOptions | undefined);

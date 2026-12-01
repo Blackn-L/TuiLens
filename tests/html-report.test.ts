@@ -10,6 +10,7 @@ import { PNG } from "pngjs";
 import { chromium } from "playwright-core";
 import { resolveBrowserExecutable } from "../src/engine/browser-engine.js";
 import type { PerfMatrixResult, PerfResult } from "../src/perf/runner.js";
+import { runScenario } from "../src/scenario/runner.js";
 import type { ScenarioMatrixResult, ScenarioResult } from "../src/scenario/runner.js";
 import {
   buildPerfEvidence,
@@ -17,6 +18,7 @@ import {
   buildScenarioEvidence,
   readRecordingReport,
   replayRecording,
+  SessionManager,
   writeEvidenceBundle,
 } from "../src/index.js";
 import {
@@ -88,6 +90,163 @@ test("scenario HTML 报告包含时间轴、对比滑块、矩阵标签和转义
     assert.doesNotMatch(report.html, /<link[^>]+href=/u);
     assert.match(report.html, /application\/json" id="evidence-manifest"/u);
   } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("scenario HTML 步骤间文本 Diff 渲染行号、区域标签、截断标记并严格转义", { timeout: 30000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-html-step-diff-"));
+  try {
+    const longLine = "x".repeat(300);
+    const scenario = scenarioResult(directory, {
+      pass: true,
+      steps: [
+        {
+          index: 0,
+          type: "input",
+          name: "type name",
+          detail: 'input text "<name>"',
+          elapsedMs: 4,
+          diff: {
+            baseFrameId: 1,
+            targetFrameId: 2,
+            changedLines: [
+              { y: 0, before: "Name: ", after: "Name: <script>alert(1)</script>" },
+              { y: 3, before: "", after: "</details><img src=x onerror=alert(1)>" },
+            ],
+            changedRegion: { x: 6, y: 0, width: 30, height: 4 },
+          },
+        },
+        {
+          index: 1,
+          type: "wait",
+          name: "long",
+          detail: "wait stable 250ms",
+          elapsedMs: 250,
+          diff: {
+            baseFrameId: 2,
+            targetFrameId: 3,
+            changedLines: [{ y: 1, before: "", after: longLine }],
+            truncated: true,
+          },
+        },
+        { index: 2, type: "observe", name: "unchanged", detail: "observe full view", elapsedMs: 2 },
+        {
+          index: 3,
+          type: "observe",
+          name: "empty diff",
+          detail: "observe full view",
+          elapsedMs: 2,
+          diff: { baseFrameId: 3, targetFrameId: 4, changedLines: [] },
+        },
+      ],
+    });
+    await writeFile(scenario.reportPath, JSON.stringify(scenario));
+    const report = await renderScenarioHtmlReport(scenario, { generatedAt: "2026-01-01T00:00:00.000Z" });
+    // 折叠块、行号、区域标签与帧范围均出现，且文本全部转义。
+    assert.equal((report.html.match(/<details class="step-diff">/gu) ?? []).length, 2);
+    assert.match(report.html, /Text diff · 2 line\(s\) changed/u);
+    assert.match(report.html, /frames 1 → 2/u);
+    assert.match(report.html, /region 6,0 30x4/u);
+    assert.match(report.html, /<td class="diff-y">0<\/td>/u);
+    assert.match(report.html, /<td class="diff-y">3<\/td>/u);
+    assert.match(report.html, /<del>- Name: <\/del><ins>\+ Name: &lt;script&gt;alert\(1\)&lt;\/script&gt;<\/ins>/u);
+    assert.match(report.html, /&lt;\/details&gt;&lt;img src=x onerror=alert\(1\)&gt;/u);
+    assert.doesNotMatch(report.html, /<script>alert\(1\)/u);
+    assert.doesNotMatch(report.html, /<\/details><img/u);
+    // 超长行在 runner 层截断到 240 字符；报告层按原样转义并标记 truncated。
+    assert.match(report.html, /Text diff · 1 line\(s\) changed · truncated/u);
+    assert.match(report.html, new RegExp(`<ins>\\+ ${"x".repeat(300)}</ins>`, "u"));
+    // 无变更行或 diff 缺失的步骤不渲染 Diff 块。
+    assert.doesNotMatch(report.html, /frames 3 →/u);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("scenario runner 按步骤捕获文本 Diff，并在 32 行 / 240 字符处有界截断", { timeout: 60000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-scenario-step-diff-"));
+  const script = join(directory, "flood.js");
+  await writeFile(
+    script,
+    [
+      "if (process.stdin.isTTY) process.stdin.setRawMode(true);",
+      "process.stdin.setEncoding('utf8');",
+      "let round = 0;",
+      "process.stdin.on('data', (chunk) => {",
+      "  for (const key of chunk) {",
+      "    if (key !== 'x' && key !== 'q') continue;",
+      "    if (key === 'q') { process.exit(0); return; }",
+      "    round += 1;",
+      "    const lines = [];",
+      "    for (let i = 0; i < 40; i += 1) lines.push(`r${round} line ${i} ` + 'y'.repeat(i === 0 ? 260 : 1));",
+      "    process.stdout.write('\\x1b[2J\\x1b[H' + lines.join('\\r\\n') + '\\r\\n');",
+      "  }",
+      "});",
+      "process.stdout.write('READY\\r\\n');",
+    ].join("\n")
+  );
+  const manager = new SessionManager({ artifactDir: directory });
+  try {
+    const result = await runScenario(
+      manager,
+      {
+        version: 1,
+        // 列宽需超过 240 字符截断阈值，否则终端先换行，无法验证 runner 层截断。
+        launch: { command: process.execPath, args: [script], cols: 300, rows: 45 },
+        steps: [
+          { type: "wait", name: "ready", conditions: [{ kind: "text", text: "READY" }] },
+          { type: "input", name: "flood", action: { type: "text", text: "x" } },
+          {
+            type: "wait",
+            name: "settled",
+            conditions: [{ kind: "text", text: "r1 line 39" }],
+          },
+          { type: "input", name: "flood again", action: { type: "text", text: "x" } },
+          {
+            type: "wait",
+            name: "settled again",
+            conditions: [{ kind: "text", text: "r2 line 39" }],
+          },
+          { type: "resize", name: "resize", cols: 80, rows: 50 },
+          { type: "input", name: "quit", action: { type: "text", text: "q" } },
+        ],
+      },
+      directory
+    );
+    assert.ok(!("matrix" in result), "expected a single-run scenario result");
+    const single: ScenarioResult = result;
+    assert.equal(single.pass, true, JSON.stringify(single.steps.map((step) => step.error)));
+    const [ready, flood, settled, floodAgain, settledAgain, resize] = single.steps;
+    assert.ok(ready && flood && settled && floodAgain && settledAgain && resize);
+    // 启动首帧（空屏）作为基线；READY 在 wait 完成前到达，ready 步骤可能只含这一行变化。
+    if (ready.diff)
+      assert.deepEqual(
+        ready.diff.changedLines.map((line) => line.after),
+        ["READY"]
+      );
+    // input 返回时输出可能尚未到达；以等到最后一行的 settled 步骤作为完整 diff 来源。
+    const firstDiff = settled.diff;
+    assert.ok(firstDiff, "settled 步骤应产生文本 diff");
+    assert.equal(firstDiff.changedLines.length, 32);
+    assert.equal(firstDiff.truncated, true);
+    assert.ok(firstDiff.changedLines.every((line) => line.before.length <= 240 && line.after.length <= 240));
+    const longLine = firstDiff.changedLines.find((line) => line.after.startsWith("r1 line 0 "));
+    assert.ok(longLine);
+    assert.equal(longLine.after.length, 240);
+    assert.ok(firstDiff.changedRegion);
+    // 若 input 步骤已捕获到部分输出，其基线必须早于 settled 的目标帧。
+    if (flood.diff) assert.ok(flood.diff.baseFrameId <= firstDiff.baseFrameId);
+    // 第二次刷屏相对上一步的新基线产生 diff；resize 后文本内容不变时允许无 diff。
+    const secondDiff = settledAgain.diff;
+    assert.ok(secondDiff);
+    assert.ok(secondDiff.baseFrameId >= firstDiff.targetFrameId);
+    assert.ok(secondDiff.changedLines.some((line) => line.after.includes("r2 line")));
+    if (resize.diff) assert.ok(resize.diff.baseFrameId >= secondDiff.targetFrameId);
+    const report = await renderScenarioHtmlReport(result);
+    assert.match(report.html, /Text diff · 32 line\(s\) changed · truncated/u);
+  } finally {
+    await manager.closeAll();
     await rm(directory, { recursive: true, force: true });
   }
 });

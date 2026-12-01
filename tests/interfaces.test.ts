@@ -179,6 +179,36 @@ test("JSON CLI 跨进程会话与 MCP 共享核心，断开回收拥有的会话
     assert.equal(replayed.snapshot.cols, 80);
     assert.equal(replayed.snapshot.rows, 16);
     assert.equal(replayed.renderer, "dom");
+    // CLI 时间轴定位参数透传到 replay 协议；--no-screenshot 不启动 Chromium。
+    const seeked = await run(
+      process.execPath,
+      [
+        cli,
+        "replay",
+        session.recordingPath!,
+        "--at-event",
+        "3",
+        "--at-ms",
+        String(7 * 24 * 60 * 60 * 1000),
+        "--no-screenshot",
+      ],
+      { env, maxBuffer: 20 * 1024 * 1024 }
+    );
+    const seekPayload = JSON.parse(seeked.stdout) as {
+      ok: boolean;
+      data: {
+        screenshot: unknown;
+        renderer?: string;
+        stoppedAtMs: number;
+        totalEvents: number;
+        totalDurationMs: number;
+      };
+    };
+    assert.equal(seekPayload.ok, true, seeked.stdout);
+    assert.equal(seekPayload.data.screenshot, null);
+    assert.equal(seekPayload.data.renderer, "headless");
+    assert.ok(Number.isInteger(seekPayload.data.totalEvents) && seekPayload.data.totalEvents >= 3);
+    assert.ok(seekPayload.data.stoppedAtMs <= seekPayload.data.totalDurationMs);
     await call("close", { id: session.id });
     assert.deepEqual(await call("list"), []);
 
@@ -306,6 +336,7 @@ test("JSON CLI 跨进程会话与 MCP 共享核心，断开回收拥有的会话
       templates.resourceTemplates.map((template) => template.uriTemplate).sort(),
       [
         "tuilens://artifacts/{name}",
+        "tuilens://sessions/{id}/clipboard",
         "tuilens://sessions/{id}/metrics",
         "tuilens://sessions/{id}/screen",
         "tuilens://sessions/{id}/screenshot",

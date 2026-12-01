@@ -1,6 +1,8 @@
 import { createRequire } from "node:module";
 import { snapshotLineCells } from "../core/diff.js";
 import type {
+  ClipboardPolicy,
+  ClipboardState,
   CursorState,
   FrameAccessOptions,
   MatchStyle,
@@ -9,6 +11,7 @@ import type {
   ResolvedTerminalProfile,
   TerminalCell,
   TerminalEngine,
+  TerminalLink,
   TerminalModes,
   TerminalSnapshot,
   TerminalState,
@@ -24,6 +27,19 @@ const { UnicodeGraphemesAddon } =
 
 export const MAX_VISUAL_REPLAY_BYTES = 4 * 1024 * 1024;
 export const MAX_VISUAL_REPLAY_EVENTS = 8192;
+/** 单帧快照最多保留的 OSC 8 超链接数。 */
+export const MAX_SNAPSHOT_LINKS = 512;
+const MAX_LINK_URI_CHARS = 2048;
+const MAX_LINK_ID_CHARS = 128;
+/** 跟踪中的链接区间上限；按 FIFO 淘汰，避免长会话无限增长。 */
+const MAX_TRACKED_LINKS = 2048;
+/** 单个链接可跨越的最大行数；超出部分不纳入 span，防止异常跨度拖慢快照。 */
+const MAX_LINK_LINES = 256;
+/** 单个剪贴板槽解码后的字节上限（256 KiB）。 */
+export const MAX_CLIPBOARD_BYTES = 256 * 1024;
+/** 同时保留的剪贴板 selection 数上限。 */
+const MAX_CLIPBOARD_SELECTIONS = 8;
+const MAX_CLIPBOARD_SELECTION_CHARS = 8;
 
 const BASE_PALETTE = [
   "#000000",
@@ -95,6 +111,32 @@ export interface VisualReplayState {
   disabled: boolean;
 }
 
+/** 正在写入中的 OSC 8 链接；关闭时才固化为 span。 */
+interface ActiveLink {
+  uri: string;
+  id?: string;
+  startLine: number;
+  startCol: number;
+}
+
+/** 一段由 OSC 8 声明的链接文本；坐标为缓冲区绝对行，滚动出视口后自然失效。 */
+interface LinkSpan {
+  uri: string;
+  id?: string;
+  startLine: number;
+  startCol: number;
+  endLine: number;
+  endCol: number;
+  /** 记录时区间内各单元格的文本；覆写后不再匹配即视为链接失效。 */
+  cells: string[];
+}
+
+export interface HeadlessClipboardMetrics {
+  clipboardWrites: number;
+  clipboardRejected: number;
+  clipboardQueries: number;
+}
+
 /** 记录可视化层挂载所需的最近输出；按事件边界淘汰，避免从 ANSI 序列中间重放。 */
 class VisualReplayBuffer {
   private events: VisualReplayEvent[] = [];
@@ -160,6 +202,8 @@ export interface HeadlessCoreOptions {
   profile?: ResolvedTerminalProfile;
   scrollback?: number;
   maxVisualReplayBytes?: number;
+  /** OSC 52 虚拟剪贴板策略，缺省 write-only。 */
+  clipboard?: ClipboardPolicy;
 }
 
 /**
@@ -184,6 +228,15 @@ export class HeadlessTerminalCore {
   private modifyOtherKeys: number | undefined;
   private closed = false;
   private readonly scrollback: number;
+  private readonly clipboardPolicy: ClipboardPolicy;
+  private readonly clipboard = new Map<string, ClipboardState>();
+  private readonly clipboardMetrics: HeadlessClipboardMetrics = {
+    clipboardWrites: 0,
+    clipboardRejected: 0,
+    clipboardQueries: 0,
+  };
+  private activeLink: ActiveLink | undefined;
+  private readonly linkSpans: LinkSpan[] = [];
 
   constructor(private readonly options: HeadlessCoreOptions) {
     this.profile = options.profile ?? defaultTerminalProfile();
@@ -227,10 +280,12 @@ export class HeadlessTerminalCore {
     });
     this.terminal.loadAddon(new UnicodeGraphemesAddon());
     this.terminal.unicode.activeVersion = "15-graphemes";
+    this.clipboardPolicy = options.clipboard ?? "write-only";
     this.listeners.push(this.terminal.onData((data) => options.onData(data)));
     this.installModeTracking();
     this.installColorTracking();
     this.installReplyHandlers();
+    this.installOscExtensions();
   }
 
   private installModeTracking(): void {
@@ -412,6 +467,224 @@ export class HeadlessTerminalCore {
         })
       );
     }
+  }
+
+  private installOscExtensions(): void {
+    this.listeners.push(
+      this.terminal.parser.registerOscHandler(8, (data) => {
+        const separator = data.indexOf(";");
+        const params = separator >= 0 ? data.slice(0, separator) : "";
+        const uri = separator >= 0 ? data.slice(separator + 1) : "";
+        // 与 xterm 一致：params 以 ':' 分段，id 可出现在任一段（如 foo=bar:id=xxx）。
+        const id = params
+          .split(":")
+          .find((part) => part.startsWith("id="))
+          ?.slice(3);
+        const cursor = this.terminal.buffer.active;
+        const line = cursor.baseY + cursor.cursorY;
+        const column = cursor.cursorX;
+        if (this.activeLink) {
+          this.finalizeLink(line, column);
+        }
+        if (!uri || uri.length > MAX_LINK_URI_CHARS) {
+          this.activeLink = undefined;
+          return false;
+        }
+        this.activeLink = {
+          uri,
+          ...(id && id.length <= MAX_LINK_ID_CHARS ? { id } : {}),
+          startLine: line,
+          startCol: column,
+        };
+        return false;
+      })
+    );
+    this.listeners.push(
+      this.terminal.parser.registerOscHandler(52, (data) => {
+        this.handleClipboardSequence(data);
+        return false;
+      })
+    );
+  }
+
+  /** 结算当前链接：把 [start, end) 区间内的单元格文本固化为一个 span。 */
+  private finalizeLink(endLine: number, endCol: number): void {
+    const active = this.activeLink;
+    if (!active) return;
+    this.activeLink = undefined;
+    const span = this.buildLinkSpan(active, endLine, endCol);
+    if (this.linkSpans.length >= MAX_TRACKED_LINKS) this.linkSpans.shift();
+    this.linkSpans.push(span);
+  }
+
+  private buildLinkSpan(active: ActiveLink, endLine: number, endCol: number): LinkSpan {
+    const buffer = this.terminal.buffer.active;
+    const reusableCell = buffer.getNullCell();
+    const cells: string[] = [];
+    let line = active.startLine;
+    let column = active.startCol;
+    // 终端 buffer 行数本身有界；守卫只防御异常的大跨度，按行而非单元格计数，
+    // 否则 100 列终端上跨 20 行的链接就会被截断。
+    let guard = 0;
+    while (line < endLine || (line === endLine && column < endCol)) {
+      if (guard++ > MAX_LINK_LINES) break;
+      const row = buffer.getLine(line);
+      const cell = row?.getCell(column, reusableCell);
+      const width = cell?.getWidth() ?? 1;
+      // 只记录真实字符格；宽字符的占位格不单独计数，避免两遍遍历的索引错位。
+      if (width !== 0) cells.push(cell?.getChars() ?? "");
+      column += Math.max(1, width);
+      if (column >= this.terminal.cols) {
+        column = 0;
+        line += 1;
+      }
+    }
+    return {
+      uri: active.uri,
+      ...(active.id === undefined ? {} : { id: active.id }),
+      startLine: active.startLine,
+      startCol: active.startCol,
+      endLine,
+      endCol,
+      cells,
+    };
+  }
+
+  /** 当前视口内的有效链接；覆写、清屏或滚动后文本不再匹配即自动失效。 */
+  private collectLinks(): TerminalLink[] {
+    let spans: LinkSpan[] = this.linkSpans;
+    if (this.activeLink) {
+      const cursor = this.terminal.buffer.active;
+      spans = [...this.linkSpans, this.buildLinkSpan(this.activeLink, cursor.baseY + cursor.cursorY, cursor.cursorX)];
+    }
+    const buffer = this.terminal.buffer.active;
+    const reusableCell = buffer.getNullCell();
+    const viewportTop = buffer.viewportY;
+    const links: TerminalLink[] = [];
+    for (const span of spans) {
+      if (links.length >= MAX_SNAPSHOT_LINKS) break;
+      if (span.endLine < viewportTop) continue;
+      const viewportBottom = viewportTop + this.terminal.rows;
+      if (span.startLine >= viewportBottom) continue;
+      let line = span.startLine;
+      let column = span.startCol;
+      let index = 0;
+      let run: { text: string; startX: number; y: number; width: number } | undefined;
+      const flush = (): void => {
+        if (!run || !run.text.trim()) return;
+        links.push({
+          uri: span.uri,
+          ...(span.id === undefined ? {} : { id: span.id }),
+          text: run.text,
+          region: { x: run.startX, y: run.y, width: run.width, height: 1 },
+        });
+        run = undefined;
+      };
+      while (line < span.endLine || (line === span.endLine && column < span.endCol)) {
+        const y = line - viewportTop;
+        const row = buffer.getLine(line);
+        const cell = row?.getCell(column, reusableCell);
+        const chars = cell?.getChars() ?? "";
+        const width = cell?.getWidth() ?? 1;
+        if (width === 0) {
+          column += 1;
+        } else {
+          const expected = span.cells[index++];
+          if (chars !== expected || !chars.trim() || y < 0 || y >= this.terminal.rows) {
+            flush();
+          } else {
+            if (run && run.y === y && run.startX + run.width === column) {
+              run.text += chars;
+              run.width += width;
+            } else {
+              flush();
+              run = { text: chars, startX: column, y, width };
+            }
+          }
+          column += width;
+        }
+        if (column >= this.terminal.cols) {
+          column = 0;
+          line += 1;
+          flush();
+        }
+      }
+      flush();
+    }
+    return links.slice(0, MAX_SNAPSHOT_LINKS);
+  }
+
+  private handleClipboardSequence(data: string): void {
+    const parts = data.split(";");
+    const selection = (parts[0] ?? "").slice(0, MAX_CLIPBOARD_SELECTION_CHARS) || "c";
+    const payload = parts.slice(1).join(";");
+    if (payload === "?") {
+      this.clipboardMetrics.clipboardQueries += 1;
+      if (this.clipboardPolicy !== "read-write") return;
+      const state = this.clipboard.get(selection);
+      if (!state) return;
+      this.options.onData(`\x1b]52;${selection};${Buffer.from(state.content, "utf8").toString("base64")}\x07`);
+      return;
+    }
+    if (this.clipboardPolicy === "off") return;
+    if (this.clipboard.size >= MAX_CLIPBOARD_SELECTIONS && !this.clipboard.has(selection)) {
+      this.clipboardMetrics.clipboardRejected += 1;
+      return;
+    }
+    const decoded = decodeClipboardPayload(payload);
+    if (!decoded) {
+      this.clipboardMetrics.clipboardRejected += 1;
+      return;
+    }
+    const truncated = Buffer.byteLength(decoded, "utf8") > MAX_CLIPBOARD_BYTES;
+    const content = truncated ? Buffer.from(decoded).subarray(0, MAX_CLIPBOARD_BYTES).toString("utf8") : decoded;
+    if (this.clipboard.has(selection)) this.clipboard.delete(selection);
+    else if (this.clipboard.size >= MAX_CLIPBOARD_SELECTIONS)
+      this.clipboard.delete(this.clipboard.keys().next().value!);
+    this.clipboard.set(selection, {
+      content,
+      selection,
+      updatedAt: new Date().toISOString(),
+      ...(truncated ? { truncated: true } : {}),
+    });
+    this.clipboardMetrics.clipboardWrites += 1;
+  }
+
+  /** 读取虚拟剪贴板；策略 off 时始终返回空内容。 */
+  clipboardState(selection = "c"): ClipboardState {
+    const key = normalizeClipboardSelection(selection);
+    const state = this.clipboard.get(key);
+    if (this.clipboardPolicy === "off") {
+      return { content: "", selection: key, updatedAt: new Date(0).toISOString() };
+    }
+    return state ? { ...state } : { content: "", selection: key, updatedAt: new Date(0).toISOString() };
+  }
+
+  /** 测试辅助：直接写入虚拟剪贴板，绕过 OSC 52 编码；策略 off 时拒绝。 */
+  setClipboardState(text: string, selection = "c"): ClipboardState {
+    const key = normalizeClipboardSelection(selection);
+    if (this.clipboardPolicy === "off") {
+      this.clipboardMetrics.clipboardRejected += 1;
+      return this.clipboardState(key);
+    }
+    const bytes = Buffer.from(text, "utf8");
+    const truncated = bytes.length > MAX_CLIPBOARD_BYTES;
+    const content = truncated ? bytes.subarray(0, MAX_CLIPBOARD_BYTES).toString("utf8") : text;
+    if (this.clipboard.has(key)) this.clipboard.delete(key);
+    else if (this.clipboard.size >= MAX_CLIPBOARD_SELECTIONS)
+      this.clipboard.delete(this.clipboard.keys().next().value!);
+    this.clipboard.set(key, {
+      content,
+      selection: key,
+      updatedAt: new Date().toISOString(),
+      ...(truncated ? { truncated: true } : {}),
+    });
+    this.clipboardMetrics.clipboardWrites += 1;
+    return { content, selection: key, updatedAt: new Date().toISOString(), ...(truncated ? { truncated: true } : {}) };
+  }
+
+  clipboardCounters(): HeadlessClipboardMetrics {
+    return { ...this.clipboardMetrics };
   }
 
   private assertOpen(): void {
@@ -634,6 +907,8 @@ export class HeadlessTerminalCore {
       snapshot.scrollback = scrollback;
       if (scrollback.length < scrollbackLines) snapshot.scrollbackTruncated = true;
     }
+    const links = this.collectLinks();
+    if (links.length) snapshot.links = links;
     return snapshot;
   }
 
@@ -688,9 +963,30 @@ export async function createHeadlessEngine(options: HeadlessCoreOptions): Promis
     hasText: async (text) => core.hasText(text),
     probeText: async (text, region, style) => core.probeText(text, region, style),
     snapshot: async (frameId, frame) => core.snapshot(frameId, frame),
+    clipboardState: async (selection) => core.clipboardState(selection),
+    setClipboardState: async (text, selection) => core.setClipboardState(text, selection),
     screenshot: async () => {
       throw new TuiLensError("BROWSER_REQUIRED", "纯无头引擎不能截图");
     },
     close: () => core.close(),
   };
+}
+
+function normalizeClipboardSelection(selection: string): string {
+  const trimmed = selection.trim().slice(0, MAX_CLIPBOARD_SELECTION_CHARS);
+  return trimmed || "c";
+}
+
+/** 有界解码 OSC 52 Base64；非法或解码后超过 256 KiB 时返回 undefined。 */
+function decodeClipboardPayload(payload: string): string | undefined {
+  if (!payload) return undefined;
+  const normalized = payload.replace(/=+$/u, "").replace(/[\r\n]/gu, "");
+  if (!/^[A-Za-z0-9+/]*$/u.test(normalized)) return undefined;
+  // Base64 每 4 个字符解码 3 字节；先按去掉 padding 的编码长度做上限预检，
+  // 避免为超大输入分配解码缓冲，同时不把恰好到达上限的合法写入误判为超限。
+  if (Math.floor((normalized.length * 3) / 4) > MAX_CLIPBOARD_BYTES) return undefined;
+  const buffer = Buffer.from(normalized, "base64");
+  if (buffer.length > MAX_CLIPBOARD_BYTES) return undefined;
+  if (buffer.length === 0 && normalized.length > 0) return undefined;
+  return buffer.toString("utf8");
 }

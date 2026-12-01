@@ -28,6 +28,14 @@ export interface TerminalCell {
   inverse: boolean;
 }
 
+/** 视口内由 OSC 8 声明的超链接；按行内连续同链接区间合并。 */
+export interface TerminalLink {
+  uri: string;
+  id?: string;
+  text: string;
+  region: Region;
+}
+
 export interface TerminalModes {
   alternateScreen: boolean;
   bracketedPaste: boolean;
@@ -86,6 +94,8 @@ export interface TerminalSnapshot {
   scrollbackTruncated?: boolean;
   /** 当前绘制环境的可比较元数据；旧引擎可以缺省。 */
   render?: RenderMetadata;
+  /** 仅当视口内存在有效 OSC 8 超链接时出现，避免增加普通快照体积。 */
+  links?: TerminalLink[];
 }
 
 /** 用于诊断字体、网格和绘制后端差异的渲染指纹。 */
@@ -196,6 +206,17 @@ export interface TerminalReplies {
   xtversion?: string;
 }
 
+/** OSC 52 虚拟剪贴板策略；剪贴板只存在于会话内存，绝不触碰宿主机。 */
+export type ClipboardPolicy = "off" | "write-only" | "read-write";
+
+/** 会话级内存剪贴板槽；`truncated` 表示写入被截断，`content`/`selection` 为空表示尚未写入。 */
+export interface ClipboardState {
+  content: string;
+  selection: string;
+  updatedAt: string;
+  truncated?: boolean;
+}
+
 export interface TerminalProfileSource {
   kind: "preset" | "file";
   reference: string;
@@ -240,6 +261,8 @@ export interface LaunchOptions {
     mode?: "auto" | "forward" | "suppress";
     maxLatencyMs?: number;
   };
+  /** OSC 52 虚拟剪贴板策略；缺省 write-only，只在内存中维护，不访问宿主机剪贴板。 */
+  clipboard?: ClipboardPolicy;
 }
 
 export interface SessionInfo {
@@ -396,6 +419,8 @@ export interface BrowserEngineOptions {
   scrollback?: number;
   /** 可视化层挂载时允许重放的历史输出上限；默认 4 MiB。 */
   maxVisualReplayBytes?: number;
+  /** OSC 52 虚拟剪贴板策略；只在内存中维护。 */
+  clipboard?: ClipboardPolicy;
 }
 
 /** 终端适配器不持有进程；替换引擎无需修改 CLI/MCP 或等待规则。 */
@@ -416,6 +441,10 @@ export interface TerminalEngine {
   glyphMetrics?(texts: string[]): Promise<GlyphMetric[]>;
   /** 等待最近一次写入完成两帧绘制；用于帧级性能采样。 */
   paint?(): Promise<{ paintMs: number }>;
+  /** 读取会话级内存虚拟剪贴板；自定义引擎可缺省。 */
+  clipboardState?(selection?: string): Promise<ClipboardState>;
+  /** 直接写入内存虚拟剪贴板（测试辅助）；自定义引擎可缺省。 */
+  setClipboardState?(text: string, selection?: string): Promise<ClipboardState>;
   snapshot(frameId: number, options?: FrameAccessOptions): Promise<TerminalSnapshot>;
   screenshot(
     region?: Region,

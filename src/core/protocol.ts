@@ -68,6 +68,7 @@ export const launchSchema = z
     colorMode: z.enum(["truecolor", "ansi256", "none"]).optional(),
     renderer: z.enum(["headless", "dom", "webgl"]).optional(),
     graphics: graphicsSchema.optional(),
+    clipboard: z.enum(["off", "write-only", "read-write"]).optional(),
     terminalProfile: z.string().min(1).max(8192).optional(),
     recording: z
       .object({
@@ -282,6 +283,12 @@ export const methodSchemas = {
   releaseOwned: z.object({}).strict(),
   releaseAcquisition: z.object({ id: idSchema.optional(), acquisitionId: idSchema }).strict(),
   metrics: z.object({ id: idSchema }).strict(),
+  clipboard: z
+    .object({
+      id: idSchema,
+      selection: z.string().max(8).optional(),
+    })
+    .strict(),
   find: z
     .object({
       id: idSchema,
@@ -331,6 +338,14 @@ export const methodSchemas = {
       path: z.string().min(1).max(8192),
       speed: z.number().min(0).max(100).optional(),
       allowTruncated: z.boolean().optional(),
+      untilMs: z
+        .number()
+        .int()
+        .min(0)
+        .max(7 * 24 * 60 * 60 * 1000)
+        .optional(),
+      untilEvent: z.number().int().min(1).max(100000).optional(),
+      screenshot: z.boolean().optional(),
     })
     .strict(),
   perf: z

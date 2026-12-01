@@ -88,6 +88,37 @@ tuilens report artifacts/session.recording.jsonl --out recording-report.html
 
 ![Performance evidence report showing timing and memory measurements](assets/evidence-report.png)
 
+## Scenario step diffs
+
+The scenario timeline records what each step changed on screen. After every successful step the runner
+captures a lightweight text diff against the previous step and the HTML report renders it as a
+collapsible **Text diff** block under that step:
+
+- Each changed row shows its `y` line number, the previous line in red with a `-` prefix, and the new
+  line in green with a `+` prefix.
+- A `region x,y widthxheight` badge shows the bounding box of the change; the frame range is shown above
+  the table.
+- Steps with no visible change render no block.
+
+The diff is bounded so that a full-screen redraw cannot bloat the report: at most **32 changed lines per
+step**, each `before`/`after` capped at **240 characters**. When either limit is hit the block is labeled
+`truncated` and the remaining lines are dropped.
+
+The same data is available in the SDK through `ScenarioResult.steps[].diff`:
+
+```ts
+interface StepDiff {
+  baseFrameId: number;
+  targetFrameId: number;
+  changedLines: { y: number; before: string; after: string }[];
+  changedRegion?: { x: number; y: number; width: number; height: number };
+  truncated?: boolean;
+}
+```
+
+`diff` is omitted when the step produced no text change or the baseline frame had already been evicted.
+Diff capture failures never fail the step.
+
 ## Safety and bounds
 
 - The HTML uses only inline CSS, JavaScript and SVG. It has no CDN, external font, external script or
