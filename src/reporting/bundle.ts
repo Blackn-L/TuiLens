@@ -293,7 +293,9 @@ export async function readRecordingReport(path: string): Promise<RecordingReport
   let truncated = false;
   let exitCode: number | undefined;
   let record: string | undefined;
-  while ((record = nextLine()) !== undefined) {
+  for (;;) {
+    record = nextLine();
+    if (record === undefined) break;
     if (events.length >= MAX_RECORDING_REPORT_EVENTS) {
       throw new TuiLensError("RECORDING_EVENT_LIMIT", "录制事件超过报告上限", {
         maxEvents: MAX_RECORDING_REPORT_EVENTS,
