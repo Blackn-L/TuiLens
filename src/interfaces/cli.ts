@@ -57,9 +57,13 @@ watch <id> [--interval 250] [--timeout 0] [--control]  daemon-pushed JSONL scree
 watch <id> --mode events [--no-output] [--no-input] [--include-input-text]
                                       stream raw ANSI output, redacted input, resize, marker and exit events
 mark <id> <name> [--label <text>] [--data <JSON>]  add a bounded marker to an active recording
-export <recording> --format cast|frames --out <path> [--every-ms <ms>] [--at-markers]
+export <recording> --format cast|frames|gif --out <path> [--every-ms <ms>] [--at-markers]
+                                      [--from-ms <ms>|--from-marker <name>] [--to-ms <ms>|--to-marker <name>]
+                                      [--min-frame-ms 80] [--max-idle-ms 1500] [--end-hold-ms 1000]
+                                      [--max-frames 200] [--max-bytes <bytes>] [--loop 0]
                                       [--no-input-markers] [--include-input-text]
-                                      export asciicast v2 (.cast) or a bounded PNG frame sequence
+                                      export asciicast v2 (.cast), bounded PNG frames or an animated GIF
+                                      range flags apply to frames and gif; --loop=-1 disables looping
 scenario --file <JSON> [--html <path>] [--junit <path>]
                                      run a declarative scenario, retain failure evidence and release the session
                                      the spec may include profiles:[...] to run a terminal matrix
@@ -129,9 +133,13 @@ watch <id> [--interval 250] [--timeout 0] [--control]  服务端推送的 JSONL 
 watch <id> --mode events [--no-output] [--no-input] [--include-input-text]
                                       推送原始 ANSI 输出、脱敏输入、resize、marker 与 exit 事件
 mark <id> <名称> [--label <文本>] [--data <JSON>]  向正在进行的录制写入有界业务标记
-export <录制文件> --format cast|frames --out <路径> [--every-ms <毫秒>] [--at-markers]
+export <录制文件> --format cast|frames|gif --out <路径> [--every-ms <毫秒>] [--at-markers]
+                                      [--from-ms <毫秒>|--from-marker <名称>] [--to-ms <毫秒>|--to-marker <名称>]
+                                      [--min-frame-ms 80] [--max-idle-ms 1500] [--end-hold-ms 1000]
+                                      [--max-frames 200] [--max-bytes <字节>] [--loop 0]
                                       [--no-input-markers] [--include-input-text]
-                                      导出 asciicast v2（.cast）或有上限的 PNG 序列帧
+                                      导出 asciicast v2（.cast）、有上限的 PNG 序列帧或动图 GIF
+                                      区间参数适用于 frames 与 gif；--loop=-1 表示不循环
 scenario --file <JSON> [--html <路径>] [--junit <路径>]
                                      执行声明式场景，失败留证并释放会话
                                     规格可含 profiles:[...]，按终端 profile 运行矩阵
@@ -304,6 +312,16 @@ async function main(): Promise<void> {
       "every-ms": { type: "string" },
       "at-markers": { type: "boolean" },
       "no-input-markers": { type: "boolean" },
+      "from-ms": { type: "string" },
+      "to-ms": { type: "string" },
+      "from-marker": { type: "string" },
+      "to-marker": { type: "string" },
+      "min-frame-ms": { type: "string" },
+      "max-idle-ms": { type: "string" },
+      "end-hold-ms": { type: "string" },
+      "max-frames": { type: "string" },
+      "max-bytes": { type: "string" },
+      loop: { type: "string" },
     },
   });
   if (command === "export") {
@@ -961,6 +979,26 @@ async function runWatch(
   }
 }
 
+function readOptionalInteger(
+  values: Record<string, string | boolean | string[] | undefined>,
+  key: string,
+  label: string
+): number | undefined {
+  const raw = values[key];
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "string") {
+    throw new TuiLensError("INVALID_ARGUMENT", `${label} 需要一个整数`, undefined, `${label} requires an integer.`);
+  }
+  if (raw.trim().length === 0) {
+    throw new TuiLensError("INVALID_ARGUMENT", `${label} 必须是整数`, undefined, `${label} must be an integer.`);
+  }
+  const value = Number(raw);
+  if (!Number.isInteger(value)) {
+    throw new TuiLensError("INVALID_ARGUMENT", `${label} 必须是整数`, undefined, `${label} must be an integer.`);
+  }
+  return value;
+}
+
 async function runExport(
   recording: string | undefined,
   values: Record<string, string | boolean | string[] | undefined>
@@ -974,19 +1012,66 @@ async function runExport(
     );
   }
   const format = values.format;
-  if (format !== "cast" && format !== "frames") {
+  if (format !== "cast" && format !== "frames" && format !== "gif") {
     throw new TuiLensError(
       "INVALID_ARGUMENT",
-      "--format 必须是 cast 或 frames",
+      "--format 必须是 cast、frames 或 gif",
       undefined,
-      "--format must be cast or frames."
+      "--format must be cast, frames or gif."
     );
   }
   const out = values.out;
   if (typeof out !== "string") {
     throw new TuiLensError("INVALID_ARGUMENT", "export 需要 --out <path>", undefined, "export requires --out <path>.");
   }
-  const { exportRecordingFrames, exportRecordingToCast } = await import("../recording/export.js");
+  const fromMs = readOptionalInteger(values, "from-ms", "--from-ms");
+  const toMs = readOptionalInteger(values, "to-ms", "--to-ms");
+  const fromMarker = typeof values["from-marker"] === "string" ? values["from-marker"] : undefined;
+  const toMarker = typeof values["to-marker"] === "string" ? values["to-marker"] : undefined;
+  const range = {
+    ...(fromMs === undefined ? {} : { fromMs }),
+    ...(toMs === undefined ? {} : { toMs }),
+    ...(fromMarker === undefined ? {} : { fromMarker }),
+    ...(toMarker === undefined ? {} : { toMarker }),
+  };
+  if (
+    format === "cast" &&
+    (fromMs !== undefined || toMs !== undefined || fromMarker !== undefined || toMarker !== undefined)
+  ) {
+    throw new TuiLensError(
+      "INVALID_ARGUMENT",
+      "区间参数仅适用于 --format frames 或 gif",
+      undefined,
+      "Range flags apply only to --format frames or gif."
+    );
+  }
+  const everyMs = readOptionalInteger(values, "every-ms", "--every-ms");
+  const maxFrames = readOptionalInteger(values, "max-frames", "--max-frames");
+  const gifOnly = [
+    ["min-frame-ms", values["min-frame-ms"]],
+    ["max-idle-ms", values["max-idle-ms"]],
+    ["end-hold-ms", values["end-hold-ms"]],
+    ["loop", values.loop],
+    ["max-bytes", values["max-bytes"]],
+  ] as const;
+  const usedGifOnly = gifOnly.find(([, value]) => value !== undefined);
+  if (format !== "gif" && usedGifOnly) {
+    throw new TuiLensError(
+      "INVALID_ARGUMENT",
+      `--${usedGifOnly[0]} 仅适用于 --format gif`,
+      { option: usedGifOnly[0] },
+      `--${usedGifOnly[0]} applies only to --format gif.`
+    );
+  }
+  if (format === "cast" && maxFrames !== undefined) {
+    throw new TuiLensError(
+      "INVALID_ARGUMENT",
+      "--max-frames 仅适用于 --format frames 或 gif",
+      undefined,
+      "--max-frames applies only to --format frames or gif."
+    );
+  }
+  const { exportRecordingFrames, exportRecordingToCast, exportRecordingToGif } = await import("../recording/export.js");
   if (format === "cast") {
     const result = await exportRecordingToCast(recording, out, {
       includeInputMarkers: values["no-input-markers"] !== true,
@@ -1006,27 +1091,67 @@ async function runExport(
     );
     return;
   }
-  const everyMs = values["every-ms"] === undefined ? undefined : Number(values["every-ms"]);
-  if (everyMs !== undefined && (!Number.isInteger(everyMs) || everyMs < 100)) {
-    throw new TuiLensError(
-      "INVALID_ARGUMENT",
-      "--every-ms 必须是不小于 100 的整数",
-      undefined,
-      "--every-ms must be an integer of at least 100."
+  if (format === "frames") {
+    if (everyMs !== undefined && everyMs < 100) {
+      throw new TuiLensError(
+        "INVALID_ARGUMENT",
+        "--every-ms 必须是不小于 100 的整数",
+        undefined,
+        "--every-ms must be an integer of at least 100."
+      );
+    }
+    const result = await exportRecordingFrames(recording, out, {
+      ...range,
+      ...(everyMs === undefined ? {} : { everyMs }),
+      atMarkers: values["at-markers"] === true,
+      ...(maxFrames === undefined ? {} : { maxFrames }),
+    });
+    process.stdout.write(
+      JSON.stringify({
+        ok: true,
+        data: {
+          format: "frames",
+          outputDir: result.outputDir,
+          manifestPath: result.manifestPath,
+          frames: result.frames.length,
+          startMs: result.startMs,
+          endMs: result.endMs,
+          truncated: result.truncated,
+          sourceTruncated: result.sourceTruncated,
+        },
+      }) + "\n"
     );
+    return;
   }
-  const result = await exportRecordingFrames(recording, out, {
+  const minFrameMs = readOptionalInteger(values, "min-frame-ms", "--min-frame-ms");
+  const maxIdleMs = readOptionalInteger(values, "max-idle-ms", "--max-idle-ms");
+  const endHoldMs = readOptionalInteger(values, "end-hold-ms", "--end-hold-ms");
+  const maxBytes = readOptionalInteger(values, "max-bytes", "--max-bytes");
+  const loop = readOptionalInteger(values, "loop", "--loop");
+  const result = await exportRecordingToGif(recording, out, {
+    ...range,
     ...(everyMs === undefined ? {} : { everyMs }),
     atMarkers: values["at-markers"] === true,
+    ...(minFrameMs === undefined ? {} : { minFrameMs }),
+    ...(maxIdleMs === undefined ? {} : { maxIdleMs }),
+    ...(endHoldMs === undefined ? {} : { endHoldMs }),
+    ...(maxFrames === undefined ? {} : { maxFrames }),
+    ...(maxBytes === undefined ? {} : { maxBytes }),
+    ...(loop === undefined ? {} : { loop }),
   });
   process.stdout.write(
     JSON.stringify({
       ok: true,
       data: {
-        format: "frames",
-        outputDir: result.outputDir,
-        manifestPath: result.manifestPath,
-        frames: result.frames.length,
+        format: "gif",
+        path: result.path,
+        width: result.width,
+        height: result.height,
+        frames: result.frames,
+        durationMs: result.durationMs,
+        bytes: result.bytes,
+        startMs: result.startMs,
+        endMs: result.endMs,
         truncated: result.truncated,
         sourceTruncated: result.sourceTruncated,
       },
