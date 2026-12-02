@@ -806,6 +806,46 @@ test("recording HTML 报告展示 startedAt 与可跳转的 marker 锚点并转�
   }
 });
 
+test("scenario HTML 报告在失败步骤中展示 interaction evidence 截图", { timeout: 30000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-html-scenario-evidence-"));
+  try {
+    const before = join(directory, "before.png");
+    const annotated = join(directory, "annotated.png");
+    const after = join(directory, "after.png");
+    await Promise.all([before, annotated, after].map((path) => writeFile(path, png)));
+    const report = await renderScenarioHtmlReport({
+      pass: false,
+      reportPath: join(directory, "scenario.json"),
+      steps: [
+        {
+          index: 0,
+          type: "clickText",
+          name: "open settings",
+          detail: 'clickText "Settings"',
+          elapsedMs: 8,
+          result: { target: { text: "Settings", region: { x: 2, y: 1, width: 8, height: 1 } } },
+          evidence: {
+            beforeScreenshot: { path: before, width: 80, height: 24, frameId: 3 },
+            annotatedScreenshot: { path: annotated, width: 80, height: 24, frameId: 3 },
+            afterScreenshot: { path: after, width: 80, height: 24, frameId: 4 },
+          },
+          error: { code: "WAIT_TIMEOUT", message: "等待条件未在期限内满足" },
+        },
+      ],
+    });
+    assert.match(report.html, /Step 1 before interaction/u);
+    assert.match(report.html, /Step 1 target annotation/u);
+    assert.match(report.html, /Step 1 after interaction/u);
+    const roles = report.manifest.artifacts.map((artifact) => artifact.role);
+    assert.ok(roles.includes("interaction-before"));
+    assert.ok(roles.includes("interaction-after"));
+    assert.ok(roles.includes("interaction-annotated"));
+    assert.equal(report.inlineImages, 3);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("scenario --html、perf --html 与 report 端到端生成单文件报告", { timeout: 90000 }, async () => {
   const home = await mkdtemp(join(tmpdir(), "tuilens-html-e2e-"));
   const env = { ...process.env, TUILENS_HOME: home, TUILENS_LANG: "en" };

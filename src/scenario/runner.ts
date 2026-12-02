@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { errorRecord, TuiLensError } from "../core/errors.js";
 import type {
   ClickTextOptions,
+  InteractionEvidence,
   InputAction,
   LaunchOptions,
   ProgressReporter,
@@ -47,6 +48,8 @@ export interface ScenarioResult {
     error?: unknown;
     /** 相对上一条成功步骤的文本变更；无法取得基线帧时省略。 */
     diff?: StepDiff;
+    /** evidenceOnFailure 产生的交互证据；成功场景会在收尾时删除对应文件。 */
+    evidence?: InteractionEvidence;
   }[];
   failureScreenshot?: string;
   cleanupError?: unknown;
@@ -159,9 +162,19 @@ async function runScenarioSingle(
         if (signal?.aborted) throw new TuiLensError("ABORTED", "场景已取消");
         let stepFrameId: number | undefined;
         switch (step.type) {
-          case "input":
+          case "input": {
+            const evidenceOn = spec.evidenceOnFailure === true;
+            // input 步骤保持“只送达、不等待”的语义；证据用前后各一次截图，不引入额外等待条件。
+            const before = evidenceOn ? await captureEvidenceScreenshot(manager, id, signal) : undefined;
             await manager.input(id, step.action as InputAction, undefined, signal ? { signal } : {});
+            const after = evidenceOn ? await captureEvidenceScreenshot(manager, id, signal) : undefined;
+            if (before || after)
+              record.evidence = {
+                ...(before ? { beforeScreenshot: before } : {}),
+                ...(after ? { afterScreenshot: after } : {}),
+              };
             break;
+          }
           case "resize":
             await manager.resize(id, step.cols, step.rows, signal ? { signal } : {});
             break;
@@ -190,8 +203,8 @@ async function runScenarioSingle(
             record.result = observation.screenshot;
             break;
           }
-          case "clickText":
-            await manager.clickText(
+          case "clickText": {
+            const clicked = await manager.clickText(
               id,
               step.text,
               step.region,
@@ -201,7 +214,12 @@ async function runScenarioSingle(
               },
               signal ? { signal } : {}
             );
+            if (clicked.evidence) {
+              record.evidence = clicked.evidence;
+              record.result = { target: clicked.target };
+            }
             break;
+          }
           case "compare": {
             const comparison = await manager.compare(id, step.options as VisualOptions, signal ? { signal } : {});
             record.result = comparison;
@@ -261,9 +279,49 @@ async function runScenarioSingle(
         result.cleanupError = errorRecord(error);
       }
     }
+    // 成功场景不留孤儿截图；失败场景保留 evidence 供报告与排障使用。
+    if (result.pass) await discardScenarioEvidence(result.steps);
     await writeFile(result.reportPath, JSON.stringify(result, null, 2), { mode: 0o600 });
   }
   return result;
+}
+
+/** 证据截图是有界的尽力而为；失败不改变步骤结果，只省略对应字段。 */
+async function captureEvidenceScreenshot(
+  manager: SessionManager,
+  id: string,
+  signal?: AbortSignal
+): Promise<InteractionEvidence["beforeScreenshot"]> {
+  try {
+    const observation = await manager.observe(
+      id,
+      { view: "compact", screenshot: true },
+      { timeoutMs: 5000, ...(signal ? { signal } : {}) }
+    );
+    const shot = observation.screenshot;
+    return shot
+      ? {
+          path: shot.path,
+          width: shot.width,
+          height: shot.height,
+          frameId: shot.frameId,
+          ...(shot.cursor ? { cursor: shot.cursor } : {}),
+        }
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function discardScenarioEvidence(steps: ScenarioResult["steps"]): Promise<void> {
+  for (const step of steps) {
+    const evidence = step.evidence;
+    if (!evidence) continue;
+    for (const shot of [evidence.beforeScreenshot, evidence.afterScreenshot, evidence.annotatedScreenshot]) {
+      if (shot) await rm(shot.path, { force: true }).catch(() => undefined);
+    }
+    delete step.evidence;
+  }
 }
 
 /** 启动后首帧作为第一步的 diff 基线；会话立即退出等情况返回 undefined，不阻断场景。 */

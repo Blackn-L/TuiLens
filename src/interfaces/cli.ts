@@ -931,22 +931,8 @@ async function runWatch(
         signal: abort.signal,
         onEvent: (event, data) => {
           if (mode === "events") {
-            if (
-              event === "exit" &&
-              data &&
-              typeof data === "object" &&
-              "type" in data &&
-              ["output", "input", "resize", "marker", "dropped"].includes((data as { type: string }).type)
-            ) {
-              const record = data as Record<string, unknown> & { type: string };
-              process.stdout.write(JSON.stringify({ ok: true, data: { ...record, event: record.type } }) + "\n");
-              return;
-            }
-            if (event === "exit") {
-              process.stdout.write(JSON.stringify({ ok: true, data: { event: "exit", session: data } }) + "\n");
-            } else if (event === "frame") {
-              process.stdout.write(JSON.stringify({ ok: true, data: { event: "frame", observation: data } }) + "\n");
-            }
+            // 服务端已按事件真实类型分发：output/input/resize/marker/dropped/exit/frame。
+            process.stdout.write(JSON.stringify({ ok: true, data: { event, ...(data as object) } }) + "\n");
             return;
           }
           if (event !== "frame") return;

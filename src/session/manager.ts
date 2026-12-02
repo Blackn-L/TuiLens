@@ -854,8 +854,8 @@ export class SessionManager {
       annotatedScreenshot = await annotateTargetArtifact(
         beforeScreenshot,
         clickTargetInfo,
-        session.info().cols,
-        session.info().rows,
+        observation.snapshot.cols,
+        observation.snapshot.rows,
         this.options.artifactDir
       );
     }

@@ -156,6 +156,7 @@ test("watch events 模式推送原始 ANSI、脱敏 input、resize、marker 与 
     await session.resize(12, 3);
     await session.input({ type: "text", text: "secret-password" });
     await session.mark("step-1", "第一步");
+    await session.input({ type: "raw", data: "RAW-SECRET-TOKEN" });
     f.exit(0);
     await watching;
     const types = received.map((item) => (item.data as { type?: string }).type ?? item.event);
@@ -164,6 +165,20 @@ test("watch events 模式推送原始 ANSI、脱敏 input、resize、marker 与 
     assert.ok(types.includes("input"));
     assert.ok(types.includes("marker"));
     assert.ok(types.includes("exit"));
+    // 事件必须按真实类型分发，不能全部挤在 exit 通道。
+    assert.deepEqual([...new Set(received.map((item) => item.event))].sort(), [
+      "exit",
+      "input",
+      "marker",
+      "output",
+      "resize",
+    ]);
+    for (const item of received) {
+      assert.equal(item.event, (item.data as { type: string }).type);
+    }
+    // 未开启落盘录制时 atMs 也必须单调非零。
+    assert.ok(received.every((item) => (item.data as { atMs: number }).atMs >= 0));
+    assert.ok(received.some((item) => (item.data as { atMs: number }).atMs > 0));
     const output = received.find((item) => (item.data as { type?: string }).type === "output");
     assert.ok(output);
     assert.match((output.data as { data: string }).data, /ANSI-OUTPUT/u);
@@ -173,6 +188,96 @@ test("watch events 模式推送原始 ANSI、脱敏 input、resize、marker 与 
     assert.equal(action.type, "text");
     assert.equal(action.text, "(15 chars)");
     assert.doesNotMatch(JSON.stringify(received), /secret-password/u);
+    // raw 输入也必须脱敏。
+    const raw = received.find((item) => (item.data as { action?: { type?: string } }).action?.type === "raw");
+    assert.ok(raw);
+    assert.equal((raw.data as { action: { data: string } }).action.data, "(16 chars)");
+    assert.doesNotMatch(JSON.stringify(received), /RAW-SECRET-TOKEN/u);
+  } finally {
+    await session.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("watch events 多订阅者脱敏互不污染，includeInputText 各自独立", { timeout: 10000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-watch-isolation-"));
+  const f = ptyFixture();
+  const e = engineFixture(() => "READY");
+  const session = new ManagedSession(
+    { id: "isolate", pid: 1, cols: 10, rows: 2, status: "running", exitCode: null, createdAt: "now" },
+    e.engine,
+    f.pty,
+    directory
+  );
+  const redacted: unknown[] = [];
+  const explicit: unknown[] = [];
+  const stopA = new AbortController();
+  const stopB = new AbortController();
+  const watchA = session.watch(
+    50,
+    { signal: stopA.signal },
+    (event, data) => {
+      if (event === "input") redacted.push(data);
+    },
+    5000,
+    { mode: "events" }
+  );
+  const watchB = session.watch(
+    50,
+    { signal: stopB.signal },
+    (event, data) => {
+      if (event === "input") explicit.push(data);
+    },
+    5000,
+    { mode: "events", includeInputText: true }
+  );
+  try {
+    await new Promise<void>((resolve) => setTimeout(resolve, 60));
+    await session.input({ type: "text", text: "plaintext-payload" });
+    await new Promise<void>((resolve) => setTimeout(resolve, 120));
+    stopA.abort();
+    stopB.abort();
+    await Promise.allSettled([watchA, watchB]);
+    assert.equal(redacted.length, 1);
+    assert.equal(explicit.length, 1);
+    assert.equal((redacted[0] as { action: { text: string } }).action.text, "(17 chars)");
+    assert.equal((explicit[0] as { action: { text: string } }).action.text, "plaintext-payload");
+  } finally {
+    await session.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("未开启录制时 mark() 仍向 events 订阅者推送 marker", { timeout: 10000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-watch-mark-norecord-"));
+  const f = ptyFixture();
+  const e = engineFixture(() => "READY");
+  const session = new ManagedSession(
+    { id: "mark-norecord", pid: 1, cols: 10, rows: 2, status: "running", exitCode: null, createdAt: "now" },
+    e.engine,
+    f.pty,
+    directory
+  );
+  const markers: unknown[] = [];
+  const controller = new AbortController();
+  const watching = session.watch(
+    50,
+    { signal: controller.signal },
+    (event, data) => {
+      if (event === "marker") markers.push(data);
+    },
+    5000,
+    { mode: "events" }
+  );
+  try {
+    await new Promise<void>((resolve) => setTimeout(resolve, 60));
+    const atMs = await session.mark("live", "直播标记", { step: 3 });
+    assert.ok(atMs >= 0);
+    await new Promise<void>((resolve) => setTimeout(resolve, 120));
+    controller.abort();
+    await watching.catch(() => undefined);
+    assert.equal(markers.length, 1);
+    assert.deepEqual(markers[0], { type: "marker", name: "live", label: "直播标记", data: { step: 3 }, atMs });
   } finally {
     await session.close();
     await rm(directory, { recursive: true, force: true });

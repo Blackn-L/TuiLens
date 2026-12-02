@@ -54,7 +54,12 @@ const event = z.discriminatedUnion("type", [
       type: z.literal("marker"),
       name: z.string().min(1).max(128),
       label: z.string().max(256).optional(),
-      data: z.record(z.string(), z.unknown()).optional(),
+      data: z
+        .record(z.string(), z.unknown())
+        .refine((value) => Buffer.byteLength(JSON.stringify(value)) <= 4 * 1024, {
+          message: "marker data exceeds 4 KiB",
+        })
+        .optional(),
       atMs: time,
     })
     .strict(),

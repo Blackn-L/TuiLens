@@ -18,8 +18,23 @@ export type * from "./core/types.js";
 export type { SessionMetrics, OperationControl } from "./session/session.js";
 export { compareImages } from "./visual/compare.js";
 export { replayRecording } from "./recording/replay.js";
+export {
+  exportRecordingFrames,
+  exportRecordingToCast,
+  MAX_EXPORT_FRAMES,
+  previewText,
+} from "./recording/export.js";
+export type {
+  CastExportOptions,
+  CastExportResult,
+  FramesExportOptions,
+  FramesExportResult,
+} from "./recording/export.js";
+export { DEFAULT_TERMINAL_THEME } from "./engine/theme.js";
+export type { DefaultTerminalTheme } from "./engine/theme.js";
 export { scenarioSchema } from "./scenario/schema.js";
 export type { ScenarioMatrixResult, ScenarioResult, StepDiff } from "./scenario/runner.js";
+export type { ScenarioSpec } from "./scenario/schema.js";
 export type { ReplayOptions, ReplayResult } from "./recording/replay.js";
 export type { VisualOptions } from "./visual/artifacts.js";
 // 面向测试代码的断言层：读取接近 playwright，失败携带期望/实际/截图。

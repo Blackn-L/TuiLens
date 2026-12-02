@@ -1,10 +1,11 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { DEFAULT_TERMINAL_THEME } from "../engine/theme.js";
+import { createBrowserEngine } from "../engine/browser-engine.js";
 import { readBoundedFile } from "../core/bounded-file.js";
 import { TuiLensError } from "../core/errors.js";
-import type { InputAction, ManagerOptions } from "../core/types.js";
-import { replayRecording, type RecordingTerminalProfile } from "./replay.js";
+import type { InputAction, ManagerOptions, TerminalEngine } from "../core/types.js";
+import type { RecordingTerminalProfile } from "./replay.js";
 
 const MAX_CAST_DATA_CHARS = 1024 * 1024;
 /** 默认帧数上限，防止磁盘打满。 */
@@ -237,7 +238,7 @@ export async function exportRecordingToCast(
   return { path: target, events: lines.length - 1, markers, redacted };
 }
 
-/** 单次顺序重放并按时间点截帧；禁止每帧从头 O(N^2) 重放。 */
+/** 单引擎、单遍顺序重放并按时间点截帧；截图直接写入目标文件，不产生临时副本。 */
 export async function exportRecordingFrames(
   recordingPath: string,
   outputDir: string,
@@ -274,22 +275,34 @@ export async function exportRecordingFrames(
   const selected = [...times.entries()].sort((left, right) => left[0] - right[0]).slice(0, maxFrames);
   await mkdir(target, { recursive: true, mode: 0o700 });
   const frames: FramesExportResult["frames"] = [];
-  const engineOptions: ManagerOptions = { artifactDir: target };
-  for (const [index, [atMs, marker]] of selected.entries()) {
-    if (options.signal?.aborted) throw new TuiLensError("ABORTED", "导出已取消");
-    const result = await replayRecording(source, engineOptions, {
-      untilMs: atMs,
-      allowTruncated: truncated,
-      screenshot: true,
-      ...(options.signal ? { signal: options.signal } : {}),
-    });
-    const capture = result.screenshot;
-    if (!capture) throw new TuiLensError("FRAME_EXPORT_FAILED", "截帧未生成截图");
-    const file = `frame-${String(index + 1).padStart(4, "0")}.png`;
-    const png = await readBoundedFile(capture.path, MAX_FRAME_PNG_BYTES);
-    await writeFile(join(target, file), png, { mode: 0o600 });
-    frames.push({ index, atMs, file, ...(marker ? { marker } : {}) });
-    options.onProgress?.(index + 1, selected.length);
+  const manager: ManagerOptions = { artifactDir: target };
+  const engine: TerminalEngine = await (manager.engineFactory ?? createBrowserEngine)({
+    cols: header.cols,
+    rows: header.rows,
+    onData: () => {},
+    ...(header.profile ? { profile: header.profile as never } : {}),
+    // 录制时的 headless 无法截图；导出帧需要可视化层，统一升级为 dom。
+    renderer: header.renderer === "webgl" ? "webgl" : "dom",
+  });
+  try {
+    let cursor = 0;
+    for (const [index, [atMs, marker]] of selected.entries()) {
+      if (options.signal?.aborted) throw new TuiLensError("ABORTED", "导出已取消");
+      // 先把 atMs 之前的全部事件顺序喂入引擎，再截当前帧；事件只被消费一次。
+      while (cursor < events.length && events[cursor]!.atMs <= atMs) {
+        const event = events[cursor]!;
+        if (event.type === "output") await engine.write(event.data);
+        else if (event.type === "resize") await engine.resize(event.cols, event.rows);
+        cursor += 1;
+      }
+      const capture = await engine.screenshot();
+      const file = `frame-${String(index + 1).padStart(4, "0")}.png`;
+      await writeFile(join(target, file), capture.png, { mode: 0o600 });
+      frames.push({ index, atMs, file, ...(marker ? { marker } : {}) });
+      options.onProgress?.(index + 1, selected.length);
+    }
+  } finally {
+    await engine.close();
   }
   const manifestPath = join(target, "frames.json");
   await writeFile(

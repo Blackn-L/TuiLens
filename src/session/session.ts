@@ -164,6 +164,11 @@ export class ManagedSession {
   private exited = false;
   private readonly protocolGuard: ProtocolReplyGuard;
   private readonly startedAt = performance.now();
+
+  /** 统一的会话相对时间；录制开启时与录制时间轴对齐，否则回退到会话起点。 */
+  private currentAtMs(): number {
+    return this.recorder ? this.recorder.currentAtMs() : Math.round(performance.now() - this.startedAt);
+  }
   private readonly counters: SessionMetrics = {
     receivedBytes: 0,
     appliedBytes: 0,
@@ -203,7 +208,7 @@ export class ManagedSession {
           this.details.exitCode = exitCode;
           try {
             await this.recorder?.append({ type: "exit", code: exitCode });
-            this.pushWatchEvent({ type: "exit", code: exitCode, atMs: this.recorder?.currentAtMs() ?? 0 });
+            this.pushWatchEvent({ type: "exit", code: exitCode, atMs: this.currentAtMs() });
             await this.recorder?.close();
           } finally {
             this.publishExit();
@@ -249,10 +254,10 @@ export class ManagedSession {
     validateMarker(name, label, data);
     const pending = this.enqueue(async () => {
       this.assertUsable();
-      if (!this.recorder) return Math.round(performance.now() - this.startedAt);
       const marker = validateMarker(name, label, data);
-      await this.recorder.append({ type: "marker", ...marker });
-      const atMs = this.recorder.currentAtMs();
+      await this.recorder?.append({ type: "marker", ...marker });
+      const atMs = this.currentAtMs();
+      // 实时事件流与落盘录制解耦：未开启录制时也要把 marker 推给 watch 订阅者。
       this.pushWatchEvent({ type: "marker", ...marker, atMs });
       return atMs;
     });
@@ -382,17 +387,25 @@ export class ManagedSession {
       if (event.type === "input" && !stream.options.includeInput) continue;
       if (event.type === "resize" && !stream.options.includeResize) continue;
       if (event.type === "marker" && !stream.options.includeMarkers) continue;
+      // 脱敏只能作用于本订阅者的局部副本，不能覆写外层 event 污染其他订阅者。
+      let payload: WatchEvent = event;
       if (event.type === "input" && !stream.options.includeInputText) {
         const action = event.action;
-        if (action.type === "text" || action.type === "paste") {
-          event = {
+        if (action.type === "raw") {
+          payload = {
+            type: "input",
+            action: { type: "raw", data: `(${action.data.length} chars)` },
+            atMs: event.atMs,
+          };
+        } else if (action.type === "text" || action.type === "paste") {
+          payload = {
             type: "input",
             action: { type: action.type, text: `(${action.text.length} chars)` },
             atMs: event.atMs,
           };
         }
       }
-      const encoded = JSON.stringify(event);
+      const encoded = JSON.stringify(payload);
       const bytes = Buffer.byteLength(encoded);
       // 队列满时丢弃最旧的 output 块；非 output 事件优先保留。
       while (stream.events.length >= MAX_WATCH_QUEUE_EVENTS || stream.bytes + bytes > MAX_WATCH_QUEUE_BYTES) {
@@ -404,7 +417,7 @@ export class ManagedSession {
         stream.droppedEvents += 1;
         stream.droppedBytes += Buffer.byteLength(JSON.stringify(removed));
       }
-      stream.events.push(event);
+      stream.events.push(payload);
       stream.bytes += bytes;
       const wake = stream.wake;
       stream.wake = undefined;
@@ -515,7 +528,7 @@ export class ManagedSession {
         if (!this.closing && !this.fault) {
           await this.engine.write(data);
           await this.recorder?.append({ type: "output", data });
-          this.pushWatchEvent({ type: "output", data, atMs: this.recorder?.currentAtMs() ?? 0 });
+          this.pushWatchEvent({ type: "output", data, atMs: this.currentAtMs() });
           this.counters.appliedBytes += bytes;
           this.counters.writeBatches += 1;
           this.frameId += 1;
@@ -733,11 +746,11 @@ export class ManagedSession {
       });
     const flush = (): void => {
       if (stream.droppedEvents) {
-        emit("exit", {
+        emit("dropped", {
           type: "dropped",
           droppedEvents: stream.droppedEvents,
           droppedBytes: stream.droppedBytes,
-          atMs: this.recorder?.currentAtMs() ?? 0,
+          atMs: this.currentAtMs(),
         });
         stream.droppedEvents = 0;
         stream.droppedBytes = 0;
@@ -745,7 +758,7 @@ export class ManagedSession {
       for (const event of stream.events.splice(0)) {
         const bytes = Buffer.byteLength(JSON.stringify(event));
         stream.bytes = Math.max(0, stream.bytes - bytes);
-        emit("exit", event);
+        emit(event.type, event);
       }
     };
     try {
@@ -1006,7 +1019,7 @@ export class ManagedSession {
         this.pty.write(encodeInput(action, state));
       }
       await this.recorder?.append({ type: "input", action });
-      this.pushWatchEvent({ type: "input", action, atMs: this.recorder?.currentAtMs() ?? 0 });
+      this.pushWatchEvent({ type: "input", action, atMs: this.currentAtMs() });
       return { session: this.info(), frameId: inputFrameId, cursor: state.cursor };
     });
     return controlled(pending, { timeoutMs: 10000, ...control }).catch((error) => {
@@ -1029,7 +1042,7 @@ export class ManagedSession {
       this.details.cols = cols;
       this.details.rows = rows;
       await this.recorder?.append({ type: "resize", cols, rows });
-      this.pushWatchEvent({ type: "resize", cols, rows, atMs: this.recorder?.currentAtMs() ?? 0 });
+      this.pushWatchEvent({ type: "resize", cols, rows, atMs: this.currentAtMs() });
       this.frameId += 1;
       this.publishFrame();
       return this.info();

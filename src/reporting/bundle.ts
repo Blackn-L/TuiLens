@@ -15,6 +15,9 @@ export type EvidenceArtifactRole =
   | "report"
   | "screenshot"
   | "failure-screenshot"
+  | "interaction-before"
+  | "interaction-after"
+  | "interaction-annotated"
   | "compare-baseline"
   | "compare-actual"
   | "compare-diff"
@@ -45,6 +48,9 @@ function allowedExtensionsForRole(role: EvidenceArtifactRole): ReadonlySet<strin
       return RECORDING_EXTENSIONS;
     case "screenshot":
     case "failure-screenshot":
+    case "interaction-before":
+    case "interaction-after":
+    case "interaction-annotated":
     case "compare-baseline":
     case "compare-actual":
     case "compare-diff":
@@ -455,6 +461,23 @@ async function addScenarioArtifacts(artifacts: EvidenceArtifact[], run: Scenario
     label: "Scenario report JSON",
   });
   for (const step of run.steps) {
+    const evidence = asRecord(step.evidence);
+    if (evidence) {
+      for (const [key, role] of [
+        ["beforeScreenshot", "interaction-before"],
+        ["afterScreenshot", "interaction-after"],
+        ["annotatedScreenshot", "interaction-annotated"],
+      ] as const) {
+        const shot = asRecord(evidence[key]);
+        if (typeof shot?.path === "string") {
+          await addArtifact(artifacts, shot.path, role, {
+            stepIndex: step.index,
+            ...(profile ? { profile } : {}),
+            label: `Step ${step.index + 1} ${key.replace("Screenshot", "")} evidence`,
+          });
+        }
+      }
+    }
     const result = asRecord(step.result);
     if (!result) continue;
     if (typeof result.path === "string" && typeof result.width === "number" && typeof result.height === "number") {

@@ -194,16 +194,15 @@ async function runSessionMethod(
     }
     case "watch": {
       const args = data as Params<"watch">;
-      const mode = args.mode ?? "compact";
       return manager.watch(
         args.id,
         args.intervalMs,
         { signal },
-        (event, data) =>
-          emit(event, event === "frame" && mode === "compact" ? presentObservation(data as Observation, false) : data),
+        // 所有 frame 事件统一走 compact 投影，events 模式下 includeFrames 也不例外。
+        (event, data) => emit(event, event === "frame" ? presentObservation(data as Observation, false) : data),
         args.timeoutMs,
         {
-          mode,
+          mode: args.mode ?? "compact",
           ...(args.includeOutput === undefined ? {} : { includeOutput: args.includeOutput }),
           ...(args.includeInput === undefined ? {} : { includeInput: args.includeInput }),
           ...(args.includeResize === undefined ? {} : { includeResize: args.includeResize }),

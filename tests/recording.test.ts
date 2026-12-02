@@ -687,6 +687,12 @@ test("--format frames 按固定间隔与 marker 导出 PNG 并受 maxFrames 限�
     assert.ok(files.includes("frames.json"));
     assert.ok(files.includes("frame-0001.png"));
     assert.ok(files.includes("frame-0003.png"));
+    // 单引擎单遍重放：目录里只能有 frames.json 与 N 张序列帧，不能残留 replay-<uuid>.png 副本。
+    assert.equal(files.length, 4);
+    assert.equal(
+      files.some((name) => name.startsWith("replay-")),
+      false
+    );
     const manifest = JSON.parse(await readFile(join(outputDir, "frames.json"), "utf8")) as {
       frames: { index: number; atMs: number; file: string }[];
       truncated: boolean;

@@ -360,9 +360,17 @@ async function scenarioRunSection(
     const extra: string[] = [];
     if (screenshot) extra.push(await imageFigure(screenshot, images, `Step ${step.index + 1} screenshot`));
     if (compare) extra.push(await compareWidget(`compare-${index}-${step.index}`, compare, images));
+    const before = findArtifact(manifest, "interaction-before", step.index, run.terminalProfile);
+    const after = findArtifact(manifest, "interaction-after", step.index, run.terminalProfile);
+    const annotated = findArtifact(manifest, "interaction-annotated", step.index, run.terminalProfile);
+    if (before) extra.push(await imageFigure(before, images, `Step ${step.index + 1} before interaction`));
+    if (annotated) {
+      extra.push(await imageFigure(annotated, images, `Step ${step.index + 1} target annotation`));
+    }
+    if (after) extra.push(await imageFigure(after, images, `Step ${step.index + 1} after interaction`));
     const stepDiff = stepDiffBlock(step.diff);
     if (stepDiff) extra.push(stepDiff);
-    if (!screenshot && !compare && result) {
+    if (!screenshot && !compare && !before && !after && !annotated && result) {
       extra.push(
         `<details><summary>Result JSON</summary><pre>${escapeHtml(boundedJson(result, 6000))}</pre></details>`
       );

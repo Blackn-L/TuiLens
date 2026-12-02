@@ -20,6 +20,22 @@
   target-box annotation; the default path still takes no screenshot and does not start Chromium.
 - `ScenarioSpec.evidenceOnFailure` retains interaction evidence on failure.
 
+### Fixed
+
+- `watch` events mode now dispatches every event on its own channel (`output`, `input`, `resize`,
+  `marker`, `dropped`) instead of funnelling them all through `exit`; the CLI no longer needs to
+  unpack `data.type` from the exit channel.
+- `watch` input redaction is per-subscriber and also covers `raw` input. Previously one subscriber
+  with `includeInputText: false` could overwrite the shared event for another subscriber.
+- `watch` and `mark()` report a monotonic `atMs` even when disk recording is off, and `mark()`
+  pushes markers to live event subscribers regardless of whether a recording is active.
+- `exportRecordingFrames` uses one engine and a single sequential pass instead of replaying from
+  the start per frame, and writes `frame-XXXX.png` directly so no duplicate `replay-*.png` files
+  are left in the output directory.
+- `scenario.evidenceOnFailure` attaches interaction evidence to the step result and the HTML report,
+  and deletes the temporary screenshots on passing runs. `input` steps also capture evidence.
+- `replay` rejects marker `data` larger than 4 KiB, matching the writer.
+
 ## 0.7.0
 
 ### Added
