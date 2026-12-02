@@ -42,9 +42,12 @@ export interface CastExportResult {
 
 export interface FramesExportResult {
   outputDir: string;
-  frames: { index: number; atMs: number; file: string; marker?: string }[];
+  frames: { index: number; atMs: number; file: string; marker?: string; markers?: string[] }[];
   manifestPath: string;
+  /** 是否因 maxFrames 上限而少导出了帧；与源录制是否截断无关。 */
   truncated: boolean;
+  /** 源录制文件自身是否被标记为 truncated。 */
+  sourceTruncated: boolean;
 }
 
 interface ParsedRecording {
@@ -262,14 +265,18 @@ export async function exportRecordingFrames(
   const markerTimes = events
     .filter((event): event is Extract<(typeof events)[number], { type: "marker" }> => event.type === "marker")
     .map((event) => ({ atMs: event.atMs, name: event.label ?? event.name }));
-  const times = new Map<number, string | undefined>();
+  const times = new Map<number, string[]>();
   if (options.atMarkers) {
-    for (const marker of markerTimes) times.set(marker.atMs, marker.name);
+    for (const marker of markerTimes) {
+      const list = times.get(marker.atMs) ?? [];
+      list.push(marker.name);
+      times.set(marker.atMs, list);
+    }
   }
   if (everyMs) {
     const end = events.at(-1)?.atMs ?? 0;
     for (let atMs = 0; atMs <= end; atMs += everyMs) {
-      if (!times.has(atMs)) times.set(atMs, undefined);
+      if (!times.has(atMs)) times.set(atMs, []);
     }
   }
   const selected = [...times.entries()].sort((left, right) => left[0] - right[0]).slice(0, maxFrames);
@@ -286,7 +293,7 @@ export async function exportRecordingFrames(
   });
   try {
     let cursor = 0;
-    for (const [index, [atMs, marker]] of selected.entries()) {
+    for (const [index, [atMs, markers]] of selected.entries()) {
       if (options.signal?.aborted) throw new TuiLensError("ABORTED", "导出已取消");
       // 先把 atMs 之前的全部事件顺序喂入引擎，再截当前帧；事件只被消费一次。
       while (cursor < events.length && events[cursor]!.atMs <= atMs) {
@@ -298,13 +305,19 @@ export async function exportRecordingFrames(
       const capture = await engine.screenshot();
       const file = `frame-${String(index + 1).padStart(4, "0")}.png`;
       await writeFile(join(target, file), capture.png, { mode: 0o600 });
-      frames.push({ index, atMs, file, ...(marker ? { marker } : {}) });
+      frames.push({
+        index,
+        atMs,
+        file,
+        ...(markers.length ? { marker: markers[0], markers } : {}),
+      });
       options.onProgress?.(index + 1, selected.length);
     }
   } finally {
     await engine.close();
   }
   const manifestPath = join(target, "frames.json");
+  const truncatedByLimit = selected.length < times.size;
   await writeFile(
     manifestPath,
     JSON.stringify(
@@ -316,7 +329,8 @@ export async function exportRecordingFrames(
         startedAt: header.startedAt,
         everyMs: everyMs ?? null,
         atMarkers: options.atMarkers === true,
-        truncated: selected.length < times.size,
+        truncated: truncatedByLimit,
+        sourceTruncated: truncated,
         frames,
       },
       null,
@@ -324,5 +338,11 @@ export async function exportRecordingFrames(
     ),
     { mode: 0o600 }
   );
-  return { outputDir: target, frames, manifestPath, truncated: selected.length < times.size };
+  return {
+    outputDir: target,
+    frames,
+    manifestPath,
+    truncated: truncatedByLimit,
+    sourceTruncated: truncated,
+  };
 }

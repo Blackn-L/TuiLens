@@ -95,7 +95,9 @@ tuilens export artifacts/session.recording.jsonl --format frames --out frames/ -
 
 `--every-ms` 按固定间隔采样（最小 100 ms）；`--at-markers` 在每个 marker 时间点截帧，两者可组合。
 录制只顺序重放一次，不会每帧从头重放。输出 `frame-0001.png` 与 `frames.json` 清单（含 `atMs` 和可选 marker 标签）。
-默认上限 300 帧；`maxFrames` 可调低，达到上限时 `frames.json` 标记 `truncated`。
+同一毫秒的多条 marker 会聚合到同一帧：`marker` 保留第一条标签以向后兼容，`markers` 列出全部。
+默认上限 300 帧；`maxFrames` 可调低。只有达到该上限时 `frames.json` 才标记 `truncated`；
+源录制本身被标记截断时则通过 `sourceTruncated` 区分。
 
 SDK：`exportRecordingFrames(recordingPath, outputDir, { everyMs, atMarkers, maxFrames, signal, onProgress })`。
 

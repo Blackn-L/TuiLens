@@ -102,8 +102,11 @@ tuilens export artifacts/session.recording.jsonl --format frames --out frames/ -
 
 `--every-ms` samples at a fixed interval (minimum 100 ms); `--at-markers` captures each marker time point.
 Both may be combined. The recording is replayed once in order, never from the start per frame. Output is
-`frame-0001.png` plus a `frames.json` manifest with `atMs` and the optional marker label. The default cap is
-300 frames; `maxFrames` can lower it, and `frames.json` reports `truncated` when the cap was reached.
+`frame-0001.png` plus a `frames.json` manifest with `atMs` and the optional marker label. Several markers at
+the same millisecond collapse into one frame: `marker` keeps the first label for compatibility and `markers`
+lists all of them. The default cap is 300 frames; `maxFrames` can lower it. `frames.json` reports
+`truncated` only when that cap was reached, and `sourceTruncated` when the source recording itself was
+marked truncated.
 
 SDK: `exportRecordingFrames(recordingPath, outputDir, { everyMs, atMarkers, maxFrames, signal, onProgress })`.
 

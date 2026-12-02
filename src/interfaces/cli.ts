@@ -1028,6 +1028,7 @@ async function runExport(
         manifestPath: result.manifestPath,
         frames: result.frames.length,
         truncated: result.truncated,
+        sourceTruncated: result.sourceTruncated,
       },
     }) + "\n"
   );

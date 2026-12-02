@@ -13,7 +13,7 @@ function check(group) {
       failures.push(`${group}.${name} must be a string`);
       continue;
     }
-    if (name === "node-pty" && version === "1.2.0-beta.18") continue;
+    if (name === "node-pty" && version === "1.2.0-beta.19") continue;
     if (!allowedRange.test(version)) {
       failures.push(`${group}.${name}=${version} must use a caret/tilde range (node-pty beta is the only exact pin)`);
     }

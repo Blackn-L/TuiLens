@@ -696,8 +696,11 @@ test("--format frames 按固定间隔与 marker 导出 PNG 并受 maxFrames 限�
     const manifest = JSON.parse(await readFile(join(outputDir, "frames.json"), "utf8")) as {
       frames: { index: number; atMs: number; file: string }[];
       truncated: boolean;
+      sourceTruncated: boolean;
     };
     assert.equal(manifest.truncated, true);
+    assert.equal(manifest.sourceTruncated, false);
+    assert.equal(result.sourceTruncated, false);
     assert.equal(manifest.frames.length, 3);
     // marker 时间点截帧。
     const markerDir = join(directory, "frames-markers");
@@ -707,11 +710,66 @@ test("--format frames 按固定间隔与 marker 导出 PNG 并受 maxFrames 限�
       ["first", "第二个"]
     );
     assert.equal(markers.truncated, false);
+    assert.equal(markers.sourceTruncated, false);
     // 参数校验。
     await assert.rejects(exportRecordingFrames(source, join(directory, "none"), {}), { code: "INVALID_ARGUMENT" });
     await assert.rejects(exportRecordingFrames(source, join(directory, "small"), { everyMs: 99 }), {
       code: "INVALID_ARGUMENT",
     });
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("--format frames 同毫秒多条 marker 聚合为一张帧并保留列表", { timeout: 30000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-record-frames-same-ms-"));
+  try {
+    const source = await recording(directory, [
+      { type: "output", data: "frame-1", atMs: 0 },
+      { type: "marker", name: "step:1:pass", atMs: 50 },
+      { type: "marker", name: "step:2:start", atMs: 50 },
+      { type: "output", data: "frame-2", atMs: 100 },
+      { type: "end", truncated: false, atMs: 150 },
+    ]);
+    const outputDir = join(directory, "frames-same-ms");
+    const result = await exportRecordingFrames(source, outputDir, { atMarkers: true });
+    // 同毫秒 marker 必须聚合到同一帧，不能生成重复 PNG。
+    assert.equal(result.frames.length, 1);
+    assert.equal(result.frames[0]?.atMs, 50);
+    assert.equal(result.frames[0]?.marker, "step:1:pass");
+    assert.deepEqual(result.frames[0]?.markers, ["step:1:pass", "step:2:start"]);
+    const files = await readdir(outputDir);
+    assert.equal(files.filter((name) => name.endsWith(".png")).length, 1);
+    const manifest = JSON.parse(await readFile(join(outputDir, "frames.json"), "utf8")) as {
+      frames: { marker?: string; markers?: string[] }[];
+    };
+    assert.equal(manifest.frames.length, 1);
+    assert.equal(manifest.frames[0]?.marker, "step:1:pass");
+    assert.deepEqual(manifest.frames[0]?.markers, ["step:1:pass", "step:2:start"]);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("--format frames 区分 maxFrames 截断与源录制截断", { timeout: 30000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-record-frames-truncated-"));
+  try {
+    // 源录制被标记 truncated，但帧数远未达到 maxFrames。
+    const source = await recording(directory, [
+      { type: "output", data: "frame-1", atMs: 0 },
+      { type: "marker", name: "only", atMs: 100 },
+      { type: "end", truncated: true, atMs: 200 },
+    ]);
+    const outputDir = join(directory, "frames-truncated");
+    const result = await exportRecordingFrames(source, outputDir, { atMarkers: true });
+    assert.equal(result.truncated, false);
+    assert.equal(result.sourceTruncated, true);
+    const manifest = JSON.parse(await readFile(join(outputDir, "frames.json"), "utf8")) as {
+      truncated: boolean;
+      sourceTruncated: boolean;
+    };
+    assert.equal(manifest.truncated, false);
+    assert.equal(manifest.sourceTruncated, true);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

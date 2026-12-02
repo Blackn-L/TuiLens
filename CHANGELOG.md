@@ -36,6 +36,12 @@
   and deletes the temporary screenshots on passing runs. `input` steps also capture evidence.
 - `replay` rejects marker `data` larger than 4 KiB, matching the writer.
 
+### Changed
+
+- `FramesExportResult` adds `sourceTruncated` so `truncated` now means only "the `maxFrames` cap was
+  reached". Frames at the same millisecond are aggregated: `marker` keeps the first label and
+  `markers` lists every marker at that `atMs`.
+
 ## 0.7.0
 
 ### Added
