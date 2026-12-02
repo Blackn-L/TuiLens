@@ -79,7 +79,8 @@ test("区域文本探测在引擎内统计文本、区域与样式匹配", { tim
   }
 });
 
-test("文本探针保留光标跳过的空格，与字符格定位一致", { timeout: 30_000 }, async () => {
+// 依次启动 headless 与 visual 两个引擎；coverage 插桩下在共享 runner 上偶发超过 30 秒。
+test("文本探针保留光标跳过的空格，与字符格定位一致", { timeout: 60_000 }, async () => {
   for (const create of [createBrowserEngine, createVisualPageEngine]) {
     const engine = await create({ cols: 12, rows: 2, onData() {} });
     try {

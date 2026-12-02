@@ -68,6 +68,7 @@ export const launchSchema = z
     colorMode: z.enum(["truecolor", "ansi256", "none"]).optional(),
     renderer: z.enum(["headless", "dom", "webgl"]).optional(),
     graphics: graphicsSchema.optional(),
+    clipboard: z.enum(["off", "write-only", "read-write"]).optional(),
     terminalProfile: z.string().min(1).max(8192).optional(),
     recording: z
       .object({
@@ -112,6 +113,13 @@ export const matchOptionsSchema = z
     nth: z.number().int().min(0).max(125000).optional(),
   })
   .strict();
+export const interactionEvidenceSchema = z
+  .object({
+    before: z.boolean().optional(),
+    after: z.boolean().optional(),
+    annotateTarget: z.boolean().optional(),
+  })
+  .strict();
 export const clickTextOptionsSchema = matchOptionsSchema
   .extend({
     allowPendingFrame: z.boolean().optional(),
@@ -134,6 +142,7 @@ export const clickTextOptionsSchema = matchOptionsSchema
       .optional(),
     button: button.optional(),
     modifiers: modifiers.optional(),
+    evidence: interactionEvidenceSchema.optional(),
   })
   .strict();
 export const visualOptionsSchema = z
@@ -271,6 +280,21 @@ const inputWaitSchema = z
   .object({
     conditions: z.array(conditionSchema).max(16).optional(),
     timeoutMs: z.number().int().min(1).max(300000).optional(),
+    evidence: interactionEvidenceSchema.optional(),
+  })
+  .strict();
+const watchSchema = z
+  .object({
+    id: idSchema,
+    intervalMs: z.number().int().min(50).max(60_000),
+    timeoutMs: z.number().int().min(0).max(86_400_000).optional(),
+    mode: z.enum(["compact", "events"]).optional(),
+    includeOutput: z.boolean().optional(),
+    includeInput: z.boolean().optional(),
+    includeResize: z.boolean().optional(),
+    includeMarkers: z.boolean().optional(),
+    includeFrames: z.boolean().optional(),
+    includeInputText: z.boolean().optional(),
   })
   .strict();
 export const methodSchemas = {
@@ -282,6 +306,12 @@ export const methodSchemas = {
   releaseOwned: z.object({}).strict(),
   releaseAcquisition: z.object({ id: idSchema.optional(), acquisitionId: idSchema }).strict(),
   metrics: z.object({ id: idSchema }).strict(),
+  clipboard: z
+    .object({
+      id: idSchema,
+      selection: z.string().max(8).optional(),
+    })
+    .strict(),
   find: z
     .object({
       id: idSchema,
@@ -299,11 +329,25 @@ export const methodSchemas = {
     })
     .strict(),
   observe: observeSchema,
-  watch: z
+  watch: watchSchema,
+  mark: z
     .object({
       id: idSchema,
-      intervalMs: z.number().int().min(50).max(60_000),
-      timeoutMs: z.number().int().min(0).max(86_400_000).optional(),
+      name: z.string().min(1).max(128),
+      label: z.string().max(256).optional(),
+      data: z.record(z.string(), z.unknown()).optional(),
+    })
+    .strict(),
+  exportRecording: z
+    .object({
+      path: z.string().min(1).max(8192),
+      out: z.string().min(1).max(8192),
+      format: z.enum(["cast", "frames"]),
+      everyMs: z.number().int().min(100).max(3_600_000).optional(),
+      atMarkers: z.boolean().optional(),
+      noInputMarkers: z.boolean().optional(),
+      includeInputText: z.boolean().optional(),
+      maxFrames: z.number().int().min(1).max(300).optional(),
     })
     .strict(),
   compare: z.object({ id: idSchema, options: visualOptionsSchema }).strict(),
@@ -331,6 +375,14 @@ export const methodSchemas = {
       path: z.string().min(1).max(8192),
       speed: z.number().min(0).max(100).optional(),
       allowTruncated: z.boolean().optional(),
+      untilMs: z
+        .number()
+        .int()
+        .min(0)
+        .max(7 * 24 * 60 * 60 * 1000)
+        .optional(),
+      untilEvent: z.number().int().min(1).max(100000).optional(),
+      screenshot: z.boolean().optional(),
     })
     .strict(),
   perf: z

@@ -46,7 +46,7 @@ export type RequestFrame = z.infer<typeof requestFrameSchema>;
 export type CancelFrame = z.infer<typeof cancelFrameSchema>;
 export type ClientFrame = z.infer<typeof clientFrameSchema>;
 
-export type IpcEventName = "progress" | "frame" | "exit";
+export type IpcEventName = "progress" | "frame" | "exit" | "output" | "input" | "resize" | "marker" | "dropped";
 
 export interface AuthOkFrame {
   type: "auth_ok";
@@ -109,7 +109,7 @@ export const serverFrameSchema = z.discriminatedUnion("type", [
     .object({
       type: z.literal("event"),
       id: requestIdSchema,
-      event: z.enum(["progress", "frame", "exit"]),
+      event: z.enum(["progress", "frame", "exit", "output", "input", "resize", "marker", "dropped"]),
       data: z.unknown(),
     })
     .strict(),

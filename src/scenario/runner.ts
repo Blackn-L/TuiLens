@@ -1,18 +1,35 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { errorRecord, TuiLensError } from "../core/errors.js";
 import type {
   ClickTextOptions,
+  InteractionEvidence,
   InputAction,
   LaunchOptions,
   ProgressReporter,
+  Region,
   RendererKind,
+  SnapshotLineChange,
   WaitCondition,
 } from "../core/types.js";
 import type { SessionManager } from "../session/manager.js";
 import { scenarioSchema, type ScenarioSpec } from "./schema.js";
 import type { VisualOptions } from "../visual/artifacts.js";
+
+/** 单步最多保留的文本变更行数；超出时记录 truncated，避免刷屏撑爆报告 JSON。 */
+export const MAX_STEP_DIFF_LINES = 32;
+/** 单行 before/after 各自的字符上限。 */
+export const MAX_STEP_DIFF_LINE_CHARS = 240;
+
+/** 步骤执行后相对上一步的轻量文本变更摘要；仅输出，不属于场景输入 schema。 */
+export interface StepDiff {
+  baseFrameId: number;
+  targetFrameId: number;
+  changedLines: SnapshotLineChange[];
+  changedRegion?: Region;
+  truncated?: boolean;
+}
 
 export interface ScenarioResult {
   pass: boolean;
@@ -29,6 +46,10 @@ export interface ScenarioResult {
     elapsedMs: number;
     result?: unknown;
     error?: unknown;
+    /** 相对上一条成功步骤的文本变更；无法取得基线帧时省略。 */
+    diff?: StepDiff;
+    /** evidenceOnFailure 产生的交互证据；成功场景会在收尾时删除对应文件。 */
+    evidence?: InteractionEvidence;
   }[];
   failureScreenshot?: string;
   cleanupError?: unknown;
@@ -122,8 +143,13 @@ async function runScenarioSingle(
     result.rows = launched.rows;
     if (launched.terminalProfile) result.terminalProfile = launched.terminalProfile;
     if (launched.renderer) result.renderer = launched.renderer;
+    // 第一步的 diff 基线取启动后的首帧；失败时留空，由后续步骤重新建立基线。
+    let baselineFrameId = await initialFrameId(manager, id);
     for (const [index, step] of spec.steps.entries()) {
       const started = performance.now();
+      if (launched.recordingPath) {
+        await manager.mark(id, `step:${index + 1}:start`, `${step.type}${step.name ? ` ${step.name}` : ""}`);
+      }
       const record: ScenarioResult["steps"][number] = {
         index,
         type: step.type,
@@ -134,10 +160,21 @@ async function runScenarioSingle(
       result.steps.push(record);
       try {
         if (signal?.aborted) throw new TuiLensError("ABORTED", "场景已取消");
+        let stepFrameId: number | undefined;
         switch (step.type) {
-          case "input":
+          case "input": {
+            const evidenceOn = spec.evidenceOnFailure === true;
+            // input 步骤保持“只送达、不等待”的语义；证据用前后各一次截图，不引入额外等待条件。
+            const before = evidenceOn ? await captureEvidenceScreenshot(manager, id, signal) : undefined;
             await manager.input(id, step.action as InputAction, undefined, signal ? { signal } : {});
+            const after = evidenceOn ? await captureEvidenceScreenshot(manager, id, signal) : undefined;
+            if (before || after)
+              record.evidence = {
+                ...(before ? { beforeScreenshot: before } : {}),
+                ...(after ? { afterScreenshot: after } : {}),
+              };
             break;
+          }
           case "resize":
             await manager.resize(id, step.cols, step.rows, signal ? { signal } : {});
             break;
@@ -147,7 +184,8 @@ async function runScenarioSingle(
               ...(step.timeoutMs === undefined ? {} : { timeoutMs: step.timeoutMs }),
               ...(signal ? { signal } : {}),
             });
-            record.result = { frameId: waited.observation.snapshot.frameId };
+            stepFrameId = waited.observation.snapshot.frameId;
+            record.result = { frameId: stepFrameId };
             break;
           }
           case "observe": {
@@ -161,26 +199,52 @@ async function runScenarioSingle(
               },
               signal ? { signal } : {}
             );
+            stepFrameId = observation.snapshot.frameId;
             record.result = observation.screenshot;
             break;
           }
-          case "clickText":
-            await manager.clickText(
+          case "clickText": {
+            const clicked = await manager.clickText(
               id,
               step.text,
               step.region,
-              step.options as ClickTextOptions | undefined,
+              {
+                ...(step.options as ClickTextOptions | undefined),
+                ...(spec.evidenceOnFailure ? { evidence: { before: true, annotateTarget: true } } : {}),
+              },
               signal ? { signal } : {}
             );
+            if (clicked.evidence) {
+              record.evidence = clicked.evidence;
+              record.result = { target: clicked.target };
+            }
             break;
+          }
           case "compare": {
             const comparison = await manager.compare(id, step.options as VisualOptions, signal ? { signal } : {});
             record.result = comparison;
             if (!comparison.pass) throw new TuiLensError("VISUAL_MISMATCH", "视觉比较超过允许差异", comparison);
           }
         }
+        let captured: Awaited<ReturnType<typeof captureStepDiff>>;
+        if (baselineFrameId !== undefined) {
+          captured = await captureStepDiff(manager, id, baselineFrameId, signal);
+          if (captured?.diff) record.diff = captured.diff;
+        }
+        // 以本步结束后的帧作为下一步基线。observe 成功即回传当前帧，无论是否有文本变化，
+        // 否则基线会停留在已被淘汰的旧帧上，后续步骤永久丢失 Diff。
+        // 优先用 diff 的 targetFrameId（与 observe 严格同一帧），其次步骤自身帧。
+        baselineFrameId = captured?.frameId ?? stepFrameId ?? baselineFrameId;
+        if (launched.recordingPath) {
+          await manager.mark(id, `step:${index + 1}:pass`, `${step.type}${step.name ? ` ${step.name}` : ""}`);
+        }
       } catch (error) {
         record.error = errorRecord(error);
+        if (launched.recordingPath) {
+          await manager
+            .mark(id, `step:${index + 1}:fail`, `${step.type}${step.name ? ` ${step.name}` : ""}`)
+            .catch(() => undefined);
+        }
         throw error;
       } finally {
         record.elapsedMs = performance.now() - started;
@@ -215,9 +279,121 @@ async function runScenarioSingle(
         result.cleanupError = errorRecord(error);
       }
     }
+    // 成功场景不留孤儿截图；失败场景保留 evidence 供报告与排障使用。
+    if (result.pass) await discardScenarioEvidence(result.steps);
     await writeFile(result.reportPath, JSON.stringify(result, null, 2), { mode: 0o600 });
   }
   return result;
+}
+
+/** 证据截图是有界的尽力而为；失败不改变步骤结果，只省略对应字段。 */
+async function captureEvidenceScreenshot(
+  manager: SessionManager,
+  id: string,
+  signal?: AbortSignal
+): Promise<InteractionEvidence["beforeScreenshot"]> {
+  try {
+    const observation = await manager.observe(
+      id,
+      { view: "compact", screenshot: true },
+      { timeoutMs: 15000, ...(signal ? { signal } : {}) }
+    );
+    const shot = observation.screenshot;
+    return shot
+      ? {
+          path: shot.path,
+          width: shot.width,
+          height: shot.height,
+          frameId: shot.frameId,
+          ...(shot.cursor ? { cursor: shot.cursor } : {}),
+        }
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function discardScenarioEvidence(steps: ScenarioResult["steps"]): Promise<void> {
+  for (const step of steps) {
+    const evidence = step.evidence;
+    if (!evidence) continue;
+    for (const shot of [evidence.beforeScreenshot, evidence.afterScreenshot, evidence.annotatedScreenshot]) {
+      if (shot) await rm(shot.path, { force: true }).catch(() => undefined);
+    }
+    delete step.evidence;
+  }
+}
+
+/** 启动后首帧作为第一步的 diff 基线；会话立即退出等情况返回 undefined，不阻断场景。 */
+async function initialFrameId(manager: SessionManager, id: string): Promise<number | undefined> {
+  try {
+    const observation = await manager.observe(id, { view: "compact", screenshot: false });
+    return observation.snapshot.frameId;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * 相对基线帧捕获轻量文本变更。基线帧已被会话帧历史淘汰（fallbackFull）或观察失败时返回 undefined；
+ * diff 采集是报告增强，不得把一个成功的步骤变成失败。
+ */
+async function captureStepDiff(
+  manager: SessionManager,
+  id: string,
+  fromFrameId: number,
+  signal?: AbortSignal
+): Promise<{ diff?: StepDiff; frameId?: number } | undefined> {
+  try {
+    const observation = await manager.observe(
+      id,
+      { view: "diff", screenshot: false, fromFrameId },
+      signal ? { signal } : {}
+    );
+    const frameId = observation.snapshot.frameId;
+    const diff = observation.diff;
+    if (!diff || diff.fallbackFull) return { frameId };
+    const changedLines: SnapshotLineChange[] = [];
+    let truncated = false;
+    for (const line of diff.changedLines) {
+      if (changedLines.length >= MAX_STEP_DIFF_LINES) {
+        truncated = true;
+        break;
+      }
+      const before = line.before;
+      const after = line.after;
+      if (before.length > MAX_STEP_DIFF_LINE_CHARS || after.length > MAX_STEP_DIFF_LINE_CHARS) truncated = true;
+      changedLines.push({
+        y: line.y,
+        before: before.slice(0, MAX_STEP_DIFF_LINE_CHARS),
+        after: after.slice(0, MAX_STEP_DIFF_LINE_CHARS),
+      });
+    }
+    if (!changedLines.length) return { frameId };
+    // 区域只覆盖实际保留的行，并夹紧在 diff.changedRegion 原本已合法裁剪的范围内：
+    // 缩窗 resize 后旧帧的 y 可能超出新视口，直接采用会产出越界区域。
+    const rows = changedLines.map((line) => line.y);
+    let changedRegion = diff.changedRegion;
+    if (changedRegion) {
+      const limit = changedRegion.y + changedRegion.height;
+      const top = Math.max(Math.min(...rows), changedRegion.y);
+      const bottom = Math.min(Math.max(...rows) + 1, limit);
+      // 所有变化行都落在新视口之外时交集为空；输出 height:0 的退化区域会越界，直接省略。
+      changedRegion = bottom > top ? { ...changedRegion, y: top, height: bottom - top } : undefined;
+    }
+    return {
+      frameId,
+      diff: {
+        baseFrameId: diff.baseFrameId,
+        targetFrameId: diff.targetFrameId,
+        changedLines,
+        ...(changedRegion ? { changedRegion } : {}),
+        ...(truncated ? { truncated: true } : {}),
+      },
+    };
+  } catch {
+    return undefined;
+  }
 }
 
 function describeStep(step: ScenarioSpec["steps"][number]): string {

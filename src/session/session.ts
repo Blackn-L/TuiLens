@@ -7,6 +7,7 @@ import { compactSnapshot } from "../core/compact.js";
 import { diffSnapshots, snapshotLineCells } from "../core/diff.js";
 import { encodeInput, encodeScrollBatches } from "../core/input.js";
 import type {
+  ClipboardState,
   CursorState,
   InputAction,
   InputGuard,
@@ -23,10 +24,12 @@ import type {
   Region,
   ResolvedTerminalProfile,
   TextProbe,
+  WatchEvent,
+  WatchEventsOptions,
 } from "../core/types.js";
 import { dimensions, inputGuard, regionWithin } from "../core/validation.js";
 import { regionFingerprint } from "../core/locator.js";
-import type { RecordingWriter } from "../recording/writer.js";
+import { validateMarker, type RecordingWriter } from "../recording/writer.js";
 import { ProtocolReplyGuard, rewriteTerminalProfileReplies, type ProtocolRepliesOptions } from "./protocol-replies.js";
 import type { PtyHandle } from "./pty-runtime.js";
 
@@ -51,6 +54,9 @@ export interface SessionExitEvent {
 export type SessionEvent = SessionFrameEvent | SessionExitEvent;
 export type SessionEventSubscriber = (event: SessionEvent) => void;
 
+/** watch 推送的事件名；events 模式会复用同名通道传输原始事件。 */
+export type WatchEventName = "frame" | "exit" | "output" | "input" | "resize" | "marker" | "dropped";
+
 export interface SessionSubscription {
   dispose(): void;
 }
@@ -58,6 +64,19 @@ export interface SessionSubscription {
 export interface WatchResult {
   frames: number;
   timedOut: boolean;
+}
+
+/** 单个订阅者的有界事件队列上限。 */
+export const MAX_WATCH_QUEUE_EVENTS = 256;
+export const MAX_WATCH_QUEUE_BYTES = 2 * 1024 * 1024;
+
+interface WatchStreamState {
+  events: WatchEvent[];
+  bytes: number;
+  droppedEvents: number;
+  droppedBytes: number;
+  wake: (() => void) | undefined;
+  options: Required<Omit<WatchEventsOptions, "mode">>;
 }
 
 interface SubscriberState {
@@ -138,11 +157,18 @@ export class ManagedSession {
   private resolveExit: () => void = () => {};
   private readonly exitWaiters = new Set<() => void>();
   private readonly subscribers = new Set<SubscriberState>();
+  private readonly watchStreams = new Set<WatchStreamState>();
   private readonly frameHistory = new Map<number, SnapshotFrame>();
   private exitPublished = false;
   private readonly closeController = new AbortController();
   private exited = false;
   private readonly protocolGuard: ProtocolReplyGuard;
+  private readonly startedAt = performance.now();
+
+  /** 统一的会话相对时间；录制开启时与录制时间轴对齐，否则回退到会话起点。 */
+  private currentAtMs(): number {
+    return this.recorder ? this.recorder.currentAtMs() : Math.round(performance.now() - this.startedAt);
+  }
   private readonly counters: SessionMetrics = {
     receivedBytes: 0,
     appliedBytes: 0,
@@ -182,6 +208,7 @@ export class ManagedSession {
           this.details.exitCode = exitCode;
           try {
             await this.recorder?.append({ type: "exit", code: exitCode });
+            this.pushWatchEvent({ type: "exit", code: exitCode, atMs: this.currentAtMs() });
             await this.recorder?.close();
           } finally {
             this.publishExit();
@@ -207,6 +234,43 @@ export class ManagedSession {
       pauseDurationMs:
         this.counters.pauseDurationMs + (this.pausedAt === undefined ? 0 : performance.now() - this.pausedAt),
     };
+  }
+
+  /** 读取会话级内存虚拟剪贴板；不访问宿主机剪贴板，也不等待绘制。 */
+  async clipboard(selection?: string): Promise<ClipboardState> {
+    this.assertUsable();
+    if (!this.engine.clipboardState) {
+      return { content: "", selection: selection?.trim().slice(0, 8) || "c", updatedAt: new Date(0).toISOString() };
+    }
+    return this.engine.clipboardState(selection);
+  }
+
+  /**
+   * 写入业务 marker。未开启录制时安全 no-op，仍返回当前相对时间戳；
+   * 校验失败会拒绝，确保调用方能发现超限的 name/label/data。
+   */
+  mark(name: string, label?: string, data?: Record<string, unknown>): Promise<number> {
+    this.assertUsable();
+    validateMarker(name, label, data);
+    const pending = this.enqueue(async () => {
+      this.assertUsable();
+      const marker = validateMarker(name, label, data);
+      await this.recorder?.append({ type: "marker", ...marker });
+      const atMs = this.currentAtMs();
+      // 实时事件流与落盘录制解耦：未开启录制时也要把 marker 推给 watch 订阅者。
+      this.pushWatchEvent({ type: "marker", ...marker, atMs });
+      return atMs;
+    });
+    return pending;
+  }
+
+  /** 直接写入会话级内存虚拟剪贴板。 */
+  async setClipboard(text: string, selection?: string): Promise<ClipboardState> {
+    this.assertUsable();
+    if (!this.engine.setClipboardState) {
+      throw new TuiLensError("ENGINE_CLOSED", "当前终端引擎不支持虚拟剪贴板");
+    }
+    return this.engine.setClipboardState(text, selection);
   }
 
   private rememberFrame(snapshot: TerminalSnapshot, lineCells: Map<number, readonly string[]>): SnapshotFrame {
@@ -309,6 +373,55 @@ export class ManagedSession {
       } catch {
         // 退出通知是尽力而为；关闭流程不能被单个订阅器阻塞。
       }
+    }
+  }
+
+  /**
+   * 向事件流订阅者推送；每个订阅者独立有界队列。队列满时丢弃最旧的 output 块，
+   * resize/exit 优先保留，绝不阻塞 PTY 读写或主事件循环。
+   */
+  private pushWatchEvent(event: WatchEvent): void {
+    if (!this.watchStreams.size) return;
+    for (const stream of this.watchStreams) {
+      if (event.type === "output" && !stream.options.includeOutput) continue;
+      if (event.type === "input" && !stream.options.includeInput) continue;
+      if (event.type === "resize" && !stream.options.includeResize) continue;
+      if (event.type === "marker" && !stream.options.includeMarkers) continue;
+      // 脱敏只能作用于本订阅者的局部副本，不能覆写外层 event 污染其他订阅者。
+      let payload: WatchEvent = event;
+      if (event.type === "input" && !stream.options.includeInputText) {
+        const action = event.action;
+        if (action.type === "raw") {
+          payload = {
+            type: "input",
+            action: { type: "raw", data: `(${action.data.length} chars)` },
+            atMs: event.atMs,
+          };
+        } else if (action.type === "text" || action.type === "paste") {
+          payload = {
+            type: "input",
+            action: { type: action.type, text: `(${action.text.length} chars)` },
+            atMs: event.atMs,
+          };
+        }
+      }
+      const encoded = JSON.stringify(payload);
+      const bytes = Buffer.byteLength(encoded);
+      // 队列满时丢弃最旧的 output 块；非 output 事件优先保留。
+      while (stream.events.length >= MAX_WATCH_QUEUE_EVENTS || stream.bytes + bytes > MAX_WATCH_QUEUE_BYTES) {
+        const index = stream.events.findIndex((item) => item.type === "output");
+        const victim = index >= 0 ? index : 0;
+        const removed = stream.events.splice(victim, 1)[0];
+        if (!removed) break;
+        stream.bytes -= Buffer.byteLength(JSON.stringify(removed));
+        stream.droppedEvents += 1;
+        stream.droppedBytes += Buffer.byteLength(JSON.stringify(removed));
+      }
+      stream.events.push(payload);
+      stream.bytes += bytes;
+      const wake = stream.wake;
+      stream.wake = undefined;
+      wake?.();
     }
   }
 
@@ -415,6 +528,7 @@ export class ManagedSession {
         if (!this.closing && !this.fault) {
           await this.engine.write(data);
           await this.recorder?.append({ type: "output", data });
+          this.pushWatchEvent({ type: "output", data, atMs: this.currentAtMs() });
           this.counters.appliedBytes += bytes;
           this.counters.writeBatches += 1;
           this.frameId += 1;
@@ -447,8 +561,9 @@ export class ManagedSession {
   async watch(
     intervalMs: number,
     control: OperationControl,
-    emit: (event: "frame" | "exit", data: unknown) => void,
-    timeoutMs?: number
+    emit: (event: WatchEventName, data: unknown) => void,
+    timeoutMs?: number,
+    options: WatchEventsOptions = {}
   ): Promise<WatchResult> {
     this.assertUsable();
     if (!Number.isInteger(intervalMs) || intervalMs < 50 || intervalMs > 60_000) {
@@ -457,6 +572,7 @@ export class ManagedSession {
     if (timeoutMs !== undefined && (!Number.isInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 86_400_000)) {
       throw new TuiLensError("INVALID_ARGUMENT", "watch timeout 必须是 0～86400000 ms 的整数");
     }
+    if (options.mode === "events") return this.watchEvents(intervalMs, control, emit, timeoutMs, options);
 
     const localStop = new AbortController();
     const signal = control.signal
@@ -554,6 +670,122 @@ export class ManagedSession {
     } finally {
       if (timer !== undefined) clearTimeout(timer);
       signal.removeEventListener("abort", abort);
+      subscription.dispose();
+    }
+  }
+
+  /**
+   * 事件流模式：每个订阅者独立有界队列，PTY 写入路径只做入队，绝不等待消费端。
+   * output 推送原始 ANSI 块；input 默认对 text/paste 脱敏；exit 在录制收尾后推送。
+   */
+  private async watchEvents(
+    intervalMs: number,
+    control: OperationControl,
+    emit: (event: WatchEventName, data: unknown) => void,
+    timeoutMs: number | undefined,
+    options: WatchEventsOptions
+  ): Promise<WatchResult> {
+    const stream: WatchStreamState = {
+      events: [],
+      bytes: 0,
+      droppedEvents: 0,
+      droppedBytes: 0,
+      wake: undefined,
+      options: {
+        includeOutput: options.includeOutput ?? true,
+        includeInput: options.includeInput ?? true,
+        includeResize: options.includeResize ?? true,
+        includeMarkers: options.includeMarkers ?? true,
+        includeFrames: options.includeFrames ?? false,
+        includeInputText: options.includeInputText ?? false,
+      },
+    };
+    this.watchStreams.add(stream);
+    const localStop = new AbortController();
+    const signal = control.signal
+      ? AbortSignal.any([control.signal, localStop.signal, this.closeController.signal])
+      : AbortSignal.any([localStop.signal, this.closeController.signal]);
+    let timedOut = false;
+    let exited = false;
+    let frames = 0;
+    let lastFrame = -1;
+    let wake: (() => void) | undefined;
+    const subscription = this.subscribe(
+      (event) => {
+        if (event.type === "exit") exited = true;
+        const resolve = wake;
+        wake = undefined;
+        resolve?.();
+      },
+      { coalesceMs: intervalMs }
+    );
+    const timer =
+      timeoutMs !== undefined && timeoutMs > 0
+        ? setTimeout(() => {
+            timedOut = true;
+            localStop.abort();
+            const resolve = wake;
+            wake = undefined;
+            resolve?.();
+          }, timeoutMs)
+        : undefined;
+    const abort = (): void => {
+      const resolve = wake;
+      wake = undefined;
+      resolve?.();
+    };
+    signal.addEventListener("abort", abort, { once: true });
+    const waitForEvent = (): Promise<void> =>
+      new Promise<void>((resolve) => {
+        if (stream.events.length || stream.droppedEvents || exited || timedOut || signal.aborted) {
+          resolve();
+          return;
+        }
+        wake = resolve;
+        stream.wake = resolve;
+      });
+    const flush = (): void => {
+      if (stream.droppedEvents) {
+        emit("dropped", {
+          type: "dropped",
+          droppedEvents: stream.droppedEvents,
+          droppedBytes: stream.droppedBytes,
+          atMs: this.currentAtMs(),
+        });
+        stream.droppedEvents = 0;
+        stream.droppedBytes = 0;
+      }
+      for (const event of stream.events.splice(0)) {
+        const bytes = Buffer.byteLength(JSON.stringify(event));
+        stream.bytes = Math.max(0, stream.bytes - bytes);
+        emit(event.type, event);
+      }
+    };
+    try {
+      while (true) {
+        flush();
+        if (timedOut) return { frames, timedOut: true };
+        if (signal.aborted) {
+          throw new TuiLensError(this.closing ? "SESSION_CLOSED" : "ABORTED", "watch 已取消");
+        }
+        if (exited || this.details.status !== "running") {
+          flush();
+          return { frames, timedOut: false };
+        }
+        if (stream.options.includeFrames) {
+          const observation = await this.observe({ view: "compact", screenshot: false }, { signal });
+          if (observation.snapshot.frameId !== lastFrame) {
+            lastFrame = observation.snapshot.frameId;
+            frames += 1;
+            emit("frame", observation);
+          }
+        }
+        await waitForEvent();
+      }
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      signal.removeEventListener("abort", abort);
+      this.watchStreams.delete(stream);
       subscription.dispose();
     }
   }
@@ -787,6 +1019,7 @@ export class ManagedSession {
         this.pty.write(encodeInput(action, state));
       }
       await this.recorder?.append({ type: "input", action });
+      this.pushWatchEvent({ type: "input", action, atMs: this.currentAtMs() });
       return { session: this.info(), frameId: inputFrameId, cursor: state.cursor };
     });
     return controlled(pending, { timeoutMs: 10000, ...control }).catch((error) => {
@@ -809,6 +1042,7 @@ export class ManagedSession {
       this.details.cols = cols;
       this.details.rows = rows;
       await this.recorder?.append({ type: "resize", cols, rows });
+      this.pushWatchEvent({ type: "resize", cols, rows, atMs: this.currentAtMs() });
       this.frameId += 1;
       this.publishFrame();
       return this.info();

@@ -36,6 +36,33 @@ only emitted from real operation progress. `wait`, `inputAndWait` and `replay` a
 capped at 100 daemon events; `scenario` and `perf` report each step/round, and the MCP adapter
 coalesces forwarded notifications to at most 100 per tool call.
 
+`watch` defaults to `mode: "compact"` and pushes `frame` and `exit` exactly as before. `mode: "events"`
+switches the same stream to raw events:
+
+```json
+{
+  "id": "SESSION_UUID",
+  "intervalMs": 50,
+  "mode": "events",
+  "includeOutput": true,
+  "includeInput": true,
+  "includeResize": true,
+  "includeMarkers": true,
+  "includeInputText": false
+}
+```
+
+Each event arrives on the `exit` channel with a discriminated `type`: `output` (raw ANSI chunk plus `atMs`),
+`input` (the action plus `atMs`), `resize` (`cols`, `rows`, `atMs`), `marker` (`name`, `label?`, `data?`, `atMs`),
+`dropped` (`droppedEvents`, `droppedBytes`, `atMs`) and `exit` (`code`, `atMs`). `includeFrames: true` also
+emits compact `frame` events. `text` and `paste` input is redacted to a length summary unless
+`includeInputText: true`. Every subscriber keeps an independent bounded queue (256 events or 2 MiB); when it
+fills, the oldest `output` block is dropped and a `dropped` event is emitted. Resize and exit are retained
+preferentially, and the PTY write path never waits for a consumer.
+
+`mark` is an ID-based method: `{ id, name, label?, data? }` returns `{ atMs }`. It writes a bounded marker
+into an active recording and is a no-op returning the current relative time when recording is off.
+
 ## Exact targeting
 
 ```json
@@ -70,6 +97,20 @@ Every covered cell must match the requested foreground, background, bold, italic
 
 `hitbox` expands the text bounds in cells; `point` supports `center`, `left`, `right`, `top` and `bottom`.
 An expanded hitbox or final point outside the grid returns `INVALID_HITBOX`, and the guard fingerprint covers the full hitbox.
+`clickText` returns the session plus a `target` object: `{ text, region, hitbox, point }`. `region` is the
+matched text bounds, `hitbox` is the expanded click area and `point` is the final cell. The default call
+takes no screenshot and does not start Chromium.
+
+`options.evidence` opts into visual evidence and defaults to off:
+
+```json
+{ "evidence": { "before": true, "after": true, "annotateTarget": true } }
+```
+
+`before` captures a screenshot before the click, `after` captures one after it, and `annotateTarget` draws a
+highlight box around `target.region`/`target.hitbox` and a crosshair at `target.point` on the before image,
+writing a separate `annotatedScreenshot`. The result carries `evidence: { beforeScreenshot, afterScreenshot,
+annotatedScreenshot }`. Each screenshot reports `path`, `width`, `height` and `frameId`.
 
 If synchronized output never commits, `clickText` additionally accepts `options.allowPendingFrame:true`.
 This is an explicit escape hatch for reading the pending character buffer, not a guarantee of a stable PNG.

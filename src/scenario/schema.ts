@@ -22,6 +22,8 @@ export const scenarioSchema = z
     launch: launchSchema,
     /** 同一场景依次在各 terminal profile 下执行；与 launch.terminalProfile 互斥由执行器覆盖。 */
     profiles: profiles.optional(),
+    /** 失败时自动保留前后截图与目标框高亮；默认 false。 */
+    evidenceOnFailure: z.boolean().optional(),
     steps: z
       .array(
         z.discriminatedUnion("type", [

@@ -15,15 +15,14 @@ import type {
   TerminalSnapshot,
 } from "../core/types.js";
 import { createBrowserEngine } from "../engine/browser-engine.js";
+import { createHeadlessEngine } from "../engine/headless-core.js";
 import { profileFileSchema } from "../profiles/resolver.js";
 
 const columns = z.number().int().min(2).max(500);
 const rows = z.number().int().min(2).max(250);
-const time = z
-  .number()
-  .finite()
-  .min(0)
-  .max(7 * 24 * 60 * 60 * 1000);
+const MAX_RECORDING_MS = 7 * 24 * 60 * 60 * 1000;
+const MAX_RECORDING_EVENTS = 100000;
+const time = z.number().finite().min(0).max(MAX_RECORDING_MS);
 export type RecordingTerminalProfile = Omit<ResolvedTerminalProfile, "env" | "source"> & {
   env?: Record<string, never>;
 };
@@ -43,21 +42,44 @@ const header = z
     rows,
     renderer: z.enum(["headless", "dom", "webgl"]),
     profile: recordingProfile.optional(),
+    startedAt: z.string().max(64).optional(),
   })
   .strict();
 const event = z.discriminatedUnion("type", [
   z.object({ type: z.literal("output"), data: z.string().max(1024 * 1024), atMs: time }).strict(),
   z.object({ type: z.literal("resize"), cols: columns, rows, atMs: time }).strict(),
   z.object({ type: z.literal("input"), action: z.unknown(), atMs: time }).strict(),
+  z
+    .object({
+      type: z.literal("marker"),
+      name: z.string().min(1).max(128),
+      label: z.string().max(256).optional(),
+      data: z
+        .record(z.string(), z.unknown())
+        .refine((value) => Buffer.byteLength(JSON.stringify(value)) <= 4 * 1024, {
+          message: "marker data exceeds 4 KiB",
+        })
+        .optional(),
+      atMs: time,
+    })
+    .strict(),
   z.object({ type: z.literal("exit"), code: z.number().int(), atMs: time }).strict(),
   z.object({ type: z.literal("end"), truncated: z.boolean(), atMs: time }).strict(),
 ]);
 export interface ReplayResult {
   snapshot: TerminalSnapshot;
-  screenshot: { path: string; width: number; height: number; frameId: number };
+  /** `screenshot:false` 时为 null；此时不生成 PNG，也不启动浏览器。 */
+  screenshot: { path: string; width: number; height: number; frameId: number } | null;
   renderer?: RendererKind;
+  /** 实际应用到引擎的事件数；受 untilMs/untilEvent 截断影响。 */
   events: number;
   truncated: boolean;
+  /** 实际应用的最后一条事件的时间戳；没有任何可应用事件时为 0。 */
+  stoppedAtMs: number;
+  /** 录制文件中的事件总数（含 end），不受 untilMs/untilEvent 影响。 */
+  totalEvents: number;
+  /** 录制文件 end 事件的时间戳；不受 untilMs/untilEvent 影响。 */
+  totalDurationMs: number;
 }
 export interface ReplayOptions {
   speed?: number;
@@ -65,6 +87,12 @@ export interface ReplayOptions {
   signal?: AbortSignal;
   /** 服务端进度回调；由 IPC/MCP 适配层设置。 */
   onProgress?: ProgressReporter;
+  /** 仅回放 atMs <= untilMs 的事件；录制中超出部分不应用。 */
+  untilMs?: number;
+  /** 仅回放前 N 条事件（1-based，含 end 之外的 input/exit 等事件）；超出部分不应用。 */
+  untilEvent?: number;
+  /** 默认 true 保持兼容；false 时使用纯无头引擎，不截图、不启动 Chromium。 */
+  screenshot?: boolean;
 }
 
 function aborted(): TuiLensError {
@@ -110,7 +138,8 @@ function parseRecording(text: string, allowTruncated: boolean) {
     start = header.parse(JSON.parse(content.slice(0, first)));
     // 不先 split 整个文件；百万空行等输入不能越过事件数量上限分配对象。
     while (cursor < content.length) {
-      if (events.length >= 100000) throw new TuiLensError("RECORDING_EVENT_LIMIT", "录制事件超过 100000 条");
+      if (events.length >= MAX_RECORDING_EVENTS)
+        throw new TuiLensError("RECORDING_EVENT_LIMIT", `录制事件超过 ${MAX_RECORDING_EVENTS} 条`);
       const next = content.indexOf("\n", cursor);
       const end = next < 0 ? content.length : next;
       const item = event.parse(JSON.parse(content.slice(cursor, end)));
@@ -185,23 +214,48 @@ export async function replayRecording(
   const speed = options.speed ?? 0;
   if (!Number.isFinite(speed) || speed < 0 || speed > 100)
     throw new TuiLensError("INVALID_ARGUMENT", "回放速度须为 0–100，0 表示立即应用");
+  const untilMs = options.untilMs;
+  if (untilMs !== undefined && (!Number.isInteger(untilMs) || untilMs < 0 || untilMs > MAX_RECORDING_MS))
+    throw new TuiLensError("INVALID_ARGUMENT", "untilMs 须为 0–604800000 毫秒");
+  const untilEvent = options.untilEvent;
+  if (
+    untilEvent !== undefined &&
+    (!Number.isInteger(untilEvent) || untilEvent < 1 || untilEvent > MAX_RECORDING_EVENTS)
+  )
+    throw new TuiLensError("INVALID_ARGUMENT", `untilEvent 须为 1–${MAX_RECORDING_EVENTS} 的整数`);
+  if (options.screenshot !== undefined && typeof options.screenshot !== "boolean")
+    throw new TuiLensError("INVALID_ARGUMENT", "screenshot 须为布尔值");
+  const captureScreenshot = options.screenshot ?? true;
   const data = await readBoundedFile(path, 64 * 1024 * 1024);
   checkAbort(options.signal);
   const { start, events, truncated } = parseRecording(data.toString("utf8"), options.allowTruncated ?? false);
   checkAbort(options.signal);
+  // 先按时间/条数截断再创建引擎，保证未应用的尾部不会影响引擎状态。
+  const applied = events.filter((item, index) => {
+    if (untilMs !== undefined && item.atMs > untilMs) return false;
+    if (untilEvent !== undefined && index + 1 > untilEvent) return false;
+    return true;
+  });
+  const ending = events.at(-1)!;
   const replayStarted = performance.now();
-  const report = progressEmitter("replay", events.length, options.onProgress);
+  const report = progressEmitter("replay", applied.length, options.onProgress);
   report(0, 0, true);
-  const engine = await (manager.engineFactory ?? createBrowserEngine)({
+  const coreOptions = {
     cols: start.cols,
     rows: start.rows,
-    renderer: start.renderer,
     ...(start.profile ? { profile: replayProfile(start.profile) } : {}),
     onData: () => {},
+  };
+  const engineOptions = {
+    ...coreOptions,
     ...(manager.executablePath ? { executablePath: manager.executablePath } : {}),
     ...(manager.fontFamily ? { fontFamily: manager.fontFamily } : {}),
     ...(manager.fontFile ? { fontFile: manager.fontFile } : {}),
-  });
+  };
+  // screenshot:false 走纯无头核心：不启动 Chromium，也不允许后续截图兜底。
+  const engine = captureScreenshot
+    ? await (manager.engineFactory ?? createBrowserEngine)({ ...engineOptions, renderer: start.renderer })
+    : await createHeadlessEngine(coreOptions);
   let closing: Promise<void> | undefined;
   const close = () =>
     (closing ??= closeBounded(
@@ -214,13 +268,14 @@ export async function replayRecording(
   options.signal?.addEventListener("abort", onAbort, { once: true });
   let frameId = 0;
   let previous = 0;
+  let stoppedAtMs = 0;
   let result: ReplayResult | undefined;
   let failure: unknown;
   const artifacts: string[] = [];
   try {
     checkAbort(options.signal);
     let processed = 0;
-    for (const item of events) {
+    for (const item of applied) {
       checkAbort(options.signal);
       const delay = speed ? (item.atMs - previous) / speed : 0;
       if (delay > 30000)
@@ -229,6 +284,7 @@ export async function replayRecording(
         await cancellable(sleep(delay, undefined, options.signal ? { signal: options.signal } : {}), options.signal);
       checkAbort(options.signal);
       previous = item.atMs;
+      stoppedAtMs = item.atMs;
       if (item.type === "output") {
         await cancellable(engine.write(item.data), options.signal);
         frameId += 1;
@@ -241,26 +297,38 @@ export async function replayRecording(
       report(processed, performance.now() - replayStarted);
       checkAbort(options.signal);
     }
-    report(events.length, performance.now() - replayStarted, true);
+    report(applied.length, performance.now() - replayStarted, true);
     checkAbort(options.signal);
     const snapshot = await cancellable(engine.snapshot(frameId), options.signal);
     checkAbort(options.signal);
-    const capture = await cancellable(engine.screenshot(), options.signal);
-    checkAbort(options.signal);
-    await mkdir(manager.artifactDir, { recursive: true, mode: 0o700 });
-    checkAbort(options.signal);
-    const target = join(manager.artifactDir, `replay-${randomUUID()}.png`);
-    artifacts.push(target);
-    await writeFile(target, capture.png, { mode: 0o600 });
-    checkAbort(options.signal);
+    let screenshot: ReplayResult["screenshot"] = null;
+    let metadata: string;
+    if (captureScreenshot) {
+      const capture = await cancellable(engine.screenshot(), options.signal);
+      checkAbort(options.signal);
+      await mkdir(manager.artifactDir, { recursive: true, mode: 0o700 });
+      checkAbort(options.signal);
+      const target = join(manager.artifactDir, `replay-${randomUUID()}.png`);
+      artifacts.push(target);
+      await writeFile(target, capture.png, { mode: 0o600 });
+      checkAbort(options.signal);
+      screenshot = { path: target, width: capture.width, height: capture.height, frameId };
+      metadata = target.replace(/\.png$/, ".json");
+    } else {
+      await mkdir(manager.artifactDir, { recursive: true, mode: 0o700 });
+      checkAbort(options.signal);
+      metadata = join(manager.artifactDir, `replay-${randomUUID()}.json`);
+    }
     result = {
       snapshot,
-      screenshot: { path: target, width: capture.width, height: capture.height, frameId },
+      screenshot,
       ...(engine.renderer ? { renderer: engine.renderer } : {}),
-      events: events.length,
+      events: applied.length,
       truncated,
+      stoppedAtMs,
+      totalEvents: events.length,
+      totalDurationMs: ending.atMs,
     };
-    const metadata = target.replace(/\.png$/, ".json");
     artifacts.push(metadata);
     await writeFile(metadata, JSON.stringify(result, null, 2), { mode: 0o600 });
     checkAbort(options.signal);

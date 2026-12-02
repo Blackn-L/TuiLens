@@ -33,6 +33,32 @@ MCP 实例在鉴权帧的 `ownerId` 字段中附带私有 UUID，并要求 `auth
 且只来源于真实操作进度。`wait`、`inputAndWait` 和 `replay` 的 daemon 事件最多 100 条；
 `scenario`/`perf` 按 step/round 上报，MCP 转发层会把单个工具调用的通知合并到最多 100 条。
 
+`watch` 默认 `mode: "compact"`，推送的 `frame`/`exit` 与之前完全一致。`mode: "events"` 把同一条流
+切换为原始事件：
+
+```json
+{
+  "id": "SESSION_UUID",
+  "intervalMs": 50,
+  "mode": "events",
+  "includeOutput": true,
+  "includeInput": true,
+  "includeResize": true,
+  "includeMarkers": true,
+  "includeInputText": false
+}
+```
+
+每个事件通过 `exit` 通道到达，并用 `type` 区分：`output`（原始 ANSI 块 + `atMs`）、`input`
+（动作 + `atMs`）、`resize`（`cols`、`rows`、`atMs`）、`marker`（`name`、`label?`、`data?`、`atMs`）、
+`dropped`（`droppedEvents`、`droppedBytes`、`atMs`）和 `exit`（`code`、`atMs`）。
+`includeFrames: true` 会额外推送 compact `frame`。`text`/`paste` 输入默认脱敏为长度摘要，
+`includeInputText: true` 才携带明文。每个订阅者维护独立有界队列（256 条或 2 MiB）；队列满时丢弃最旧的
+`output` 块并发出 `dropped` 事件。resize 与 exit 优先保留，PTY 写入路径绝不等待消费端。
+
+`mark` 是基于 ID 的方法：`{ id, name, label?, data? }` 返回 `{ atMs }`。它向正在进行的录制写入有界
+marker；未开启录制时 no-op 并返回当前相对时间。
+
 ## 精确定位
 
 ```json
@@ -67,6 +93,19 @@ clickText 还支持真实命中区：
 
 hitbox 以文字区域为基准向四周扩展；point 支持 center、left、right、top、bottom。
 扩展区域或最终点击点越界时返回 INVALID_HITBOX，区域指纹覆盖完整命中区。
+`clickText` 返回会话信息加 `target` 对象：`{ text, region, hitbox, point }`。`region` 是匹配文本范围，
+`hitbox` 是扩展后的命中区，`point` 是最终点击的字符格。默认调用不截图，也不启动 Chromium。
+
+`options.evidence` 显式开启视觉证据，默认全部关闭：
+
+```json
+{ "evidence": { "before": true, "after": true, "annotateTarget": true } }
+```
+
+`before` 在点击前截图，`after` 在点击后截图，`annotateTarget` 在点击前画面上绘制 `target.region`/
+`target.hitbox` 高亮框与 `target.point` 落点十字，并写出独立的 `annotatedScreenshot`。
+返回值携带 `evidence: { beforeScreenshot, afterScreenshot, annotatedScreenshot }`，每张截图包含
+`path`、`width`、`height` 与 `frameId`。
 
 同步输出始终不提交时，`clickText` 还支持 `options.allowPendingFrame:true`。
 这是显式读取未提交字符缓冲的逃生口，不保证 PNG 稳定；点击前仍重新校验目标区域指纹。

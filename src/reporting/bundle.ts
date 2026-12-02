@@ -1,4 +1,4 @@
-import { copyFile, mkdir, stat, writeFile } from "node:fs/promises";
+import { mkdir, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { readBoundedFile } from "../core/bounded-file.js";
 import { TuiLensError } from "../core/errors.js";
@@ -15,6 +15,9 @@ export type EvidenceArtifactRole =
   | "report"
   | "screenshot"
   | "failure-screenshot"
+  | "interaction-before"
+  | "interaction-after"
+  | "interaction-annotated"
   | "compare-baseline"
   | "compare-actual"
   | "compare-diff"
@@ -30,6 +33,38 @@ export interface EvidenceArtifact {
   stepIndex?: number;
   profile?: string;
 }
+
+const IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".webp"]);
+const JSON_EXTENSIONS = new Set([".json"]);
+const RECORDING_EXTENSIONS = new Set([".jsonl", ".ndjson"]);
+
+/** 每种证据角色只接受对应的文件类型；角色与扩展名不符的路径不得进入清单或被复制。 */
+function allowedExtensionsForRole(role: EvidenceArtifactRole): ReadonlySet<string> {
+  switch (role) {
+    case "report":
+    case "baseline":
+      return JSON_EXTENSIONS;
+    case "recording":
+      return RECORDING_EXTENSIONS;
+    case "screenshot":
+    case "failure-screenshot":
+    case "interaction-before":
+    case "interaction-after":
+    case "interaction-annotated":
+    case "compare-baseline":
+    case "compare-actual":
+    case "compare-diff":
+      return IMAGE_EXTENSIONS;
+  }
+}
+
+function roleAcceptsPath(role: EvidenceArtifactRole, path: string): boolean {
+  return allowedExtensionsForRole(role).has(extname(path).toLowerCase());
+}
+
+/** 单个证据文件与整包复制的字节上限；防止异常大文件把 bundle 目录撑爆。 */
+const MAX_BUNDLE_ARTIFACT_BYTES = 64 * 1024 * 1024;
+const MAX_BUNDLE_TOTAL_BYTES = 256 * 1024 * 1024;
 
 export interface EvidenceEnvironment {
   platform: string;
@@ -75,12 +110,14 @@ export interface RecordingHeaderReport {
   rows: number;
   renderer: string;
   terminalProfile?: string;
+  startedAt?: string;
 }
 
 export type RecordingReportEvent =
   | { type: "output"; atMs: number; data: string }
   | { type: "input"; atMs: number; action: unknown }
   | { type: "resize"; atMs: number; cols: number; rows: number }
+  | { type: "marker"; atMs: number; name: string; label?: string; data?: unknown }
   | { type: "exit"; atMs: number; code: number };
 
 export interface RecordingReport {
@@ -228,7 +265,7 @@ export function buildRecordingEvidence(
 export async function writeEvidenceManifest(path: string, manifest: EvidenceManifest): Promise<void> {
   const target = resolve(path);
   await mkdir(dirname(target), { recursive: true, mode: 0o700 });
-  await writeFile(target, JSON.stringify(manifest, null, 2), { mode: 0o644 });
+  await writeFile(target, JSON.stringify(manifest, null, 2), { mode: 0o600 });
 }
 
 export async function writeEvidenceBundle(
@@ -239,20 +276,28 @@ export async function writeEvidenceBundle(
   const target = resolve(directory);
   await mkdir(target, { recursive: true, mode: 0o700 });
   const payloadPath = join(target, "payload.json");
-  await writeFile(payloadPath, JSON.stringify(payload, null, 2), { mode: 0o644 });
+  await writeFile(payloadPath, JSON.stringify(payload, null, 2), { mode: 0o600 });
   const sourcePayload = resolve(manifest.payloadPath);
   const artifacts: EvidenceArtifact[] = [];
+  let totalBytes = 0;
   for (const [index, artifact] of manifest.artifacts.entries()) {
     const source = resolve(artifact.path);
     if (artifact.role === "report" && source === sourcePayload) {
       artifacts.push({ ...artifact, path: "payload.json" });
       continue;
     }
+    // 入口复验：清单可能来自外部 JSON，角色/扩展名不符的条目直接跳过，不复制。
+    if (!roleAcceptsPath(artifact.role, source)) continue;
     const artifactDir = join(target, "artifacts");
     await mkdir(artifactDir, { recursive: true, mode: 0o700 });
     const name = bundleFileName(artifact.role, artifact.path, index);
     const destination = join(artifactDir, name);
-    await copyFile(source, destination);
+    const data = await readBoundedFile(source, MAX_BUNDLE_ARTIFACT_BYTES);
+    totalBytes += data.length;
+    if (totalBytes > MAX_BUNDLE_TOTAL_BYTES) {
+      throw new TuiLensError("EVIDENCE_TOO_LARGE", "证据包总大小超过上限", { limit: MAX_BUNDLE_TOTAL_BYTES });
+    }
+    await writeFile(destination, data, { mode: 0o600 });
     artifacts.push({ ...artifact, path: join("artifacts", name) });
   }
   const next = { ...manifest, payloadPath: "payload.json", artifacts };
@@ -272,38 +317,62 @@ function bundleFileName(role: EvidenceArtifactRole, path: string, index: number)
 export async function readRecordingReport(path: string): Promise<RecordingReport> {
   const source = resolve(path);
   const text = (await readBoundedFile(source, MAX_RECORDING_REPORT_BYTES)).toString("utf8");
-  const lines = text.split(/\r?\n/u).filter((line) => line.length > 0);
-  if (!lines.length) throw new TuiLensError("INCOMPLETE_RECORDING", "录制文件为空");
-  const header = parseHeader(lines[0]!);
+  // 用游标按行扫描，不先 split 整个文件；百万空行输入不能越过事件上限分配对象。
+  let cursor = 0;
+  const nextLine = (): string | undefined => {
+    while (cursor < text.length) {
+      const end = text.indexOf("\n", cursor);
+      const stop = end < 0 ? text.length : end;
+      const line = text.slice(cursor, stop).replace(/\r$/u, "");
+      cursor = stop + 1;
+      if (line.length) return line;
+    }
+    return undefined;
+  };
+  const firstLine = nextLine();
+  if (firstLine === undefined) throw new TuiLensError("INCOMPLETE_RECORDING", "录制文件为空");
+  const header = parseHeader(firstLine);
   const events: RecordingReportEvent[] = [];
   let previous = 0;
   let complete = false;
   let truncated = false;
   let exitCode: number | undefined;
-  for (let index = 1; index < lines.length; index += 1) {
+  let record: string | undefined;
+  for (;;) {
+    record = nextLine();
+    if (record === undefined) break;
     if (events.length >= MAX_RECORDING_REPORT_EVENTS) {
       throw new TuiLensError("RECORDING_EVENT_LIMIT", "录制事件超过报告上限", {
         maxEvents: MAX_RECORDING_REPORT_EVENTS,
       });
     }
-    const record = parseRecord(lines[index]!);
-    if (record.atMs < previous) throw new TuiLensError("INVALID_RECORDING", "录制时间戳未按序排列");
-    previous = record.atMs;
-    if (record.type === "end") {
+    const parsed = parseRecord(record);
+    if (parsed.atMs < previous) throw new TuiLensError("INVALID_RECORDING", "录制时间戳未按序排列");
+    previous = parsed.atMs;
+    if (parsed.type === "end") {
       complete = true;
-      truncated = record.truncated;
-      if (index !== lines.length - 1) throw new TuiLensError("INVALID_RECORDING", "录制中存在提前结束标记");
+      truncated = parsed.truncated;
+      // end 之后只允许空白；再出现任何记录即视为提前结束标记。
+      if (text.slice(cursor).trim()) throw new TuiLensError("INVALID_RECORDING", "录制中存在提前结束标记");
       break;
     }
-    if (record.type === "input") {
-      events.push({ type: "input", atMs: record.atMs, action: record.action });
-    } else if (record.type === "output") {
-      events.push({ type: "output", atMs: record.atMs, data: record.data });
-    } else if (record.type === "resize") {
-      events.push({ type: "resize", atMs: record.atMs, cols: record.cols, rows: record.rows });
+    if (parsed.type === "input") {
+      events.push({ type: "input", atMs: parsed.atMs, action: parsed.action });
+    } else if (parsed.type === "output") {
+      events.push({ type: "output", atMs: parsed.atMs, data: parsed.data });
+    } else if (parsed.type === "marker") {
+      events.push({
+        type: "marker",
+        atMs: parsed.atMs,
+        name: parsed.name,
+        ...(parsed.label === undefined ? {} : { label: parsed.label }),
+        ...(parsed.data === undefined ? {} : { data: parsed.data }),
+      });
+    } else if (parsed.type === "resize") {
+      events.push({ type: "resize", atMs: parsed.atMs, cols: parsed.cols, rows: parsed.rows });
     } else {
-      exitCode = record.code;
-      events.push({ type: "exit", atMs: record.atMs, code: record.code });
+      exitCode = parsed.code;
+      events.push({ type: "exit", atMs: parsed.atMs, code: parsed.code });
     }
   }
   if (!complete) truncated = true;
@@ -338,6 +407,7 @@ function parseHeader(line: string): RecordingHeaderReport {
     rows: record.rows,
     renderer: record.renderer,
     ...(typeof profile?.name === "string" ? { terminalProfile: profile.name } : {}),
+    ...(typeof record.startedAt === "string" ? { startedAt: record.startedAt } : {}),
   };
 }
 
@@ -345,6 +415,7 @@ type ParsedRecord =
   | { type: "output"; atMs: number; data: string }
   | { type: "input"; atMs: number; action: unknown }
   | { type: "resize"; atMs: number; cols: number; rows: number }
+  | { type: "marker"; atMs: number; name: string; label?: string; data?: unknown }
   | { type: "exit"; atMs: number; code: number }
   | { type: "end"; atMs: number; truncated: boolean };
 
@@ -359,6 +430,16 @@ function parseRecord(line: string): ParsedRecord {
       return { type: "output", atMs: record.atMs, data: record.data };
     case "input":
       return { type: "input", atMs: record.atMs, action: record.action };
+    case "marker": {
+      if (typeof record.name !== "string" || !record.name) throw invalidRecord();
+      return {
+        type: "marker",
+        atMs: record.atMs,
+        name: record.name,
+        ...(typeof record.label === "string" ? { label: record.label } : {}),
+        ...(record.data === undefined ? {} : { data: record.data }),
+      };
+    }
     case "resize":
       if (!validColumns(record.cols) || !validRows(record.rows)) throw invalidRecord();
       return { type: "resize", atMs: record.atMs, cols: record.cols, rows: record.rows };
@@ -380,6 +461,23 @@ async function addScenarioArtifacts(artifacts: EvidenceArtifact[], run: Scenario
     label: "Scenario report JSON",
   });
   for (const step of run.steps) {
+    const evidence = asRecord(step.evidence);
+    if (evidence) {
+      for (const [key, role] of [
+        ["beforeScreenshot", "interaction-before"],
+        ["afterScreenshot", "interaction-after"],
+        ["annotatedScreenshot", "interaction-annotated"],
+      ] as const) {
+        const shot = asRecord(evidence[key]);
+        if (typeof shot?.path === "string") {
+          await addArtifact(artifacts, shot.path, role, {
+            stepIndex: step.index,
+            ...(profile ? { profile } : {}),
+            label: `Step ${step.index + 1} ${key.replace("Screenshot", "")} evidence`,
+          });
+        }
+      }
+    }
     const result = asRecord(step.result);
     if (!result) continue;
     if (typeof result.path === "string" && typeof result.width === "number" && typeof result.height === "number") {
@@ -419,11 +517,14 @@ async function addArtifact(
   extra: Omit<EvidenceArtifact, "path" | "role" | "mimeType" | "bytes"> = {}
 ): Promise<void> {
   const target = resolve(path);
+  const mimeType = mimeTypeForPath(target);
+  // 证据产物只接受已知类型；未知扩展名（如 .env、密钥文件）不得进入清单并被复制进 bundle。
+  if (mimeType === "application/octet-stream" || !roleAcceptsPath(role, target)) return;
   const info = await stat(target).catch(() => null);
   artifacts.push({
     role,
     path: target,
-    mimeType: mimeTypeForPath(target),
+    mimeType,
     ...(info?.isFile() ? { bytes: info.size } : {}),
     ...extra,
   });

@@ -70,6 +70,11 @@ export function launchOptions(options: LaunchOptions): void {
       received: options.renderer,
     });
   }
+  if (options.clipboard !== undefined && !["off", "write-only", "read-write"].includes(options.clipboard)) {
+    throw new TuiLensError("INVALID_ARGUMENT", "clipboard 必须是 off、write-only 或 read-write", {
+      received: options.clipboard,
+    });
+  }
   if (options.graphics !== undefined) {
     object(options.graphics, "graphics");
     if (Object.keys(options.graphics).some((key) => !["sixel", "kitty", "iterm"].includes(key))) {
@@ -150,8 +155,18 @@ export function matchOptions(options: MatchOptions): void {
 export function clickTextOptions(options: ClickTextOptions | undefined): void {
   if (options === undefined) return;
   object(options, "点击选项");
-  const { allowPendingFrame, hitbox, point, offset, button, modifiers, ...matching } = options;
+  const { allowPendingFrame, hitbox, point, offset, button, modifiers, evidence, ...matching } = options;
   matchOptions(matching);
+  if (evidence !== undefined) {
+    object(evidence, "evidence");
+    if (
+      Object.entries(evidence).some(
+        ([key, value]) => !["before", "after", "annotateTarget"].includes(key) || typeof value !== "boolean"
+      )
+    ) {
+      throw new TuiLensError("INVALID_ARGUMENT", "evidence 只接受 before、after、annotateTarget 布尔值");
+    }
+  }
   if (allowPendingFrame !== undefined && typeof allowPendingFrame !== "boolean") {
     throw new TuiLensError("INVALID_ARGUMENT", "allowPendingFrame 必须是布尔值");
   }

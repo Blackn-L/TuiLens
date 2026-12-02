@@ -37,10 +37,7 @@ screenshots, compare baseline/actual/diff images, performance baselines and the 
 The manifest is embedded in the HTML as `application/json`. The SDK can also write it separately:
 
 ```ts
-import {
-  buildPerfEvidence,
-  writeEvidenceManifest,
-} from "tuilens";
+import { buildPerfEvidence, writeEvidenceManifest } from "tuilens";
 
 const manifest = await buildPerfEvidence(result);
 await writeEvidenceManifest("artifacts/evidence.json", manifest);
@@ -74,6 +71,10 @@ tuilens report artifacts/session.recording.jsonl --out recording-report.html
 ```
 
 `report` does not start the daemon. It reads at most 64 MiB of JSON/JSONL.
+Because the input file is treated as untrusted, screenshots are only inlined when they are real
+PNG/JPEG/WebP files located inside the directory tree of the input file; anything else is shown as
+"Not inlined". Keep the JSON next to its screenshots (the default artifact layout) so the report
+keeps its images.
 
 ## Report contents
 
@@ -83,10 +84,42 @@ tuilens report artifacts/session.recording.jsonl --out recording-report.html
 - **Performance:** p50/p95/p99 and stability cards, startup time, process-tree peak RSS, SVG latency
   bars, an RSS timeline, baseline regression rows and matrix profile tabs.
 - **Recording:** header renderer/grid/profile, resize and exit events, truncation warning, event
-  inventory and a draggable offline timeline. ANSI is stripped in the browser; recorded input is
-  never executed.
+  inventory and a draggable offline timeline. When the recording carries `startedAt` it is shown in the
+  header card. Marker events render as a clickable anchor list above the timeline; clicking one moves the
+  slider to that `atMs`. ANSI is stripped in the browser; recorded input is never executed.
 
 ![Performance evidence report showing timing and memory measurements](assets/evidence-report.png)
+
+## Scenario step diffs
+
+The scenario timeline records what each step changed on screen. After every successful step the runner
+captures a lightweight text diff against the previous step and the HTML report renders it as a
+collapsible **Text diff** block under that step:
+
+- Each changed row shows its `y` line number, the previous line in red with a `-` prefix, and the new
+  line in green with a `+` prefix.
+- A `region x,y widthxheight` badge shows the bounding box of the change; the frame range is shown above
+  the table.
+- Steps with no visible change render no block.
+
+The diff is bounded so that a full-screen redraw cannot bloat the report: at most **32 changed lines per
+step**, each `before`/`after` capped at **240 characters**. When either limit is hit the block is labeled
+`truncated` and the remaining lines are dropped.
+
+The same data is available in the SDK through `ScenarioResult.steps[].diff`:
+
+```ts
+interface StepDiff {
+  baseFrameId: number;
+  targetFrameId: number;
+  changedLines: { y: number; before: string; after: string }[];
+  changedRegion?: { x: number; y: number; width: number; height: number };
+  truncated?: boolean;
+}
+```
+
+`diff` is omitted when the step produced no text change or the baseline frame had already been evicted.
+Diff capture failures never fail the step.
 
 ## Safety and bounds
 

@@ -64,6 +64,17 @@ The browser adapter supports:
 - Direct cell-rectangle placement and cursor preservation with `C=1`.
 - `U=1` virtual placement with foreground-encoded IDs and Unicode row/column placeholders.
 - Virtual image tiles following buffer scrolling and text occlusion.
+- `o=z` zlib-compressed transfer, inflated with a streaming `DecompressionStream("deflate")`
+  and a hard 8 MiB decoded limit; oversized output is cancelled and rejected with `E2BIG`.
+- `z=<int>` layer ordering: negative layers are painted below the terminal text on a separate
+  underlay canvas, zero and positive layers above the text on the overlay canvas. Within one
+  canvas, placements are drawn by ascending `z` and then by insertion order.
+- Source rectangle crop `x/y/w/h` (non-negative integers), clamped to the image bounds;
+  `w=0` or `h=0` extends to the image's right/bottom edge (protocol semantics).
+  A crop origin outside the image or an empty clamped rectangle is rejected.
+- Relative placement `P=<imageId>,Q=<placementId>,H=<dx>,V=<dy>` resolved against an existing
+  parent placement, with a recursion depth limit of 8 and cycle detection. The child follows the
+  parent while scrolling and stops drawing if the parent is deleted.
 
 Virtual placement supports only `p=0` and preserves aspect ratio. Display-only placeholder suppression
 prevents missing-glyph boxes while preserving the terminal buffer.
@@ -71,8 +82,13 @@ Direct placement uses line markers and content invalidation. EL 0/1/2 applies on
 Same-content redraw, complex scrolling regions and full layering semantics are not guaranteed;
 prefer virtual placement or explicit delete/reposition where appropriate.
 
-Unsupported: file/shared-memory transport, compression, animation/APNG, crop, arbitrary z layers,
-relative placement, automatic IDs, and nonzero virtual placement IDs. Unsupported requests return protocol errors unless silenced.
+Compressed transfers reuse the same pixel, format and storage bounds as plain transfers; the
+compressed payload itself is also limited to 8 MiB. Only `o=z` is accepted; other compression
+methods return `ENOTSUP`.
+
+Unsupported: file/shared-memory transport (`t=f`, `t=s`), compression methods other than `o=z`,
+animation/APNG, numeric column/row positioning (`X`/`Y`), placement IDs for virtual placement,
+automatic IDs, and relative placement to a virtual parent. Unsupported requests return protocol errors unless silenced.
 This subset is an explicit contract, not an implied promise of full Kitty semantics.
 
 Independent bounds apply before allocation: 4M pixels and 4096 pixels per side; 32 MiB bitmap cache;

@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -68,6 +68,21 @@ try {
   if (installedVersion !== packageJson.version) {
     throw new Error(`Installed VERSION ${installedVersion} does not match package.json ${packageJson.version}`);
   }
+
+  // tuilens/testing 子路径必须在干净安装后可运行时导入，且带类型声明。
+  const testingExports = execFileSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "--eval",
+      "import('tuilens/testing').then((module) => process.stdout.write(['withTerminal', 'createTestHarness', 'Terminal'].filter((name) => typeof module[name] !== 'function').join(',')))",
+    ],
+    { cwd: consumer, encoding: "utf8" }
+  );
+  if (testingExports.trim()) {
+    throw new Error(`tuilens/testing is missing runtime exports: ${testingExports.trim()}`);
+  }
+  await access(join(consumer, "node_modules", "tuilens", "dist", "src", "testing", "index.d.ts"));
 
   const cli = join(consumer, "node_modules", "tuilens", "dist", "src", "interfaces", "cli.js");
   const printed = execFileSync(process.execPath, [cli, "--version"], { cwd: consumer, encoding: "utf8" }).trim();

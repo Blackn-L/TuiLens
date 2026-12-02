@@ -1,6 +1,6 @@
 {
   "name": "tuilens",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "description": "Terminal automation for AI agents with PTY sessions, image-aware capture, visual testing, performance regression baselines and MCP.",
   "license": "MIT",
   "homepage": "https://blackn-l.github.io/TuiLens/",
@@ -12,7 +12,11 @@
   "main": "dist/src/index.js",
   "types": "dist/src/index.d.ts",
   "exports": {
-    ".": "./dist/src/index.js"
+    ".": "./dist/src/index.js",
+    "./testing": {
+      "types": "./dist/src/testing/index.d.ts",
+      "import": "./dist/src/testing/index.js"
+    }
   },
   "files": [
     "dist/src/",
@@ -66,8 +70,8 @@
     "@xterm/addon-webgl": "^0.19.0",
     "@xterm/headless": "^6.0.0",
     "@xterm/xterm": "^6.0.0",
-    "node-pty": "1.2.0-beta.18",
-    "playwright-core": "^1.65.1",
+    "node-pty": "1.2.0-beta.19",
+    "playwright-core": "^1.65.2",
     "pngjs": "^7.0.0",
     "zod": "^4.6.7"
   },
@@ -78,6 +82,6 @@
     "typescript": "^7.0.2"
   },
   "allowScripts": {
-    "node-pty@1.2.0-beta.18": true
+    "node-pty@1.2.0-beta.19": true
   }
 }

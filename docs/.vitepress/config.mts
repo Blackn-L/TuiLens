@@ -23,6 +23,7 @@ const chapters = [
   {
     title: ['Test and inspect', '测试与分析'],
     pages: [
+      ['TESTING', 'Testing fixtures', '测试夹具'],
       ['VISUAL', 'Visual comparisons', '视觉比较'],
       ['PERFORMANCE', 'Performance tests', '性能测试'],
       ['REPORTING', 'Evidence reports', '证据报告'],

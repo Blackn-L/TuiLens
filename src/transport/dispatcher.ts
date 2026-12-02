@@ -16,7 +16,10 @@ import { VERSION } from "../version.js";
 import type { z } from "zod";
 
 type Params<M extends Method> = z.infer<(typeof methodSchemas)[M]>;
-export type DispatchEmit = (event: "progress" | "frame" | "exit", data: unknown) => void;
+export type DispatchEmit = (
+  event: "progress" | "frame" | "exit" | "output" | "input" | "resize" | "marker" | "dropped",
+  data: unknown
+) => void;
 
 export async function dispatch(
   manager: SessionManager,
@@ -56,6 +59,9 @@ export async function dispatch(
         onProgress: (progress) => emit("progress", progress),
         ...(args.speed === undefined ? {} : { speed: args.speed }),
         ...(args.allowTruncated === undefined ? {} : { allowTruncated: args.allowTruncated }),
+        ...(args.untilMs === undefined ? {} : { untilMs: args.untilMs }),
+        ...(args.untilEvent === undefined ? {} : { untilEvent: args.untilEvent }),
+        ...(args.screenshot === undefined ? {} : { screenshot: args.screenshot }),
       });
       const { cells: _cells, ...snapshot } = replayed.snapshot;
       return { ...replayed, snapshot };
@@ -64,6 +70,23 @@ export async function dispatch(
       return manager.scenario((result.data as Params<"scenario">).specification, signal, (progress) =>
         emit("progress", progress)
       );
+    case "exportRecording": {
+      const args = result.data as Params<"exportRecording">;
+      const { exportRecordingFrames, exportRecordingToCast } = await import("../recording/export.js");
+      if (args.format === "cast") {
+        const cast = await exportRecordingToCast(args.path, args.out, {
+          includeInputMarkers: !args.noInputMarkers,
+          includeInputText: args.includeInputText === true,
+        });
+        return { format: "cast", ...cast };
+      }
+      const frames = await exportRecordingFrames(args.path, args.out, {
+        ...(args.everyMs === undefined ? {} : { everyMs: args.everyMs }),
+        atMarkers: args.atMarkers === true,
+        ...(args.maxFrames === undefined ? {} : { maxFrames: args.maxFrames }),
+      });
+      return { format: "frames", ...frames };
+    }
     case "perf": {
       const args = result.data as Params<"perf">;
       return manager.perf({
@@ -134,6 +157,12 @@ async function runSessionMethod(
   switch (method) {
     case "metrics":
       return manager.metrics((data as Params<"metrics">).id);
+    case "clipboard":
+      return manager.clipboard((data as Params<"clipboard">).id, (data as Params<"clipboard">).selection);
+    case "mark": {
+      const args = data as Params<"mark">;
+      return { atMs: await manager.mark(args.id, args.name, args.label, args.data) };
+    }
     case "find": {
       const args = data as Params<"find">;
       return manager.find(args.id, args.text, args.region, { signal }, args.options as MatchOptions | undefined);
@@ -169,8 +198,18 @@ async function runSessionMethod(
         args.id,
         args.intervalMs,
         { signal },
+        // 所有 frame 事件统一走 compact 投影，events 模式下 includeFrames 也不例外。
         (event, data) => emit(event, event === "frame" ? presentObservation(data as Observation, false) : data),
-        args.timeoutMs
+        args.timeoutMs,
+        {
+          mode: args.mode ?? "compact",
+          ...(args.includeOutput === undefined ? {} : { includeOutput: args.includeOutput }),
+          ...(args.includeInput === undefined ? {} : { includeInput: args.includeInput }),
+          ...(args.includeResize === undefined ? {} : { includeResize: args.includeResize }),
+          ...(args.includeMarkers === undefined ? {} : { includeMarkers: args.includeMarkers }),
+          ...(args.includeFrames === undefined ? {} : { includeFrames: args.includeFrames }),
+          ...(args.includeInputText === undefined ? {} : { includeInputText: args.includeInputText }),
+        }
       );
     }
     case "input": {
