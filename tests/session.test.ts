@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type { IPty } from "node-pty";
-import { ManagedSession, MAX_FRAME_HISTORY, type SessionEvent } from "../src/session/session.js";
+import { ManagedSession, MAX_FRAME_HISTORY, type SessionEvent, type WatchEventName } from "../src/session/session.js";
 import { SessionManager } from "../src/session/manager.js";
 import { ProtocolReplyGuard } from "../src/session/protocol-replies.js";
 import { createBrowserEngine } from "../src/engine/browser-engine.js";
@@ -267,7 +267,7 @@ test("watch 遇到 FRAME_PENDING 后重新观察而不依赖下一次输出通�
     if (observations === 1) throw new TuiLensError("FRAME_PENDING", "同步帧未提交");
     return observe(...args);
   };
-  const eventNames: ("frame" | "exit")[] = [];
+  const eventNames: WatchEventName[] = [];
   try {
     const result = await f.session.watch(50, {}, (event) => eventNames.push(event), 120);
     assert.equal(result.timedOut, true);

@@ -6,6 +6,8 @@ import { setTimeout as sleep } from "node:timers/promises";
 import test from "node:test";
 import { replayRecording } from "../src/recording/replay.js";
 import { RecordingWriter } from "../src/recording/writer.js";
+import { exportRecordingFrames, exportRecordingToCast } from "../src/recording/export.js";
+import { DEFAULT_TERMINAL_THEME } from "../src/engine/theme.js";
 import type { EngineFactory, TerminalEngine, TerminalSnapshot } from "../src/core/types.js";
 import { resolveTerminalProfile } from "../src/profiles/index.js";
 
@@ -527,6 +529,183 @@ test("默认 screenshot 保持兼容：仍使用注入引擎并产出 PNG 与同
     assert.equal(result.stoppedAtMs, 2);
     assert.equal(result.totalEvents, 2);
     assert.equal(result.totalDurationMs, 2);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("录制头自动写入 startedAt，marker 有界校验并可回放", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-record-marker-"));
+  try {
+    const writer = await RecordingWriter.create(directory, "marker", header);
+    await writer.append({ type: "output", data: "before" });
+    await writer.append({ type: "marker", name: "login", label: "用户登录", data: { user: "dev" } });
+    await writer.append({ type: "marker", name: "step-2" });
+    await writer.close();
+    const lines = (await readFile(writer.path, "utf8")).trim().split("\n");
+    const head = JSON.parse(lines[0]!) as { startedAt?: string; version: number };
+    assert.equal(head.version, 2);
+    assert.match(head.startedAt ?? "", /^\d{4}-\d{2}-\d{2}T/u);
+    const markerLine = JSON.parse(lines[2]!) as { type: string; name: string; label?: string; data?: unknown };
+    assert.equal(markerLine.type, "marker");
+    assert.equal(markerLine.name, "login");
+    assert.equal(markerLine.label, "用户登录");
+    assert.deepEqual(markerLine.data, { user: "dev" });
+    // 回放接受 marker 且不执行它。
+    const memory = fake();
+    const result = await replayRecording(writer.path, {
+      artifactDir: directory,
+      engineFactory: async () => memory.engine,
+    });
+    assert.equal(result.totalEvents, 4);
+    assert.deepEqual(memory.calls.write, ["before"]);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+  const rejects = await mkdtemp(join(tmpdir(), "tuilens-record-marker-limit-"));
+  try {
+    const writer = await RecordingWriter.create(rejects, "limit", header);
+    await assert.rejects(writer.append({ type: "marker", name: "" }), { code: "INVALID_ARGUMENT" });
+    await assert.rejects(writer.append({ type: "marker", name: "x".repeat(129) }), { code: "INVALID_ARGUMENT" });
+    await assert.rejects(writer.append({ type: "marker", name: "ok", label: "x".repeat(257) }), {
+      code: "INVALID_ARGUMENT",
+    });
+    await assert.rejects(writer.append({ type: "marker", name: "ok", data: { payload: "x".repeat(5000) } }), {
+      code: "INVALID_ARGUMENT",
+    });
+    await writer.close();
+  } finally {
+    await rm(rejects, { recursive: true, force: true });
+  }
+});
+
+test("旧版 version:2 录制无 startedAt 与 marker 时仍可回放", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-record-legacy-"));
+  try {
+    const path = await recording(directory, [
+      { type: "output", data: "legacy", atMs: 1 },
+      { type: "end", truncated: false, atMs: 2 },
+    ]);
+    const memory = fake();
+    const result = await replayRecording(path, {
+      artifactDir: directory,
+      engineFactory: async () => memory.engine,
+    });
+    assert.deepEqual(memory.calls.write, ["legacy"]);
+    assert.equal(result.totalEvents, 2);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test(".cast 导出使用共享 16 色 theme，默认脱敏 text/paste，显式开启后输出预览", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-record-cast-"));
+  try {
+    const source = await recording(directory, [
+      { type: "output", data: "\u001b[31mhello\u001b[0m", atMs: 500 },
+      { type: "resize", cols: 120, rows: 40, atMs: 1000 },
+      { type: "input", action: { type: "text", text: "secret-token" }, atMs: 1500 },
+      { type: "input", action: { type: "paste", text: "pasted-password" }, atMs: 1600 },
+      { type: "input", action: { type: "key", key: "Enter" }, atMs: 1700 },
+      { type: "input", action: { type: "click", x: 42, y: 18 }, atMs: 1800 },
+      { type: "marker", name: "step-2", label: "保存配置", atMs: 2000 },
+      { type: "end", truncated: false, atMs: 2500 },
+    ]);
+    const castPath = join(directory, "session.cast");
+    const result = await exportRecordingToCast(source, castPath);
+    assert.equal(result.markers, 1);
+    assert.equal(result.redacted, 2);
+    const lines = (await readFile(castPath, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    const head = lines[0] as {
+      version: number;
+      width: number;
+      height: number;
+      timestamp?: number;
+      theme: { fg: string; bg: string; palette: string };
+    };
+    assert.equal(head.version, 2);
+    assert.equal(head.width, 10);
+    assert.equal(head.height, 2);
+    assert.equal(head.theme.fg, DEFAULT_TERMINAL_THEME.foreground);
+    assert.equal(head.theme.bg, DEFAULT_TERMINAL_THEME.background);
+    assert.equal(head.theme.palette.split(":").length, 16);
+    assert.equal(head.theme.palette, DEFAULT_TERMINAL_THEME.palette.join(":"));
+    assert.equal(lines[1]?.[0], 0.5);
+    assert.equal(lines[1]?.[1], "o");
+    assert.equal(lines[2]?.[1], "r");
+    assert.equal(lines[2]?.[2], "120x40");
+    // 默认脱敏：text/paste 只输出长度。
+    const markerTexts = lines
+      .filter((line) => line[1] === "m")
+      .map((line) => line[2])
+      .join("\n");
+    assert.match(markerTexts, /text \(12 chars\)/u);
+    assert.match(markerTexts, /paste \(15 chars\)/u);
+    assert.doesNotMatch(markerTexts, /secret-token|pasted-password/u);
+    assert.match(markerTexts, /key Enter/u);
+    assert.match(markerTexts, /click \(42,18\)/u);
+    assert.match(markerTexts, /保存配置/u);
+    assert.equal(head.timestamp, undefined);
+    // 显式开启后输出受控预览。
+    const explicitPath = join(directory, "session-text.cast");
+    await exportRecordingToCast(source, explicitPath, { includeInputText: true });
+    const explicit = await readFile(explicitPath, "utf8");
+    assert.match(explicit, /secret-token/u);
+    assert.match(explicit, /pasted-password/u);
+    // --no-input-markers 不映射输入。
+    const noInputPath = join(directory, "session-noinput.cast");
+    const noInput = await exportRecordingToCast(source, noInputPath, { includeInputMarkers: false });
+    assert.equal(noInput.markers, 1);
+    assert.doesNotMatch(await readFile(noInputPath, "utf8"), /secret-token|\(12 chars\)/u);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("--format frames 按固定间隔与 marker 导出 PNG 并受 maxFrames 限制", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-record-frames-"));
+  try {
+    const source = await recording(directory, [
+      { type: "output", data: "frame-1", atMs: 0 },
+      { type: "marker", name: "first", atMs: 250 },
+      { type: "output", data: "frame-2", atMs: 500 },
+      { type: "marker", name: "second", label: "第二个", atMs: 750 },
+      { type: "end", truncated: false, atMs: 1000 },
+    ]);
+    const outputDir = join(directory, "frames-every");
+    const result = await exportRecordingFrames(source, outputDir, { everyMs: 200, maxFrames: 3 });
+    assert.equal(result.frames.length, 3);
+    assert.equal(result.truncated, true);
+    assert.deepEqual(
+      result.frames.map((frame) => frame.atMs),
+      [0, 200, 400]
+    );
+    const files = await readdir(outputDir);
+    assert.ok(files.includes("frames.json"));
+    assert.ok(files.includes("frame-0001.png"));
+    assert.ok(files.includes("frame-0003.png"));
+    const manifest = JSON.parse(await readFile(join(outputDir, "frames.json"), "utf8")) as {
+      frames: { index: number; atMs: number; file: string }[];
+      truncated: boolean;
+    };
+    assert.equal(manifest.truncated, true);
+    assert.equal(manifest.frames.length, 3);
+    // marker 时间点截帧。
+    const markerDir = join(directory, "frames-markers");
+    const markers = await exportRecordingFrames(source, markerDir, { atMarkers: true });
+    assert.deepEqual(
+      markers.frames.map((frame) => frame.marker),
+      ["first", "第二个"]
+    );
+    assert.equal(markers.truncated, false);
+    // 参数校验。
+    await assert.rejects(exportRecordingFrames(source, join(directory, "none"), {}), { code: "INVALID_ARGUMENT" });
+    await assert.rejects(exportRecordingFrames(source, join(directory, "small"), { everyMs: 99 }), {
+      code: "INVALID_ARGUMENT",
+    });
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

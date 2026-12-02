@@ -144,6 +144,9 @@ async function runScenarioSingle(
     let baselineFrameId = await initialFrameId(manager, id);
     for (const [index, step] of spec.steps.entries()) {
       const started = performance.now();
+      if (launched.recordingPath) {
+        await manager.mark(id, `step:${index + 1}:start`, `${step.type}${step.name ? ` ${step.name}` : ""}`);
+      }
       const record: ScenarioResult["steps"][number] = {
         index,
         type: step.type,
@@ -192,7 +195,10 @@ async function runScenarioSingle(
               id,
               step.text,
               step.region,
-              step.options as ClickTextOptions | undefined,
+              {
+                ...(step.options as ClickTextOptions | undefined),
+                ...(spec.evidenceOnFailure ? { evidence: { before: true, annotateTarget: true } } : {}),
+              },
               signal ? { signal } : {}
             );
             break;
@@ -211,8 +217,16 @@ async function runScenarioSingle(
         // 否则基线会停留在已被淘汰的旧帧上，后续步骤永久丢失 Diff。
         // 优先用 diff 的 targetFrameId（与 observe 严格同一帧），其次步骤自身帧。
         baselineFrameId = captured?.frameId ?? stepFrameId ?? baselineFrameId;
+        if (launched.recordingPath) {
+          await manager.mark(id, `step:${index + 1}:pass`, `${step.type}${step.name ? ` ${step.name}` : ""}`);
+        }
       } catch (error) {
         record.error = errorRecord(error);
+        if (launched.recordingPath) {
+          await manager
+            .mark(id, `step:${index + 1}:fail`, `${step.type}${step.name ? ` ${step.name}` : ""}`)
+            .catch(() => undefined);
+        }
         throw error;
       } finally {
         record.elapsedMs = performance.now() - started;

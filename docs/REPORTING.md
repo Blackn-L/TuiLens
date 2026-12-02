@@ -84,8 +84,9 @@ keeps its images.
 - **Performance:** p50/p95/p99 and stability cards, startup time, process-tree peak RSS, SVG latency
   bars, an RSS timeline, baseline regression rows and matrix profile tabs.
 - **Recording:** header renderer/grid/profile, resize and exit events, truncation warning, event
-  inventory and a draggable offline timeline. ANSI is stripped in the browser; recorded input is
-  never executed.
+  inventory and a draggable offline timeline. When the recording carries `startedAt` it is shown in the
+  header card. Marker events render as a clickable anchor list above the timeline; clicking one moves the
+  slider to that `atMs`. ANSI is stripped in the browser; recorded input is never executed.
 
 ![Performance evidence report showing timing and memory measurements](assets/evidence-report.png)
 

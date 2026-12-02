@@ -81,29 +81,17 @@ export interface RuntimeOptions {
   graphics: Required<TerminalGraphicsCapabilities>;
   replies?: TerminalReplies;
   keyboard?: TerminalKeyboardCapabilities;
+  /**
+   * 默认调色板；由 Node 侧从共享 `DEFAULT_TERMINAL_THEME` 透传。
+   * 本函数被整体序列化注入浏览器，不能直接 import 外部模块变量。
+   */
+  theme: { foreground: string; background: string; palette: readonly string[] };
 }
 
 /** 此函数整体传入浏览器执行，不能引用外部运行时变量或 Node.js API。 */
 export async function initializeBrowserRuntime(options: RuntimeOptions): Promise<VisualRendererKind> {
   const host = window as unknown as RuntimeWindow;
-  const basePalette = [
-    "#000000",
-    "#cd0000",
-    "#00cd00",
-    "#cdcd00",
-    "#0000ee",
-    "#cd00cd",
-    "#00cdcd",
-    "#e5e5e5",
-    "#7f7f7f",
-    "#ff0000",
-    "#00ff00",
-    "#ffff00",
-    "#5c5cff",
-    "#ff00ff",
-    "#00ffff",
-    "#ffffff",
-  ];
+  const basePalette = options.theme.palette;
   const palette = [...basePalette];
   const levels = [0, 95, 135, 175, 215, 255];
   const hex = (value: number): string => value.toString(16).padStart(2, "0");
@@ -119,8 +107,8 @@ export async function initializeBrowserRuntime(options: RuntimeOptions): Promise
     palette.push(`#${component}${component}${component}`);
   }
   const defaultPalette = [...palette];
-  let foreground = "#d4d4d4";
-  let background = "#101114";
+  let foreground = options.theme.foreground;
+  let background = options.theme.background;
   const terminal = new host.Terminal({
     cols: options.cols,
     rows: options.rows,
@@ -361,13 +349,13 @@ export async function initializeBrowserRuntime(options: RuntimeOptions): Promise
   );
   listeners.push(
     terminal.parser.registerOscHandler(110, () => {
-      foreground = "#d4d4d4";
+      foreground = options.theme.foreground;
       return false;
     })
   );
   listeners.push(
     terminal.parser.registerOscHandler(111, () => {
-      background = "#101114";
+      background = options.theme.background;
       return false;
     })
   );

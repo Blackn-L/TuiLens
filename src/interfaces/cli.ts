@@ -54,6 +54,12 @@ doctor                               diagnose runtime, browser, PTY, storage and
 probe [--font-file <path>] [--font-family <css>] [--strict-font]
                                      render fixed glyph samples and report font/grid fingerprints
 watch <id> [--interval 250] [--timeout 0] [--control]  daemon-pushed JSONL screen stream; --control forwards terminal input
+watch <id> --mode events [--no-output] [--no-input] [--include-input-text]
+                                      stream raw ANSI output, redacted input, resize, marker and exit events
+mark <id> <name> [--label <text>] [--data <JSON>]  add a bounded marker to an active recording
+export <recording> --format cast|frames --out <path> [--every-ms <ms>] [--at-markers]
+                                      [--no-input-markers] [--include-input-text]
+                                      export asciicast v2 (.cast) or a bounded PNG frame sequence
 scenario --file <JSON> [--html <path>] [--junit <path>]
                                      run a declarative scenario, retain failure evidence and release the session
                                      the spec may include profiles:[...] to run a terminal matrix
@@ -120,6 +126,12 @@ doctor                               诊断运行时、浏览器、PTY、存储�
 probe [--font-file <路径>] [--font-family <CSS>] [--strict-font]
                                      渲染固定字形样本并报告字体/网格指纹
 watch <id> [--interval 250] [--timeout 0] [--control]  服务端推送的 JSONL 实时画面流；--control 转发终端输入
+watch <id> --mode events [--no-output] [--no-input] [--include-input-text]
+                                      推送原始 ANSI 输出、脱敏输入、resize、marker 与 exit 事件
+mark <id> <名称> [--label <文本>] [--data <JSON>]  向正在进行的录制写入有界业务标记
+export <录制文件> --format cast|frames --out <路径> [--every-ms <毫秒>] [--at-markers]
+                                      [--no-input-markers] [--include-input-text]
+                                      导出 asciicast v2（.cast）或有上限的 PNG 序列帧
 scenario --file <JSON> [--html <路径>] [--junit <路径>]
                                      执行声明式场景，失败留证并释放会话
                                     规格可含 profiles:[...]，按终端 profile 运行矩阵
@@ -281,10 +293,34 @@ async function main(): Promise<void> {
       junit: { type: "string" },
       "allow-env-mismatch": { type: "boolean" },
       html: { type: "string" },
+      mode: { type: "string" },
+      "no-output": { type: "boolean" },
+      "no-input": { type: "boolean" },
+      "include-input-text": { type: "boolean" },
+      label: { type: "string" },
+      data: { type: "string" },
+      format: { type: "string" },
+      out: { type: "string" },
+      "every-ms": { type: "string" },
+      "at-markers": { type: "boolean" },
+      "no-input-markers": { type: "boolean" },
     },
   });
+  if (command === "export") {
+    await runExport(positionals[0], values);
+    return;
+  }
   if (command === "watch") {
-    await runWatch(positionals[0], values.interval, values.timeout, values.control ?? false);
+    await runWatch(
+      positionals[0],
+      values.interval,
+      values.timeout,
+      values.control ?? false,
+      values.mode,
+      values["no-output"] ?? false,
+      values["no-input"] ?? false,
+      values["include-input-text"] ?? false
+    );
     return;
   }
   let method = command;
@@ -526,6 +562,33 @@ async function main(): Promise<void> {
       case "close":
         params = { id };
         break;
+      case "mark": {
+        method = "mark";
+        let data: Record<string, unknown> | undefined;
+        if (values.data !== undefined) {
+          try {
+            const parsed: unknown = JSON.parse(values.data);
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+              throw new Error("not an object");
+            }
+            data = parsed as Record<string, unknown>;
+          } catch {
+            throw new TuiLensError(
+              "INVALID_ARGUMENT",
+              "--data 必须是 JSON 对象",
+              undefined,
+              "--data must be a JSON object."
+            );
+          }
+        }
+        params = {
+          id,
+          name: first,
+          ...(values.label === undefined ? {} : { label: values.label }),
+          ...(data ? { data } : {}),
+        };
+        break;
+      }
       case "wait": {
         const conditions: unknown[] = [];
         if (values.text)
@@ -770,7 +833,11 @@ async function runWatch(
   id: string | undefined,
   intervalValue: string | undefined,
   timeoutValue: string | undefined,
-  control: boolean
+  control: boolean,
+  modeValue?: string,
+  noOutput = false,
+  noInput = false,
+  includeInputText = false
 ): Promise<void> {
   if (!id) {
     throw new TuiLensError("INVALID_ARGUMENT", "watch 需要会话 ID", undefined, "watch requires a session ID.");
@@ -799,6 +866,15 @@ async function runWatch(
       "watch --control 需要交互式 TTY",
       undefined,
       "watch --control requires an interactive TTY."
+    );
+  }
+  const mode = modeValue ?? "compact";
+  if (mode !== "compact" && mode !== "events") {
+    throw new TuiLensError(
+      "INVALID_ARGUMENT",
+      "--mode 必须是 compact 或 events",
+      undefined,
+      "--mode must be compact or events."
     );
   }
   const abort = new AbortController();
@@ -846,10 +922,33 @@ async function runWatch(
         id,
         intervalMs: interval,
         ...(timeout > 0 ? { timeoutMs: timeout } : {}),
+        ...(mode === "compact" ? {} : { mode }),
+        ...(noOutput ? { includeOutput: false } : {}),
+        ...(noInput ? { includeInput: false } : {}),
+        ...(includeInputText ? { includeInputText: true } : {}),
       },
       {
         signal: abort.signal,
         onEvent: (event, data) => {
+          if (mode === "events") {
+            if (
+              event === "exit" &&
+              data &&
+              typeof data === "object" &&
+              "type" in data &&
+              ["output", "input", "resize", "marker", "dropped"].includes((data as { type: string }).type)
+            ) {
+              const record = data as Record<string, unknown> & { type: string };
+              process.stdout.write(JSON.stringify({ ok: true, data: { ...record, event: record.type } }) + "\n");
+              return;
+            }
+            if (event === "exit") {
+              process.stdout.write(JSON.stringify({ ok: true, data: { event: "exit", session: data } }) + "\n");
+            } else if (event === "frame") {
+              process.stdout.write(JSON.stringify({ ok: true, data: { event: "frame", observation: data } }) + "\n");
+            }
+            return;
+          }
           if (event !== "frame") return;
           const observation = data as {
             snapshot: { frameId: number };
@@ -874,6 +973,78 @@ async function runWatch(
     detachInput?.();
     await forwarding;
   }
+}
+
+async function runExport(
+  recording: string | undefined,
+  values: Record<string, string | boolean | string[] | undefined>
+): Promise<void> {
+  if (!recording) {
+    throw new TuiLensError(
+      "INVALID_ARGUMENT",
+      "export 需要录制文件路径",
+      undefined,
+      "export requires a recording path."
+    );
+  }
+  const format = values.format;
+  if (format !== "cast" && format !== "frames") {
+    throw new TuiLensError(
+      "INVALID_ARGUMENT",
+      "--format 必须是 cast 或 frames",
+      undefined,
+      "--format must be cast or frames."
+    );
+  }
+  const out = values.out;
+  if (typeof out !== "string") {
+    throw new TuiLensError("INVALID_ARGUMENT", "export 需要 --out <path>", undefined, "export requires --out <path>.");
+  }
+  const { exportRecordingFrames, exportRecordingToCast } = await import("../recording/export.js");
+  if (format === "cast") {
+    const result = await exportRecordingToCast(recording, out, {
+      includeInputMarkers: values["no-input-markers"] !== true,
+      includeInputText: values["include-input-text"] === true,
+    });
+    process.stdout.write(
+      JSON.stringify({
+        ok: true,
+        data: {
+          format: "cast",
+          path: result.path,
+          events: result.events,
+          markers: result.markers,
+          redacted: result.redacted,
+        },
+      }) + "\n"
+    );
+    return;
+  }
+  const everyMs = values["every-ms"] === undefined ? undefined : Number(values["every-ms"]);
+  if (everyMs !== undefined && (!Number.isInteger(everyMs) || everyMs < 100)) {
+    throw new TuiLensError(
+      "INVALID_ARGUMENT",
+      "--every-ms 必须是不小于 100 的整数",
+      undefined,
+      "--every-ms must be an integer of at least 100."
+    );
+  }
+  const result = await exportRecordingFrames(recording, out, {
+    ...(everyMs === undefined ? {} : { everyMs }),
+    atMarkers: values["at-markers"] === true,
+  });
+  process.stdout.write(
+    JSON.stringify({
+      ok: true,
+      data: {
+        format: "frames",
+        outputDir: result.outputDir,
+        manifestPath: result.manifestPath,
+        frames: result.frames.length,
+        truncated: result.truncated,
+      },
+    }) + "\n"
+  );
 }
 
 function parseRegion(value: string) {

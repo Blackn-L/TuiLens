@@ -246,6 +246,7 @@ test("JSON CLI 跨进程会话与 MCP 共享核心，断开回收拥有的会话
       "terminal_close",
       "terminal_compare",
       "terminal_replay",
+      "terminal_mark",
       "terminal_scenario",
       "terminal_perf",
     ];

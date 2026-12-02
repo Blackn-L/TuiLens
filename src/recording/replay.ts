@@ -42,12 +42,22 @@ const header = z
     rows,
     renderer: z.enum(["headless", "dom", "webgl"]),
     profile: recordingProfile.optional(),
+    startedAt: z.string().max(64).optional(),
   })
   .strict();
 const event = z.discriminatedUnion("type", [
   z.object({ type: z.literal("output"), data: z.string().max(1024 * 1024), atMs: time }).strict(),
   z.object({ type: z.literal("resize"), cols: columns, rows, atMs: time }).strict(),
   z.object({ type: z.literal("input"), action: z.unknown(), atMs: time }).strict(),
+  z
+    .object({
+      type: z.literal("marker"),
+      name: z.string().min(1).max(128),
+      label: z.string().max(256).optional(),
+      data: z.record(z.string(), z.unknown()).optional(),
+      atMs: time,
+    })
+    .strict(),
   z.object({ type: z.literal("exit"), code: z.number().int(), atMs: time }).strict(),
   z.object({ type: z.literal("end"), truncated: z.boolean(), atMs: time }).strict(),
 ]);

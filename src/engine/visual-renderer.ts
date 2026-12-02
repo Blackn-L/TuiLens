@@ -18,6 +18,7 @@ import type {
 } from "../core/types.js";
 import { BrowserHost } from "./browser-host.js";
 import { initializeBrowserRuntime } from "./browser-runtime.js";
+import { DEFAULT_TERMINAL_THEME } from "./theme.js";
 import { unpackGrid } from "./snapshot-codec.js";
 import { Osc1337Normalizer } from "./osc1337.js";
 import { installKittyRuntime } from "./kitty-runtime.js";
@@ -269,6 +270,7 @@ async function createEngine(options: BrowserEngineOptions, shared?: BrowserHost)
       ...(options.profile && profile.capabilities.keyboard?.kitty !== undefined
         ? { keyboard: profile.capabilities.keyboard }
         : {}),
+      theme: DEFAULT_TERMINAL_THEME,
     });
     actualRenderer = initializedRenderer === "webgl" ? "webgl" : "dom";
     await resizeViewport();

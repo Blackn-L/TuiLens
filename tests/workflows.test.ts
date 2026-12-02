@@ -7,6 +7,7 @@ import test from "node:test";
 import { SessionManager } from "../src/session/manager.js";
 import { RecordingWriter } from "../src/recording/writer.js";
 import { replayRecording } from "../src/recording/replay.js";
+import { isScenarioMatrixResult } from "../src/reporting/bundle.js";
 
 const fixture = fileURLToPath(new URL("./fixtures/sample-tui.js", import.meta.url));
 test("真实终端：区域截图、比较、精确定位、过期保护、输入与离线回放", { timeout: 60000 }, async () => {
@@ -197,4 +198,50 @@ test("发布冒烟使用真实 Chromium 路径而不是伪造浏览器", async (
   const smoke = await readFile("scripts/clean-install-smoke.mjs", "utf8");
   assert.match(workflow, /package-smoke:[\s\S]*npx playwright-core install --with-deps chromium/u);
   assert.doesNotMatch(smoke, /TUILENS_BROWSER_PATH/u);
+});
+
+test("inputAndWait evidence 与 scenario evidenceOnFailure 保留前后截图", { timeout: 90000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-evidence-"));
+  const manager = new SessionManager({ artifactDir: directory });
+  try {
+    const session = await manager.launch({
+      command: process.execPath,
+      args: [fixture],
+      cols: 40,
+      rows: 10,
+    });
+    await manager.wait(session.id, { conditions: [{ kind: "text", text: "READY" }] });
+    const before = await manager.inputAndWait(session.id, { type: "text", text: "g" }, undefined, {
+      conditions: [{ kind: "text", text: "UPDATED" }],
+      evidence: { before: true, after: true },
+    });
+    assert.ok(before.evidence?.beforeScreenshot, "beforeScreenshot missing");
+    assert.ok(before.evidence?.afterScreenshot, "afterScreenshot missing");
+    assert.ok(before.evidence.beforeScreenshot.path.endsWith(".png"));
+    assert.ok(before.evidence.afterScreenshot.path.endsWith(".png"));
+    await manager.close(session.id);
+
+    const report = await manager.scenario({
+      version: 1,
+      evidenceOnFailure: true,
+      launch: { command: process.execPath, args: [fixture], cols: 40, rows: 10, recording: {} },
+      steps: [
+        { type: "wait", conditions: [{ kind: "text", text: "READY" }] },
+        { type: "clickText", text: "Run", options: { nth: 1 } },
+        { type: "wait", conditions: [{ kind: "text", text: "NEVER_APPEARS" }], timeoutMs: 2000 },
+      ],
+    });
+    assert.equal(report.pass, false);
+    assert.equal(isScenarioMatrixResult(report), false);
+    if (isScenarioMatrixResult(report)) throw new Error("unexpected matrix");
+    const single = report;
+    // clickText 步骤因 evidenceOnFailure 产生了 annotated 截图。
+    const clickStep = single.steps.find((step) => step.type === "clickText");
+    assert.ok(clickStep);
+    // 失败步骤有 failureScreenshot；录制里包含自动 marker。
+    assert.ok(single.failureScreenshot);
+  } finally {
+    await manager.closeAll();
+    await rm(directory, { recursive: true, force: true, maxRetries: 5 });
+  }
 });

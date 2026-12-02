@@ -19,6 +19,7 @@ import type {
 } from "../core/types.js";
 import { TuiLensError } from "../core/errors.js";
 import { defaultTerminalProfile } from "../profiles/index.js";
+import { DEFAULT_TERMINAL_THEME } from "./theme.js";
 
 const require = createRequire(import.meta.url);
 const { Terminal: XtermTerminal } = require("@xterm/headless") as typeof import("@xterm/headless");
@@ -47,24 +48,7 @@ export const MAX_CLIPBOARD_BYTES = 256 * 1024;
 const MAX_CLIPBOARD_SELECTIONS = 8;
 const MAX_CLIPBOARD_SELECTION_CHARS = 8;
 
-const BASE_PALETTE = [
-  "#000000",
-  "#cd0000",
-  "#00cd00",
-  "#cdcd00",
-  "#0000ee",
-  "#cd00cd",
-  "#00cdcd",
-  "#e5e5e5",
-  "#7f7f7f",
-  "#ff0000",
-  "#00ff00",
-  "#ffff00",
-  "#5c5cff",
-  "#ff00ff",
-  "#00ffff",
-  "#ffffff",
-] as const;
+const BASE_PALETTE = DEFAULT_TERMINAL_THEME.palette;
 
 function buildPalette(): string[] {
   const palette: string[] = [...BASE_PALETTE];
@@ -223,8 +207,8 @@ export class HeadlessTerminalCore {
   private readonly terminal: InstanceType<typeof XtermTerminal>;
   private readonly profile: ResolvedTerminalProfile;
   private readonly palette = buildPalette();
-  private foreground = "#d4d4d4";
-  private background = "#101114";
+  private foreground: string = DEFAULT_TERMINAL_THEME.foreground;
+  private background: string = DEFAULT_TERMINAL_THEME.background;
   private readonly replay: VisualReplayBuffer;
   private readonly listeners: { dispose(): void }[] = [];
   private cursorVisible = true;
@@ -270,22 +254,22 @@ export class HeadlessTerminalCore {
       theme: {
         foreground: this.foreground,
         background: this.background,
-        black: BASE_PALETTE[0],
-        red: BASE_PALETTE[1],
-        green: BASE_PALETTE[2],
-        yellow: BASE_PALETTE[3],
-        blue: BASE_PALETTE[4],
-        magenta: BASE_PALETTE[5],
-        cyan: BASE_PALETTE[6],
-        white: BASE_PALETTE[7],
-        brightBlack: BASE_PALETTE[8],
-        brightRed: BASE_PALETTE[9],
-        brightGreen: BASE_PALETTE[10],
-        brightYellow: BASE_PALETTE[11],
-        brightBlue: BASE_PALETTE[12],
-        brightMagenta: BASE_PALETTE[13],
-        brightCyan: BASE_PALETTE[14],
-        brightWhite: BASE_PALETTE[15],
+        black: BASE_PALETTE[0]!,
+        red: BASE_PALETTE[1]!,
+        green: BASE_PALETTE[2]!,
+        yellow: BASE_PALETTE[3]!,
+        blue: BASE_PALETTE[4]!,
+        magenta: BASE_PALETTE[5]!,
+        cyan: BASE_PALETTE[6]!,
+        white: BASE_PALETTE[7]!,
+        brightBlack: BASE_PALETTE[8]!,
+        brightRed: BASE_PALETTE[9]!,
+        brightGreen: BASE_PALETTE[10]!,
+        brightYellow: BASE_PALETTE[11]!,
+        brightBlue: BASE_PALETTE[12]!,
+        brightMagenta: BASE_PALETTE[13]!,
+        brightCyan: BASE_PALETTE[14]!,
+        brightWhite: BASE_PALETTE[15]!,
       },
     });
     this.terminal.loadAddon(new UnicodeGraphemesAddon());
@@ -427,13 +411,13 @@ export class HeadlessTerminalCore {
     );
     this.listeners.push(
       this.terminal.parser.registerOscHandler(110, () => {
-        this.foreground = "#d4d4d4";
+        this.foreground = DEFAULT_TERMINAL_THEME.foreground;
         return false;
       })
     );
     this.listeners.push(
       this.terminal.parser.registerOscHandler(111, () => {
-        this.background = "#101114";
+        this.background = DEFAULT_TERMINAL_THEME.background;
         return false;
       })
     );

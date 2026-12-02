@@ -2,7 +2,23 @@
 
 ## Unreleased
 
-Nothing yet.
+### Added
+
+- Recording headers now carry `startedAt` (ISO-8601 UTC). `mark()` / `tuilens mark` /
+  `terminal_mark` write bounded business markers (`name` 1–128, `label` ≤256, `data` ≤4 KiB) and are a
+  safe no-op when recording is off. Scenarios auto-write `step:<n>:start|pass|fail` markers.
+- `tuilens export --format cast|frames` exports asciicast v2 or a bounded PNG frame sequence. `.cast`
+  uses the shared 16-color `DEFAULT_TERMINAL_THEME`, redacts `text`/`paste` input by default and exposes
+  `--include-input-text` for a stripped 80-character preview. Frames replay once in order and cap at 300.
+- Offline recording reports show `startedAt` and render markers as clickable timeline anchors while
+  keeping the zero-external-request CSP.
+- `watch` gains `mode: "events"` with raw ANSI `output`, redacted `input`, `resize`, `marker`, `dropped`
+  and `exit` events. Each subscriber has an independent bounded queue (256 events or 2 MiB) and the PTY
+  never waits for a consumer. Default `compact` mode is unchanged.
+- `clickText` returns `target: { text, region, hitbox, point }`. `clickText` and `inputAndWait` accept
+  opt-in `evidence: { before, after, annotateTarget }` producing before/after screenshots and a
+  target-box annotation; the default path still takes no screenshot and does not start Chromium.
+- `ScenarioSpec.evidenceOnFailure` retains interaction evidence on failure.
 
 ## 0.7.0
 

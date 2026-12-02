@@ -767,6 +767,45 @@ test("recording HTML 报告解析 header、resize、exit 与 truncated", { timeo
   }
 });
 
+test("recording HTML 报告展示 startedAt 与可跳转的 marker 锚点并转义 XSS", { timeout: 30000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-html-recording-marker-"));
+  try {
+    const path = join(directory, "markers.recording.jsonl");
+    const lines = [
+      {
+        type: "header",
+        version: 2,
+        cols: 80,
+        rows: 24,
+        renderer: "headless",
+        startedAt: "2026-01-02T03:04:05.000Z",
+      },
+      { type: "output", data: "READY", atMs: 10 },
+      {
+        type: "marker",
+        name: "step-1",
+        label: '<script>alert("x")</script>',
+        atMs: 100,
+      },
+      { type: "marker", name: "step-2", label: "保存配置", atMs: 200 },
+      { type: "end", truncated: false, atMs: 300 },
+    ];
+    await writeFile(path, `${lines.map((line) => JSON.stringify(line)).join("\n")}\n`);
+    const report = await renderRecordingHtmlReport(path, { generatedAt: "2026-01-01T00:00:00.000Z" });
+    assert.match(report.html, /2026-01-02T03:04:05\.000Z/u);
+    assert.match(report.html, /id="recording-markers"/u);
+    assert.match(report.html, /class="marker-jump" data-at-ms="100"/u);
+    assert.match(report.html, /data-at-ms="200"/u);
+    assert.match(report.html, /&lt;script&gt;alert\(&quot;x&quot;\)&lt;\/script&gt;/u);
+    assert.doesNotMatch(report.html, /<script>alert/u);
+    // 零外链 CSP 保持不变。
+    assert.match(report.html, /default-src 'none'/u);
+    assert.doesNotMatch(report.html, /<script[^>]+src=/u);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("scenario --html、perf --html 与 report 端到端生成单文件报告", { timeout: 90000 }, async () => {
   const home = await mkdtemp(join(tmpdir(), "tuilens-html-e2e-"));
   const env = { ...process.env, TUILENS_HOME: home, TUILENS_LANG: "en" };

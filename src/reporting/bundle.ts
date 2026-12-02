@@ -104,12 +104,14 @@ export interface RecordingHeaderReport {
   rows: number;
   renderer: string;
   terminalProfile?: string;
+  startedAt?: string;
 }
 
 export type RecordingReportEvent =
   | { type: "output"; atMs: number; data: string }
   | { type: "input"; atMs: number; action: unknown }
   | { type: "resize"; atMs: number; cols: number; rows: number }
+  | { type: "marker"; atMs: number; name: string; label?: string; data?: unknown }
   | { type: "exit"; atMs: number; code: number };
 
 export interface RecordingReport {
@@ -352,6 +354,14 @@ export async function readRecordingReport(path: string): Promise<RecordingReport
       events.push({ type: "input", atMs: parsed.atMs, action: parsed.action });
     } else if (parsed.type === "output") {
       events.push({ type: "output", atMs: parsed.atMs, data: parsed.data });
+    } else if (parsed.type === "marker") {
+      events.push({
+        type: "marker",
+        atMs: parsed.atMs,
+        name: parsed.name,
+        ...(parsed.label === undefined ? {} : { label: parsed.label }),
+        ...(parsed.data === undefined ? {} : { data: parsed.data }),
+      });
     } else if (parsed.type === "resize") {
       events.push({ type: "resize", atMs: parsed.atMs, cols: parsed.cols, rows: parsed.rows });
     } else {
@@ -391,6 +401,7 @@ function parseHeader(line: string): RecordingHeaderReport {
     rows: record.rows,
     renderer: record.renderer,
     ...(typeof profile?.name === "string" ? { terminalProfile: profile.name } : {}),
+    ...(typeof record.startedAt === "string" ? { startedAt: record.startedAt } : {}),
   };
 }
 
@@ -398,6 +409,7 @@ type ParsedRecord =
   | { type: "output"; atMs: number; data: string }
   | { type: "input"; atMs: number; action: unknown }
   | { type: "resize"; atMs: number; cols: number; rows: number }
+  | { type: "marker"; atMs: number; name: string; label?: string; data?: unknown }
   | { type: "exit"; atMs: number; code: number }
   | { type: "end"; atMs: number; truncated: boolean };
 
@@ -412,6 +424,16 @@ function parseRecord(line: string): ParsedRecord {
       return { type: "output", atMs: record.atMs, data: record.data };
     case "input":
       return { type: "input", atMs: record.atMs, action: record.action };
+    case "marker": {
+      if (typeof record.name !== "string" || !record.name) throw invalidRecord();
+      return {
+        type: "marker",
+        atMs: record.atMs,
+        name: record.name,
+        ...(typeof record.label === "string" ? { label: record.label } : {}),
+        ...(record.data === undefined ? {} : { data: record.data }),
+      };
+    }
     case "resize":
       if (!validColumns(record.cols) || !validRows(record.rows)) throw invalidRecord();
       return { type: "resize", atMs: record.atMs, cols: record.cols, rows: record.rows };

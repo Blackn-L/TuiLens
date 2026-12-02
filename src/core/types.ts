@@ -166,6 +166,53 @@ export interface ClickTextOptions extends MatchOptions {
   offset?: { x?: number; y?: number };
   button?: "left" | "middle" | "right";
   modifiers?: Modifiers;
+  /** 严格 opt-in 的视觉证据；默认全部关闭，不触发浏览器渲染。 */
+  evidence?: InteractionEvidenceOptions;
+}
+
+/** 交互前后视觉证据开关；默认全部关闭。 */
+export interface InteractionEvidenceOptions {
+  /** 操作前截图。 */
+  before?: boolean;
+  /** 操作后截图。 */
+  after?: boolean;
+  /** 基于操作前画面绘制目标框与落点十字。 */
+  annotateTarget?: boolean;
+}
+
+/** `clickText` 的点击目标元数据；坐标为 0 起算的字符格。 */
+export interface ClickTextTarget {
+  text: string;
+  /** 文本匹配本身的字符范围。 */
+  region: Region;
+  /** 实际命中区（含 hitbox 扩展），点击前会用它的区域指纹做保护。 */
+  hitbox: Region;
+  /** 最终点击的字符格坐标。 */
+  point: { x: number; y: number };
+}
+
+/** 单张证据截图的元数据。 */
+export interface ScreenshotInfo {
+  path: string;
+  width: number;
+  height: number;
+  frameId: number;
+  region?: Region;
+  cursor?: "hidden" | "shown";
+}
+
+/** clickText / inputAndWait 返回值中可选的视觉证据。 */
+export interface InteractionEvidence {
+  beforeScreenshot?: ScreenshotInfo;
+  afterScreenshot?: ScreenshotInfo;
+  /** 仅 clickText：基于点击前画面叠加目标框与落点十字。 */
+  annotatedScreenshot?: ScreenshotInfo;
+}
+
+/** `clickText` 的返回值；保留全部 `SessionInfo` 字段，并附带目标框。 */
+export interface ClickTextResult extends SessionInfo {
+  target: ClickTextTarget;
+  evidence?: InteractionEvidence;
 }
 
 export interface InputGuard {
@@ -490,7 +537,37 @@ export interface InputWaitOptions {
   timeoutMs?: number;
   /** 服务端进度回调；由 IPC/MCP 适配层设置。 */
   onProgress?: ProgressReporter;
+  /** 严格 opt-in 的视觉证据；`screenshot: true` 等价于 `evidence.after: true`。 */
+  evidence?: InteractionEvidenceOptions;
 }
+
+/** `watch` 的事件流模式；默认 `compact` 保持现有 frame/exit 推送。 */
+export type WatchMode = "compact" | "events";
+
+export interface WatchEventsOptions {
+  /** 默认 compact；events 推送原始输出、输入、resize、marker、exit。 */
+  mode?: WatchMode;
+  /** events 模式默认 true。 */
+  includeOutput?: boolean;
+  /** 默认 true；text/paste 默认脱敏。 */
+  includeInput?: boolean;
+  /** 默认 true。 */
+  includeResize?: boolean;
+  /** 默认 true。 */
+  includeMarkers?: boolean;
+  /** 默认 false；开启后每个变化帧额外推送 frame 事件。 */
+  includeFrames?: boolean;
+  /** 默认 false；显式开启后才在 input 事件中携带 text/paste 明文。 */
+  includeInputText?: boolean;
+}
+
+export type WatchEvent =
+  | { type: "output"; data: string; atMs: number }
+  | { type: "input"; action: InputAction; atMs: number }
+  | { type: "resize"; cols: number; rows: number; atMs: number }
+  | { type: "marker"; name: string; label?: string; data?: Record<string, unknown>; atMs: number }
+  | { type: "dropped"; droppedEvents: number; droppedBytes: number; atMs: number }
+  | { type: "exit"; code: number; atMs: number };
 
 export interface InputAndWaitResult {
   session: SessionInfo;
@@ -498,4 +575,5 @@ export interface InputAndWaitResult {
   cursorBefore: CursorState;
   observation: Observation;
   elapsedMs: number;
+  evidence?: InteractionEvidence;
 }

@@ -78,7 +78,8 @@ tuilens report artifacts/session.recording.jsonl --out recording-report.html
 - **Performance：** p50/p95/p99、stability、启动耗时、进程树峰值 RSS、SVG 延迟柱状图、
   RSS 时间线、基线回归表和矩阵 profile 标签页。
 - **Recording：** header、renderer、网格、profile、resize 与 exit 事件、截断警告、事件清单，
-  以及可拖动的离线时间轴。浏览器端会剥离 ANSI，录制输入永不执行。
+  以及可拖动的离线时间轴。录制含 `startedAt` 时在头部卡片展示。Marker 事件渲染为时间轴上方的
+  可点击锚点列表，点击后把滑块跳到对应 `atMs`。浏览器端会剥离 ANSI，录制输入永不执行。
 
 ![显示耗时和内存测量结果的性能证据报告](../assets/evidence-report.png)
 
