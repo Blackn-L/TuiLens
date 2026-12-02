@@ -46,6 +46,8 @@ import { runPerf, type PerfRunOptions } from "../perf/runner.js";
 import { applyTerminalProfileOverrides, resolveTerminalProfile } from "../profiles/index.js";
 
 const MIN_SCREENSHOT_TIMEOUT_MS = 5_000;
+/** evidence 截图可能触发 Chromium 冷启动；CI 慢机器上需要比普通截图更宽的预算。 */
+const EVIDENCE_SCREENSHOT_TIMEOUT_MS = 15_000;
 const HOST_TERMINAL_ENV = new Set([
   "TERM",
   "COLORTERM",
@@ -688,18 +690,19 @@ export class SessionManager {
     }
     const evidenceOptions = evidenceEnabled(options.evidence) ? options.evidence : undefined;
     const wantsAfter = screenshot || evidenceOptions?.after === true;
-    const started = performance.now();
     let beforeScreenshot: InteractionEvidence["beforeScreenshot"];
     if (evidenceOptions?.before === true) {
       beforeScreenshot = screenshotInfo(
         (
           await session.observe(
             { view: "compact", screenshot: true },
-            { timeoutMs: MIN_SCREENSHOT_TIMEOUT_MS, ...(control?.signal ? { signal: control.signal } : {}) }
+            { timeoutMs: EVIDENCE_SCREENSHOT_TIMEOUT_MS, ...(control?.signal ? { signal: control.signal } : {}) }
           )
         ).screenshot
       );
     }
+    // evidence 采集（可能触发 Chromium 冷启动）不计入 wait 预算，否则 before 截图会耗尽超时。
+    const started = performance.now();
     const accepted = await session.inputWithFrame(action, guard, control);
     const timeout = options.timeoutMs ?? 10_000;
     const remaining = () => Math.max(1, timeout - (performance.now() - started));
@@ -724,7 +727,7 @@ export class SessionManager {
         ? await session.observe(
             { view: "compact", screenshot: true },
             {
-              timeoutMs: Math.max(MIN_SCREENSHOT_TIMEOUT_MS, remaining()),
+              timeoutMs: Math.max(EVIDENCE_SCREENSHOT_TIMEOUT_MS, remaining()),
               ...(control?.signal ? { signal: control.signal } : {}),
             }
           )
@@ -820,7 +823,7 @@ export class SessionManager {
         (
           await session.observe(
             { view: "compact", screenshot: true },
-            { timeoutMs: MIN_SCREENSHOT_TIMEOUT_MS, ...(control?.signal ? { signal: control.signal } : {}) }
+            { timeoutMs: EVIDENCE_SCREENSHOT_TIMEOUT_MS, ...(control?.signal ? { signal: control.signal } : {}) }
           )
         ).screenshot
       );
@@ -843,7 +846,7 @@ export class SessionManager {
         (
           await session.observe(
             { view: "compact", screenshot: true },
-            { timeoutMs: MIN_SCREENSHOT_TIMEOUT_MS, ...(control?.signal ? { signal: control.signal } : {}) }
+            { timeoutMs: EVIDENCE_SCREENSHOT_TIMEOUT_MS, ...(control?.signal ? { signal: control.signal } : {}) }
           )
         ).screenshot
       );

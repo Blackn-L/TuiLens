@@ -21,10 +21,13 @@
 - OSC 8 hyperlink tracking, OSC 52 session virtual clipboard, Kitty `o=z` / `z` layering / source crop /
   relative placement, replay seeking with `--at-ms` / `--at-event` / `--no-screenshot`, per-step text diffs
   in scenario reports, and the `tuilens/testing` harness with `expectLink` / `expectClipboard` (0.7.0).
+- Recording `startedAt` and bounded business markers, asciicast v2 and bounded PNG frame export, and
+  `watch` event streaming with opt-in interaction evidence (0.7.0).
 
 ## 0.7.0
 
-0.7.0 adds the terminal protocol depth, replay seeking, step diffs and testing fixtures listed above.
+0.7.0 adds the terminal protocol depth, replay seeking, step diffs, testing fixtures, recording markers
+with cast/frames export, and watch event streaming listed above.
 See [Testing fixtures](TESTING.md), [Images](IMAGES.md), [Recording](RECORDING.md) and
 [Evidence reports](REPORTING.md) for the new surfaces.
 

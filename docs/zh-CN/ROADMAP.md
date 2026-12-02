@@ -20,13 +20,15 @@ SIXEL/Kitty 内联图片子集、区域截图与视觉比较、拖拽和修饰�
 
 0.7.0 新增 OSC 8 超链接追踪、OSC 52 会话级虚拟剪贴板、Kitty `o=z` 压缩传输 / `z` 图层 / 源矩形裁剪 /
 相对放置，回放定位 `--at-ms` / `--at-event` / `--no-screenshot`，场景报告的步骤间文本 Diff，
-以及带 `expectLink` / `expectClipboard` 的 `tuilens/testing` 测试夹具。
+带 `expectLink` / `expectClipboard` 的 `tuilens/testing` 测试夹具，录制 `startedAt` 与有界业务 marker、
+asciicast v2 与有界 PNG 序列帧导出，以及带可选交互证据的 `watch` 事件流。
 详见[测试夹具](TESTING.md)、[图片](IMAGES.md)、[录制](RECORDING.md)与[证据报告](REPORTING.md)。
 
 ## 0.5.x 计划
 
 0.5.1–0.5.5 已落地，0.6.0 完成了架构重设计和证据报告工作，0.6.1 新增 MCP 会话归属和显式交接；
-当前发布版本 0.7.0 交付了"已实现"下列出的终端协议、回放定位、步骤 Diff 与测试夹具工作。
+当前发布版本 0.7.0 交付了"已实现"下列出的终端协议、回放定位、步骤 Diff、测试夹具、录制 marker 与导出、
+以及 watch 事件流工作。
 
 ### 0.5.0 交付基础（已落地）
 

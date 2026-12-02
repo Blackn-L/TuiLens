@@ -1,8 +1,38 @@
 # Changelog
 
-## Unreleased
+## 0.7.0
 
 ### Added
+
+- `tuilens mcp-config --prompt` prints a setup prompt to paste into an agent. The agent checks the
+  runtime, generates the configuration, writes only the `tuilens` entry after showing the change, and
+  stops because stdio servers load on the next client start. After the restart it runs a one-session
+  smoke test. Absolute paths reject line breaks and backticks.
+- `tuilens/testing` subpath export ships `createTestHarness` and `withTerminal`. Callbacks get a
+  Playwright-style `Terminal` handle; failures capture the screen and write a single-file HTML
+  evidence report, with the path attached to `TuiLensAssertionError.assertion.htmlReport`.
+- `Terminal.expectLink` and `Terminal.expectClipboard` wait for OSC 8 hyperlinks and the session
+  clipboard. On Windows, ConPTY rewrites OSC 8 ids (for example `u-ref-1%...`) while keeping the
+  original id as a prefix; other platforms pass the id through unchanged.
+- OSC 8 hyperlinks are tracked per cell and returned as `snapshot.links` (bounded to 512 links, 2048-char
+  URIs and 128-char ids). Links expire when their cells are overwritten, cleared or scrolled away.
+- OSC 52 writes populate a session-scoped in-memory clipboard governed by `clipboard: "off" |
+  "write-only" | "read-write"` (default `write-only`). Only `read-write` answers `?` queries. Writes are
+  capped at 256 KiB per selection and 8 selections; invalid or oversized writes are counted, never crash.
+  TuiLens never touches the host system clipboard or arbitrary paths.
+- `SessionManager.clipboard` / `setClipboard`, the read-only MCP resource
+  `tuilens://sessions/{id}/clipboard` and the `launch --clipboard` CLI flag expose the virtual clipboard.
+- Kitty graphics: `o=z` zlib transport decoded through `DecompressionStream` with an 8 MiB bound and
+  early `reader.cancel()` on overflow; `z` layering (`z<0` under text, `z>=0` over text) on two stacked
+  canvases; source-rectangle cropping `x/y/w/h`; relative placement `P/Q/H/V` with cycle detection and a
+  depth limit of 8. `t=f` and `t=s` remain rejected.
+- Offline replay accepts `--at-ms <ms>`, `--at-event <n>` and `--no-screenshot` (`untilMs`, `untilEvent`,
+  `screenshot` in the SDK and protocol). `--no-screenshot` uses the headless core only and never starts
+  Chromium. `ReplayResult` reports `stoppedAtMs`, `totalEvents` and `totalDurationMs`; `screenshot` is
+  `null` when capture is disabled.
+- Scenario HTML reports show a collapsible text diff per step (red `-`, green `+`, row numbers and the
+  changed region), bounded to 32 lines and 240 characters per line and marked `truncated` beyond that.
+  All text is HTML-escaped. `ScenarioResult.steps[].diff` exposes the same summary to the SDK.
 
 - Recording headers now carry `startedAt` (ISO-8601 UTC). `mark()` / `tuilens mark` /
   `terminal_mark` write bounded business markers (`name` 1–128, `label` ≤256, `data` ≤4 KiB) and are a
@@ -38,48 +68,12 @@
 
 ### Changed
 
+- `ReplayResult.screenshot` widens to `... | null`. Existing callers that always pass the default
+  `screenshot: true` keep receiving a PNG path.
+
 - `FramesExportResult` adds `sourceTruncated` so `truncated` now means only "the `maxFrames` cap was
   reached". Frames at the same millisecond are aggregated: `marker` keeps the first label and
   `markers` lists every marker at that `atMs`.
-
-## 0.7.0
-
-### Added
-
-- `tuilens mcp-config --prompt` prints a setup prompt to paste into an agent. The agent checks the
-  runtime, generates the configuration, writes only the `tuilens` entry after showing the change, and
-  stops because stdio servers load on the next client start. After the restart it runs a one-session
-  smoke test. Absolute paths reject line breaks and backticks.
-- `tuilens/testing` subpath export ships `createTestHarness` and `withTerminal`. Callbacks get a
-  Playwright-style `Terminal` handle; failures capture the screen and write a single-file HTML
-  evidence report, with the path attached to `TuiLensAssertionError.assertion.htmlReport`.
-- `Terminal.expectLink` and `Terminal.expectClipboard` wait for OSC 8 hyperlinks and the session
-  clipboard. On Windows, ConPTY rewrites OSC 8 ids (for example `u-ref-1%...`) while keeping the
-  original id as a prefix; other platforms pass the id through unchanged.
-- OSC 8 hyperlinks are tracked per cell and returned as `snapshot.links` (bounded to 512 links, 2048-char
-  URIs and 128-char ids). Links expire when their cells are overwritten, cleared or scrolled away.
-- OSC 52 writes populate a session-scoped in-memory clipboard governed by `clipboard: "off" |
-  "write-only" | "read-write"` (default `write-only`). Only `read-write` answers `?` queries. Writes are
-  capped at 256 KiB per selection and 8 selections; invalid or oversized writes are counted, never crash.
-  TuiLens never touches the host system clipboard or arbitrary paths.
-- `SessionManager.clipboard` / `setClipboard`, the read-only MCP resource
-  `tuilens://sessions/{id}/clipboard` and the `launch --clipboard` CLI flag expose the virtual clipboard.
-- Kitty graphics: `o=z` zlib transport decoded through `DecompressionStream` with an 8 MiB bound and
-  early `reader.cancel()` on overflow; `z` layering (`z<0` under text, `z>=0` over text) on two stacked
-  canvases; source-rectangle cropping `x/y/w/h`; relative placement `P/Q/H/V` with cycle detection and a
-  depth limit of 8. `t=f` and `t=s` remain rejected.
-- Offline replay accepts `--at-ms <ms>`, `--at-event <n>` and `--no-screenshot` (`untilMs`, `untilEvent`,
-  `screenshot` in the SDK and protocol). `--no-screenshot` uses the headless core only and never starts
-  Chromium. `ReplayResult` reports `stoppedAtMs`, `totalEvents` and `totalDurationMs`; `screenshot` is
-  `null` when capture is disabled.
-- Scenario HTML reports show a collapsible text diff per step (red `-`, green `+`, row numbers and the
-  changed region), bounded to 32 lines and 240 characters per line and marked `truncated` beyond that.
-  All text is HTML-escaped. `ScenarioResult.steps[].diff` exposes the same summary to the SDK.
-
-### Changed
-
-- `ReplayResult.screenshot` widens to `... | null`. Existing callers that always pass the default
-  `screenshot: true` keep receiving a PNG path.
 
 ## 0.6.1
 

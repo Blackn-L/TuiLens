@@ -296,7 +296,7 @@ async function captureEvidenceScreenshot(
     const observation = await manager.observe(
       id,
       { view: "compact", screenshot: true },
-      { timeoutMs: 5000, ...(signal ? { signal } : {}) }
+      { timeoutMs: 15000, ...(signal ? { signal } : {}) }
     );
     const shot = observation.screenshot;
     return shot
