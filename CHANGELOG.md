@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.7.1
+
+### Added
+
+- `tuilens export --format gif` produces an animated GIF from a recording without ffmpeg or `agg`. The bundled
+  pure-JS `gifenc` encoder quantizes each frame with its own 256-color `rgb565` palette, merges identical frames,
+  compresses idle gaps with `maxIdleMs`, keeps the first frame's canvas across resizes, and bounds output with
+  `maxFrames` (default 200, hard cap 300) and `maxBytes` (default and hard cap 16 MiB). `loop` controls infinite
+  (`0`), no-loop (`-1`) or repeated playback. GIF screenshots include Kitty, SIXEL and iTerm2 images.
+- Range slicing for `frames` and `gif`: `--from-ms`/`--to-ms` or `--from-marker`/`--to-marker` (SDK
+  `ExportRangeOptions`). Marker matching accepts `name` or `label`, each pair is mutually exclusive, and missing
+  markers report up to ten available names. Exports with a start after 0 replay from t=0 first, preserving earlier
+  text, alternate-screen state, palette changes and inline images. `FramesExportResult` and `frames.json` include
+  `startMs` and `endMs`.
+- `exportRecording` IPC and SDK surface `format: "gif"`, the range fields, `minFrameMs`, `maxIdleMs`, `endHoldMs`,
+  `maxBytes` and `loop`. CLI help, `docs/RECORDING.md`, `docs/PROTOCOL.md` and `docs/IMAGES.md` are updated in
+  English and Simplified Chinese.
+
+### Compatibility
+
+- Existing `.cast` output, frame-export defaults, and 0.7.0 CLI/SDK/IPC/MCP contracts are unchanged.
+- `GifExportResult` distinguishes `truncated` (frame/byte caps) from `sourceTruncated` (source recording truncated).
+
 ## 0.7.0
 
 ### Added

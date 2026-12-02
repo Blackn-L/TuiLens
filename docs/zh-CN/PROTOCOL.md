@@ -59,6 +59,34 @@ MCP 实例在鉴权帧的 `ownerId` 字段中附带私有 UUID，并要求 `auth
 `mark` 是基于 ID 的方法：`{ id, name, label?, data? }` 返回 `{ atMs }`。它向正在进行的录制写入有界
 marker；未开启录制时 no-op 并返回当前相对时间。
 
+## 录制导出
+
+`exportRecording` 是本地文件方法：
+
+```json
+{
+  "path": "artifacts/session.recording.jsonl",
+  "out": "session.gif",
+  "format": "gif",
+  "fromMarker": "login",
+  "toMarker": "done",
+  "everyMs": 100,
+  "maxFrames": 120,
+  "loop": 0
+}
+```
+
+`format` 为 `cast`、`frames` 或 `gif`。`fromMs`/`toMs` 与 `fromMarker`/`toMarker` 为 `frames` 和 `gif`
+选择包含端点的窗口；每一对内部互斥。`cast` 会拒绝区间字段，非 `gif` 格式会拒绝 GIF 专用字段。
+marker 按 `name` 或 `label` 匹配，`toMarker` 取起点及之后的首次命中。
+GIF 专用字段为 `minFrameMs`（20–5000）、`maxIdleMs`（50–30000）、`endHoldMs`（0–30000）、
+`maxBytes`（4096–16777216）与 `loop`（-1 或 0–65535）。`everyMs` 在 GIF 下最小 50，在 frames 下最小 100。
+起点不能晚于终点，否则返回 `INVALID_ARGUMENT`。
+
+响应与 SDK 结果一致并附带 `format`。`truncated` 反映帧数/字节限制，`sourceTruncated` 独立反映源录制截断。
+窗口起点大于 0 时，GIF 导出会在内部从 t=0 预热重放，保留之前的文字与内联图片状态。
+详见[录制](RECORDING.md#gif)。
+
 ## 精确定位
 
 ```json

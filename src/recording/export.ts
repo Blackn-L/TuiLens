@@ -1,17 +1,49 @@
 import { mkdir, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
+import { PNG } from "pngjs";
 import { DEFAULT_TERMINAL_THEME } from "../engine/theme.js";
 import { createBrowserEngine } from "../engine/browser-engine.js";
 import { readBoundedFile } from "../core/bounded-file.js";
 import { TuiLensError } from "../core/errors.js";
-import type { InputAction, ManagerOptions, TerminalEngine } from "../core/types.js";
+import type { InputAction, TerminalEngine } from "../core/types.js";
 import type { RecordingTerminalProfile } from "./replay.js";
 
+const require = createRequire(import.meta.url);
 const MAX_CAST_DATA_CHARS = 1024 * 1024;
 /** 默认帧数上限，防止磁盘打满。 */
 export const MAX_EXPORT_FRAMES = 300;
+/** GIF 输出字节硬上限；与协议层校验保持一致。 */
+export const MAX_GIF_BYTES = 16 * 1024 * 1024;
 /** 单帧截图的 PNG 字节上限，与截图路径一致。 */
 const MAX_FRAME_PNG_BYTES = 32 * 1024 * 1024;
+/** 与录制/回放时间轴一致，避免超大 toMs 让固定间隔采样退化为死循环。 */
+const MAX_EXPORT_RANGE_MS = 7 * 24 * 60 * 60 * 1000;
+const MIN_GIF_EVERY_MS = 50;
+const MAX_GIF_EVERY_MS = 3_600_000;
+const MIN_GIF_FRAME_MS = 20;
+const MAX_GIF_FRAME_MS = 5000;
+const MIN_GIF_IDLE_MS = 50;
+const MAX_GIF_IDLE_MS = 30_000;
+const MIN_GIF_END_HOLD_MS = 0;
+const MAX_GIF_END_HOLD_MS = 30_000;
+const DEFAULT_GIF_MIN_FRAME_MS = 80;
+const DEFAULT_GIF_MAX_IDLE_MS = 1500;
+const DEFAULT_GIF_END_HOLD_MS = 1000;
+const DEFAULT_GIF_MAX_FRAMES = 200;
+const MIN_GIF_MAX_BYTES = 4096;
+const MAX_GIF_LOOP = 65_535;
+
+export interface ExportRangeOptions {
+  /** 起始时间（毫秒，含，0–604800000）；与 fromMarker 互斥。 */
+  fromMs?: number;
+  /** 结束时间（毫秒，含，0–604800000）；与 toMarker 互斥。 */
+  toMs?: number;
+  /** 按 marker 的 name 或 label 定位起点（含）。 */
+  fromMarker?: string;
+  /** 按 marker 的 name 或 label 定位终点（含），只接受不早于起点的 marker。 */
+  toMarker?: string;
+}
 
 export interface CastExportOptions {
   /** 默认 true；将 input 事件映射为 "m" 标记。 */
@@ -22,13 +54,34 @@ export interface CastExportOptions {
   title?: string;
 }
 
-export interface FramesExportOptions {
+export interface FramesExportOptions extends ExportRangeOptions {
   /** 固定间隔截帧，最小 100 ms。 */
   everyMs?: number;
   /** 按 marker 时间点截帧。 */
   atMarkers?: boolean;
   /** 默认 300。 */
   maxFrames?: number;
+  signal?: AbortSignal;
+  onProgress?: (current: number, total: number) => void;
+}
+
+export interface GifExportOptions extends ExportRangeOptions {
+  /** 固定间隔采帧，最小 50 ms；缺省时按画面变化采样。 */
+  everyMs?: number;
+  /** 仅在 marker 时刻采帧；与 everyMs 可组合。 */
+  atMarkers?: boolean;
+  /** 变化驱动模式下合并密集事件的窗口，默认 80 ms，范围 20–5000。 */
+  minFrameMs?: number;
+  /** 相邻帧真实间隔的上限，默认 1500 ms，范围 50–30000；超出部分被压缩。 */
+  maxIdleMs?: number;
+  /** 最后一帧停留时长，默认 1000 ms，范围 0–30000；低于 20 ms 时按 GIF 最小延迟 20 ms 输出。 */
+  endHoldMs?: number;
+  /** 默认 200，硬上限 300。 */
+  maxFrames?: number;
+  /** 默认 16 MiB，范围 4096 字节–16 MiB。 */
+  maxBytes?: number;
+  /** 0 无限循环（默认）；-1 不写入循环扩展；正整数表示重复次数。 */
+  loop?: number;
   signal?: AbortSignal;
   onProgress?: (current: number, total: number) => void;
 }
@@ -44,7 +97,28 @@ export interface FramesExportResult {
   outputDir: string;
   frames: { index: number; atMs: number; file: string; marker?: string; markers?: string[] }[];
   manifestPath: string;
+  /** 实际导出的区间起点（毫秒，含）。 */
+  startMs: number;
+  /** 实际导出的区间终点（毫秒，含）。 */
+  endMs: number;
   /** 是否因 maxFrames 上限而少导出了帧；与源录制是否截断无关。 */
+  truncated: boolean;
+  /** 源录制文件自身是否被标记为 truncated。 */
+  sourceTruncated: boolean;
+}
+
+export interface GifExportResult {
+  path: string;
+  width: number;
+  height: number;
+  /** 去重和截断后实际写入 GIF 的帧数。 */
+  frames: number;
+  /** GIF 实际播放时长，含停顿压缩和尾帧停留。 */
+  durationMs: number;
+  bytes: number;
+  startMs: number;
+  endMs: number;
+  /** 是否因 maxFrames 采样上限或 maxBytes 字节上限触发（含最终帧编码后）。 */
   truncated: boolean;
   /** 源录制文件自身是否被标记为 truncated。 */
   sourceTruncated: boolean;
@@ -138,6 +212,106 @@ function parseRecordingFile(text: string): ParsedRecording {
     }
   }
   return { header, events, truncated };
+}
+
+type ParsedEvent = ParsedRecording["events"][number];
+type MarkerEvent = Extract<ParsedEvent, { type: "marker" }>;
+
+function markerEvents(events: ParsedEvent[]): MarkerEvent[] {
+  return events.filter((event): event is MarkerEvent => event.type === "marker");
+}
+
+function isRenderEvent(event: ParsedEvent): boolean {
+  return event.type === "output" || event.type === "resize" || event.type === "marker";
+}
+
+function assertRangeMs(value: number | undefined, field: "fromMs" | "toMs"): void {
+  if (value === undefined) return;
+  if (!Number.isSafeInteger(value) || value < 0 || value > MAX_EXPORT_RANGE_MS) {
+    throw new TuiLensError(
+      "INVALID_ARGUMENT",
+      `${field} 须为 0–${MAX_EXPORT_RANGE_MS} 的整数毫秒`,
+      undefined,
+      `${field} must be an integer between 0 and ${MAX_EXPORT_RANGE_MS} milliseconds.`
+    );
+  }
+}
+
+function assertMarkerQuery(value: string | undefined, field: "fromMarker" | "toMarker"): void {
+  if (value !== undefined && value.length === 0) {
+    throw new TuiLensError("INVALID_ARGUMENT", `${field} 不能为空`, undefined, `${field} must not be empty.`);
+  }
+}
+
+/**
+ * 解析导出区间。fromMs/toMs 与 marker 查找互斥；起点必须能从 0 预热重放，
+ * 因此这里只返回时间窗口，不裁剪事件数组。
+ */
+export function resolveExportWindow(
+  events: ParsedEvent[],
+  options: ExportRangeOptions = {}
+): { startMs: number; endMs: number } {
+  assertRangeMs(options.fromMs, "fromMs");
+  assertRangeMs(options.toMs, "toMs");
+  assertMarkerQuery(options.fromMarker, "fromMarker");
+  assertMarkerQuery(options.toMarker, "toMarker");
+  if (options.fromMs !== undefined && options.fromMarker !== undefined) {
+    throw new TuiLensError(
+      "INVALID_ARGUMENT",
+      "fromMs 与 fromMarker 不能同时指定",
+      undefined,
+      "fromMs and fromMarker are mutually exclusive."
+    );
+  }
+  if (options.toMs !== undefined && options.toMarker !== undefined) {
+    throw new TuiLensError(
+      "INVALID_ARGUMENT",
+      "toMs 与 toMarker 不能同时指定",
+      undefined,
+      "toMs and toMarker are mutually exclusive."
+    );
+  }
+  const markers = markerEvents(events);
+  const resolveMarker = (query: string, anchorMs?: number): number => {
+    const match = markers.find(
+      (event) => (event.name === query || event.label === query) && (anchorMs === undefined || event.atMs >= anchorMs)
+    );
+    if (match) return match.atMs;
+    const available = [...new Set(markers.map((event) => event.name))].slice(0, 10);
+    const suffixZh = available.length ? `可用 marker：${available.join("、")}` : "录制中没有 marker";
+    const suffixEn = available.length ? `available markers: ${available.join(", ")}` : "the recording has no markers";
+    throw new TuiLensError(
+      "INVALID_ARGUMENT",
+      `未找到 marker "${query}"（${suffixZh}）`,
+      { query, available },
+      `Marker "${query}" was not found; ${suffixEn}.`
+    );
+  };
+  const startMs = options.fromMarker !== undefined ? resolveMarker(options.fromMarker) : (options.fromMs ?? 0);
+  const endMs =
+    options.toMarker !== undefined
+      ? resolveMarker(options.toMarker, startMs)
+      : (options.toMs ?? events.at(-1)?.atMs ?? 0);
+  if (startMs > endMs) {
+    throw new TuiLensError(
+      "INVALID_ARGUMENT",
+      "起始时间不能晚于结束时间",
+      { startMs, endMs },
+      "The start time must not be later than the end time."
+    );
+  }
+  return { startMs, endMs };
+}
+
+async function createExportEngine(header: ParsedRecording["header"]): Promise<TerminalEngine> {
+  return createBrowserEngine({
+    cols: header.cols,
+    rows: header.rows,
+    onData: () => {},
+    ...(header.profile ? { profile: header.profile as never } : {}),
+    // 录制时的 headless 无法截图；导出帧需要可视化层，统一升级为 dom。
+    renderer: header.renderer === "webgl" ? "webgl" : "dom",
+  });
 }
 
 /** 剥离 ANSI 控制序列并折叠为单行；用于 --include-input-text 的受控预览。 */
@@ -262,8 +436,9 @@ export async function exportRecordingFrames(
   if (!everyMs && !options.atMarkers) {
     throw new TuiLensError("INVALID_ARGUMENT", "frames 导出需要 everyMs 或 atMarkers");
   }
-  const markerTimes = events
-    .filter((event): event is Extract<(typeof events)[number], { type: "marker" }> => event.type === "marker")
+  const { startMs, endMs } = resolveExportWindow(events, options);
+  const markerTimes = markerEvents(events)
+    .filter((event) => event.atMs >= startMs && event.atMs <= endMs)
     .map((event) => ({ atMs: event.atMs, name: event.label ?? event.name }));
   const times = new Map<number, string[]>();
   if (options.atMarkers) {
@@ -274,23 +449,18 @@ export async function exportRecordingFrames(
     }
   }
   if (everyMs) {
-    const end = events.at(-1)?.atMs ?? 0;
-    for (let atMs = 0; atMs <= end; atMs += everyMs) {
+    // 只需比上限多生成一个采样点即可判定 truncated，避免超大区间的固定间隔采样耗尽内存。
+    let generated = 0;
+    for (let atMs = startMs; atMs <= endMs; atMs += everyMs) {
+      if (generated >= maxFrames + 1) break;
       if (!times.has(atMs)) times.set(atMs, []);
+      generated += 1;
     }
   }
   const selected = [...times.entries()].sort((left, right) => left[0] - right[0]).slice(0, maxFrames);
   await mkdir(target, { recursive: true, mode: 0o700 });
   const frames: FramesExportResult["frames"] = [];
-  const manager: ManagerOptions = { artifactDir: target };
-  const engine: TerminalEngine = await (manager.engineFactory ?? createBrowserEngine)({
-    cols: header.cols,
-    rows: header.rows,
-    onData: () => {},
-    ...(header.profile ? { profile: header.profile as never } : {}),
-    // 录制时的 headless 无法截图；导出帧需要可视化层，统一升级为 dom。
-    renderer: header.renderer === "webgl" ? "webgl" : "dom",
-  });
+  const engine = await createExportEngine(header);
   try {
     let cursor = 0;
     for (const [index, [atMs, markers]] of selected.entries()) {
@@ -329,6 +499,8 @@ export async function exportRecordingFrames(
         startedAt: header.startedAt,
         everyMs: everyMs ?? null,
         atMarkers: options.atMarkers === true,
+        startMs,
+        endMs,
         truncated: truncatedByLimit,
         sourceTruncated: truncated,
         frames,
@@ -342,7 +514,299 @@ export async function exportRecordingFrames(
     outputDir: target,
     frames,
     manifestPath,
+    startMs,
+    endMs,
     truncated: truncatedByLimit,
     sourceTruncated: truncated,
   };
+}
+
+type GifencModule = typeof import("gifenc");
+
+function loadGifenc(): GifencModule {
+  return require("gifenc") as GifencModule;
+}
+
+function integerOption(value: number | undefined, fallback: number, min: number, max: number, field: string): number {
+  const resolved = value ?? fallback;
+  if (!Number.isInteger(resolved) || resolved < min || resolved > max) {
+    throw new TuiLensError(
+      "INVALID_ARGUMENT",
+      `${field} 须为 ${min}–${max} 的整数`,
+      { field, min, max },
+      `${field} must be an integer between ${min} and ${max}.`
+    );
+  }
+  return resolved;
+}
+
+function themeBackgroundRgb(): [number, number, number] {
+  const hex = DEFAULT_TERMINAL_THEME.background;
+  return [
+    Number.parseInt(hex.slice(1, 3), 16),
+    Number.parseInt(hex.slice(3, 5), 16),
+    Number.parseInt(hex.slice(5, 7), 16),
+  ];
+}
+
+function samePixels(left: Uint8Array, right: Uint8Array): boolean {
+  if (left.length !== right.length) return false;
+  // Buffer.from(arrayBuffer, ...) is a zero-copy view; compare runs natively.
+  return (
+    Buffer.compare(
+      Buffer.from(left.buffer, left.byteOffset, left.byteLength),
+      Buffer.from(right.buffer, right.byteOffset, right.byteLength)
+    ) === 0
+  );
+}
+
+/** resize 后把新帧左上角对齐到首帧画布，超出部分裁剪，空白填默认终端背景。 */
+function fitToCanvas(
+  source: Uint8Array,
+  sourceWidth: number,
+  sourceHeight: number,
+  canvasWidth: number,
+  canvasHeight: number,
+  background: readonly [number, number, number]
+): Uint8Array {
+  const output = new Uint8Array(canvasWidth * canvasHeight * 4);
+  for (let offset = 0; offset < output.length; offset += 4) {
+    output[offset] = background[0];
+    output[offset + 1] = background[1];
+    output[offset + 2] = background[2];
+    output[offset + 3] = 255;
+  }
+  const copyWidth = Math.min(sourceWidth, canvasWidth) * 4;
+  const copyHeight = Math.min(sourceHeight, canvasHeight);
+  const sourceStride = sourceWidth * 4;
+  const targetStride = canvasWidth * 4;
+  for (let row = 0; row < copyHeight; row += 1) {
+    const start = row * sourceStride;
+    output.set(source.subarray(start, start + copyWidth), row * targetStride);
+  }
+  return output;
+}
+
+/**
+ * 变化驱动采样：起点与区间内所有 output/resize/marker 时间戳都参与，
+ * 连续落在一个 minFrameMs 窗口内的事件只保留窗口末尾，避免半帧刷屏。
+ */
+function collectGifSampleTimes(
+  events: ParsedEvent[],
+  startMs: number,
+  endMs: number,
+  everyMs: number | undefined,
+  atMarkers: boolean,
+  minFrameMs: number,
+  maxFrames: number
+): number[] {
+  if (everyMs !== undefined || atMarkers) {
+    const times = new Set<number>();
+    if (everyMs !== undefined) {
+      // 上限之外多生成一个即可让调用方判定截断，防止超长区间生成过量采样点。
+      let generated = 0;
+      for (let atMs = startMs; atMs <= endMs; atMs += everyMs) {
+        if (generated >= maxFrames + 1) break;
+        times.add(atMs);
+        generated += 1;
+      }
+    }
+    if (atMarkers) {
+      for (const marker of markerEvents(events)) {
+        if (marker.atMs >= startMs && marker.atMs <= endMs) times.add(marker.atMs);
+      }
+    }
+    return [...times].sort((left, right) => left - right);
+  }
+  const candidates = new Set<number>([startMs]);
+  for (const event of events) {
+    if (isRenderEvent(event) && event.atMs >= startMs && event.atMs <= endMs) candidates.add(event.atMs);
+  }
+  const sorted = [...candidates].sort((left, right) => left - right);
+  const times: number[] = [];
+  let windowStart: number | undefined;
+  let windowEnd = 0;
+  for (const atMs of sorted) {
+    if (windowStart === undefined) {
+      windowStart = atMs;
+      windowEnd = atMs;
+      continue;
+    }
+    if (atMs - windowStart < minFrameMs) {
+      windowEnd = atMs;
+      continue;
+    }
+    times.push(windowEnd);
+    windowStart = atMs;
+    windowEnd = atMs;
+  }
+  if (windowStart !== undefined) times.push(windowEnd);
+  const last = times.at(-1);
+  if (last !== undefined && last < endMs) {
+    const hasTail = events.some((event) => isRenderEvent(event) && event.atMs > last && event.atMs <= endMs);
+    if (hasTail) times.push(endMs);
+  }
+  return times;
+}
+
+/**
+ * 单引擎、单遍顺序导出 GIF。起点大于 0 时仍从 t=0 预热全部事件，
+ * 以还原文字、alternate screen、调色板和已放置的 Kitty/SIXEL/iTerm2 图片。
+ */
+export async function exportRecordingToGif(
+  recordingPath: string,
+  outputPath: string,
+  options: GifExportOptions = {}
+): Promise<GifExportResult> {
+  const source = resolve(recordingPath);
+  const target = resolve(outputPath);
+  const everyMs = options.everyMs;
+  if (
+    everyMs !== undefined &&
+    (!Number.isInteger(everyMs) || everyMs < MIN_GIF_EVERY_MS || everyMs > MAX_GIF_EVERY_MS)
+  ) {
+    throw new TuiLensError(
+      "INVALID_ARGUMENT",
+      `everyMs 须为 ${MIN_GIF_EVERY_MS}–${MAX_GIF_EVERY_MS} 的整数`,
+      { field: "everyMs", min: MIN_GIF_EVERY_MS, max: MAX_GIF_EVERY_MS },
+      `everyMs must be an integer between ${MIN_GIF_EVERY_MS} and ${MAX_GIF_EVERY_MS}.`
+    );
+  }
+  const minFrameMs = integerOption(
+    options.minFrameMs,
+    DEFAULT_GIF_MIN_FRAME_MS,
+    MIN_GIF_FRAME_MS,
+    MAX_GIF_FRAME_MS,
+    "minFrameMs"
+  );
+  const maxIdleMs = integerOption(
+    options.maxIdleMs,
+    DEFAULT_GIF_MAX_IDLE_MS,
+    MIN_GIF_IDLE_MS,
+    MAX_GIF_IDLE_MS,
+    "maxIdleMs"
+  );
+  const endHoldMs = integerOption(
+    options.endHoldMs,
+    DEFAULT_GIF_END_HOLD_MS,
+    MIN_GIF_END_HOLD_MS,
+    MAX_GIF_END_HOLD_MS,
+    "endHoldMs"
+  );
+  const maxFrames = integerOption(options.maxFrames, DEFAULT_GIF_MAX_FRAMES, 1, MAX_EXPORT_FRAMES, "maxFrames");
+  const maxBytes = integerOption(options.maxBytes, MAX_GIF_BYTES, MIN_GIF_MAX_BYTES, MAX_GIF_BYTES, "maxBytes");
+  const loop = integerOption(options.loop, 0, -1, MAX_GIF_LOOP, "loop");
+  if (options.signal?.aborted) {
+    throw new TuiLensError("ABORTED", "导出已取消", undefined, "Export cancelled.");
+  }
+  const text = (await readBoundedFile(source, 64 * 1024 * 1024)).toString("utf8");
+  const { header, events, truncated } = parseRecordingFile(text);
+  const { startMs, endMs } = resolveExportWindow(events, options);
+  const sampleTimes = collectGifSampleTimes(
+    events,
+    startMs,
+    endMs,
+    everyMs,
+    options.atMarkers === true,
+    minFrameMs,
+    maxFrames
+  );
+  if (sampleTimes.length === 0) {
+    throw new TuiLensError(
+      "INVALID_ARGUMENT",
+      "导出区间内没有可用于 GIF 的帧",
+      { startMs, endMs },
+      "The export window contains no frames for GIF output."
+    );
+  }
+  const truncatedByFrames = sampleTimes.length > maxFrames;
+  const selected = sampleTimes.slice(0, maxFrames);
+  const { GIFEncoder, quantize, applyPalette } = loadGifenc();
+  const gif = GIFEncoder();
+  const engine = await createExportEngine(header);
+  const background = themeBackgroundRgb();
+  let cursor = 0;
+  let canvasWidth = 0;
+  let canvasHeight = 0;
+  let pending: { pixels: Uint8Array; atMs: number } | undefined;
+  let framesWritten = 0;
+  let durationMs = 0;
+  let truncatedByBytes = false;
+  try {
+    const writeFrame = (frame: { pixels: Uint8Array; atMs: number }, delayMs: number): void => {
+      const palette = quantize(frame.pixels, 256, { format: "rgb565" });
+      const index = applyPalette(frame.pixels, palette, "rgb565");
+      const delay = Math.max(20, Math.round(delayMs));
+      gif.writeFrame(index, canvasWidth, canvasHeight, {
+        palette,
+        delay,
+        ...(framesWritten === 0 ? { repeat: loop } : {}),
+      });
+      framesWritten += 1;
+      // gifenc stores centiseconds; report the duration actually written.
+      durationMs += Math.round(delay / 10) * 10;
+    };
+    for (const [index, atMs] of selected.entries()) {
+      if (options.signal?.aborted) {
+        throw new TuiLensError("ABORTED", "导出已取消", undefined, "Export cancelled.");
+      }
+      // 无论起点在哪，都从 0 顺序消费事件；事件只被喂入一次，保证图片与屏幕状态连续。
+      while (cursor < events.length && events[cursor]!.atMs <= atMs) {
+        const event = events[cursor]!;
+        if (event.type === "output") await engine.write(event.data);
+        else if (event.type === "resize") await engine.resize(event.cols, event.rows);
+        cursor += 1;
+      }
+      const capture = await engine.screenshot();
+      const png = PNG.sync.read(capture.png);
+      const raw = new Uint8Array(png.data);
+      if (canvasWidth === 0 || canvasHeight === 0) {
+        canvasWidth = png.width;
+        canvasHeight = png.height;
+      }
+      const pixels =
+        png.width === canvasWidth && png.height === canvasHeight
+          ? raw
+          : fitToCanvas(raw, png.width, png.height, canvasWidth, canvasHeight, background);
+      if (pending && samePixels(pending.pixels, pixels)) {
+        options.onProgress?.(index + 1, selected.length);
+        continue;
+      }
+      if (pending) {
+        // 与上一保留帧的间隔就是它的显示时长；maxIdleMs 压缩发呆区间。
+        writeFrame(pending, Math.min(atMs - pending.atMs, maxIdleMs));
+        if (gif.bytesView().byteLength >= maxBytes) {
+          truncatedByBytes = true;
+          pending = undefined;
+          options.onProgress?.(index + 1, selected.length);
+          break;
+        }
+      }
+      pending = { pixels, atMs };
+      options.onProgress?.(index + 1, selected.length);
+    }
+    if (pending) writeFrame(pending, endHoldMs);
+    if (framesWritten === 0) {
+      throw new TuiLensError("EXPORT_FAILED", "没有生成任何 GIF 帧", undefined, "No GIF frame was generated.");
+    }
+    gif.finish();
+    if (gif.bytesView().byteLength >= maxBytes) truncatedByBytes = true;
+    const bytes = gif.bytesView();
+    await mkdir(dirname(target), { recursive: true, mode: 0o700 });
+    await writeFile(target, bytes, { mode: 0o600 });
+    return {
+      path: target,
+      width: canvasWidth,
+      height: canvasHeight,
+      frames: framesWritten,
+      durationMs,
+      bytes: bytes.byteLength,
+      startMs,
+      endMs,
+      truncated: truncatedByFrames || truncatedByBytes,
+      sourceTruncated: truncated,
+    };
+  } finally {
+    await engine.close();
+  }
 }

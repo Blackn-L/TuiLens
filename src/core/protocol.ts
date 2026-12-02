@@ -342,14 +342,76 @@ export const methodSchemas = {
     .object({
       path: z.string().min(1).max(8192),
       out: z.string().min(1).max(8192),
-      format: z.enum(["cast", "frames"]),
-      everyMs: z.number().int().min(100).max(3_600_000).optional(),
+      format: z.enum(["cast", "frames", "gif"]),
+      everyMs: z.number().int().min(50).max(3_600_000).optional(),
       atMarkers: z.boolean().optional(),
       noInputMarkers: z.boolean().optional(),
       includeInputText: z.boolean().optional(),
       maxFrames: z.number().int().min(1).max(300).optional(),
+      fromMs: z
+        .number()
+        .int()
+        .min(0)
+        .max(7 * 24 * 60 * 60 * 1000)
+        .optional(),
+      toMs: z
+        .number()
+        .int()
+        .min(0)
+        .max(7 * 24 * 60 * 60 * 1000)
+        .optional(),
+      fromMarker: z.string().min(1).max(256).optional(),
+      toMarker: z.string().min(1).max(256).optional(),
+      minFrameMs: z.number().int().min(20).max(5000).optional(),
+      maxIdleMs: z.number().int().min(50).max(30_000).optional(),
+      endHoldMs: z.number().int().min(0).max(30_000).optional(),
+      loop: z.number().int().min(-1).max(65_535).optional(),
+      maxBytes: z
+        .number()
+        .int()
+        .min(4096)
+        .max(16 * 1024 * 1024)
+        .optional(),
     })
-    .strict(),
+    .strict()
+    .superRefine((value, context) => {
+      if (value.fromMs !== undefined && value.fromMarker !== undefined) {
+        context.addIssue({
+          code: "custom",
+          message: pick("fromMs and fromMarker are mutually exclusive.", "fromMs 与 fromMarker 不能同时指定"),
+          path: ["fromMarker"],
+        });
+      }
+      if (value.toMs !== undefined && value.toMarker !== undefined) {
+        context.addIssue({
+          code: "custom",
+          message: pick("toMs and toMarker are mutually exclusive.", "toMs 与 toMarker 不能同时指定"),
+          path: ["toMarker"],
+        });
+      }
+      if (value.format === "cast") {
+        for (const field of ["fromMs", "toMs", "fromMarker", "toMarker"] as const) {
+          if (value[field] !== undefined) {
+            context.addIssue({
+              code: "custom",
+              message: pick("Range options require format frames or gif.", "区间参数仅适用于 frames 或 gif"),
+              path: [field],
+            });
+          }
+        }
+      }
+      if (value.format !== "gif") {
+        for (const field of ["minFrameMs", "maxIdleMs", "endHoldMs", "maxBytes", "loop"] as const) {
+          if (value[field] !== undefined) {
+            context.addIssue({
+              code: "custom",
+              message: pick("This option requires format gif.", "该参数仅适用于 gif"),
+              path: [field],
+            });
+          }
+        }
+      }
+    }),
   compare: z.object({ id: idSchema, options: visualOptionsSchema }).strict(),
   input: z.object({ id: idSchema, action: inputSchema, guard: guardSchema.optional() }).strict(),
   inputAndWait: z

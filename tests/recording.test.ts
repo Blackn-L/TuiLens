@@ -1,15 +1,25 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import test from "node:test";
+import { PNG } from "pngjs";
 import { replayRecording } from "../src/recording/replay.js";
 import { RecordingWriter } from "../src/recording/writer.js";
-import { exportRecordingFrames, exportRecordingToCast } from "../src/recording/export.js";
+import { exportRecordingFrames, exportRecordingToCast, exportRecordingToGif } from "../src/recording/export.js";
+import { exportRecordingToGif as exportRecordingToGifFromSdk, MAX_GIF_BYTES } from "../src/index.js";
 import { DEFAULT_TERMINAL_THEME } from "../src/engine/theme.js";
+import { SessionManager } from "../src/session/manager.js";
+import { dispatch } from "../src/transport/dispatcher.js";
 import type { EngineFactory, TerminalEngine, TerminalSnapshot } from "../src/core/types.js";
 import { resolveTerminalProfile } from "../src/profiles/index.js";
+
+const run = promisify(execFile);
+const cli = fileURLToPath(new URL("../src/interfaces/cli.js", import.meta.url));
 
 const header = { type: "header", version: 2, cols: 10, rows: 2, renderer: "headless" } as const;
 function snapshot(frameId: number): TerminalSnapshot {
@@ -772,5 +782,613 @@ test("--format frames 区分 maxFrames 截断与源录制截断", { timeout: 300
     assert.equal(manifest.sourceTruncated, true);
   } finally {
     await rm(directory, { recursive: true, force: true });
+  }
+});
+
+async function recordingNamed(directory: string, name: string, head: unknown, events: unknown[]): Promise<string> {
+  const file = join(directory, name);
+  await writeFile(file, [head, ...events].map((item) => JSON.stringify(item)).join("\n") + "\n");
+  return file;
+}
+
+const ESC = "\x1b";
+const apc = (data: string): string => `${ESC}_G${data}${ESC}\\`;
+
+function solidPng(r: number, g: number, b: number, size = 16): string {
+  const png = new PNG({ width: size, height: size });
+  for (let index = 0; index < png.data.length; index += 4) png.data.set([r, g, b, 255], index);
+  return PNG.sync.write(png).toString("base64");
+}
+
+interface DecodedGifFrame {
+  delayMs: number;
+  width: number;
+  height: number;
+  pixels: Uint8Array;
+}
+
+interface DecodedGif {
+  width: number;
+  height: number;
+  loop: number | null;
+  frames: DecodedGifFrame[];
+}
+
+function lzwDecode(data: Uint8Array, minCodeSize: number, pixelCount: number): Uint8Array {
+  const clearCode = 1 << minCodeSize;
+  const endCode = clearCode + 1;
+  let dictionary: number[][] = [];
+  let codeSize = minCodeSize + 1;
+  const reset = (): void => {
+    dictionary = [];
+    for (let index = 0; index < clearCode; index += 1) dictionary.push([index]);
+    dictionary.push([], []);
+    codeSize = minCodeSize + 1;
+  };
+  reset();
+  const output = new Uint8Array(pixelCount);
+  let outputIndex = 0;
+  let bitOffset = 0;
+  let previous: number[] | undefined;
+  const readCode = (): number => {
+    let code = 0;
+    for (let bit = 0; bit < codeSize; bit += 1) {
+      const byte = data[bitOffset >> 3];
+      if (byte === undefined) return endCode;
+      code |= ((byte >> (bitOffset & 7)) & 1) << bit;
+      bitOffset += 1;
+    }
+    return code;
+  };
+  while (outputIndex < pixelCount) {
+    const code = readCode();
+    if (code === clearCode) {
+      reset();
+      previous = undefined;
+      continue;
+    }
+    if (code === endCode) break;
+    let entry: number[] | undefined;
+    if (code < dictionary.length) entry = dictionary[code];
+    else if (previous) entry = [...previous, previous[0]!];
+    if (!entry) throw new Error(`invalid LZW code ${code}`);
+    for (const value of entry) {
+      if (outputIndex < pixelCount) output[outputIndex++] = value;
+    }
+    if (previous) {
+      dictionary.push([...previous, entry[0]!]);
+      if (dictionary.length === 1 << codeSize && codeSize < 12) codeSize += 1;
+    }
+    previous = entry;
+  }
+  return output;
+}
+
+/** 最小 GIF 解析器：只覆盖编码器会写出的块，用于验证帧数、延迟、循环与真实像素。 */
+function decodeGif(bytes: Buffer): DecodedGif {
+  assert.equal(bytes.toString("ascii", 0, 6), "GIF89a");
+  const width = bytes.readUInt16LE(6);
+  const height = bytes.readUInt16LE(8);
+  let offset = 13;
+  let globalTable: number[][] = [];
+  const readTable = (count: number): number[][] => {
+    const table: number[][] = [];
+    for (let index = 0; index < count; index += 1) {
+      table.push([bytes[offset]!, bytes[offset + 1]!, bytes[offset + 2]!]);
+      offset += 3;
+    }
+    return table;
+  };
+  const packed = bytes[10]!;
+  if ((packed & 0x80) !== 0) globalTable = readTable(1 << ((packed & 0x07) + 1));
+  const readSubBlocks = (): Buffer => {
+    const chunks: Buffer[] = [];
+    for (;;) {
+      const size = bytes[offset++]!;
+      if (size === 0) break;
+      chunks.push(bytes.subarray(offset, offset + size));
+      offset += size;
+    }
+    return Buffer.concat(chunks);
+  };
+  const frames: DecodedGifFrame[] = [];
+  let loop: number | null = null;
+  let pendingDelayMs = 0;
+  while (offset < bytes.length) {
+    const marker = bytes[offset++]!;
+    if (marker === 0x3b) break;
+    if (marker === 0x21) {
+      const label = bytes[offset++]!;
+      if (label === 0xf9) {
+        const size = bytes[offset++]!;
+        assert.equal(size, 4);
+        offset += 1;
+        pendingDelayMs = bytes.readUInt16LE(offset) * 10;
+        offset += 3;
+        assert.equal(bytes[offset++]!, 0);
+      } else if (label === 0xff) {
+        const size = bytes[offset++]!;
+        const identifier = bytes.toString("ascii", offset, offset + size);
+        offset += size;
+        const data = readSubBlocks();
+        if (identifier.startsWith("NETSCAPE") && data[0] === 1) loop = data[1]! | (data[2]! << 8);
+      } else {
+        const size = bytes[offset++]!;
+        offset += size;
+        readSubBlocks();
+      }
+    } else if (marker === 0x2c) {
+      const left = bytes.readUInt16LE(offset);
+      offset += 2;
+      const top = bytes.readUInt16LE(offset);
+      offset += 2;
+      const frameWidth = bytes.readUInt16LE(offset);
+      offset += 2;
+      const frameHeight = bytes.readUInt16LE(offset);
+      offset += 2;
+      const framePacked = bytes[offset++]!;
+      const localTable = (framePacked & 0x80) !== 0 ? readTable(1 << ((framePacked & 0x07) + 1)) : undefined;
+      const palette = localTable ?? globalTable;
+      const minCodeSize = bytes[offset++]!;
+      const indices = lzwDecode(readSubBlocks(), minCodeSize, frameWidth * frameHeight);
+      const pixels = new Uint8Array(width * height * 4);
+      for (let y = 0; y < frameHeight; y += 1) {
+        for (let x = 0; x < frameWidth; x += 1) {
+          const color = palette[indices[y * frameWidth + x]!] ?? [0, 0, 0];
+          const target = ((top + y) * width + left + x) * 4;
+          pixels[target] = color[0]!;
+          pixels[target + 1] = color[1]!;
+          pixels[target + 2] = color[2]!;
+          pixels[target + 3] = 255;
+        }
+      }
+      frames.push({ delayMs: pendingDelayMs, width: frameWidth, height: frameHeight, pixels });
+      pendingDelayMs = 0;
+    } else {
+      throw new Error(`unexpected GIF block 0x${marker.toString(16)}`);
+    }
+  }
+  return { width, height, loop, frames };
+}
+
+function countGifColor(frame: DecodedGifFrame, predicate: (r: number, g: number, b: number) => boolean): number {
+  let count = 0;
+  for (let index = 0; index < frame.pixels.length; index += 4) {
+    if (predicate(frame.pixels[index]!, frame.pixels[index + 1]!, frame.pixels[index + 2]!)) count += 1;
+  }
+  return count;
+}
+
+const reddish = (r: number, g: number, b: number): boolean => r > 200 && g < 80 && b < 80;
+const greenish = (r: number, g: number, b: number): boolean => g > 200 && r < 80 && b < 80;
+const yellowish = (r: number, g: number, b: number): boolean => r > 180 && g > 180 && b < 100;
+
+test("SDK 顶层导出 GIF 函数与字节上限", () => {
+  assert.equal(typeof exportRecordingToGifFromSdk, "function");
+  assert.equal(MAX_GIF_BYTES, 16 * 1024 * 1024);
+});
+
+test("--format frames 支持 from/to 毫秒与 marker 区间裁剪", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-record-frames-range-"));
+  try {
+    const source = await recording(directory, [
+      { type: "output", data: "A", atMs: 0 },
+      { type: "marker", name: "start", atMs: 100 },
+      { type: "output", data: "B", atMs: 200 },
+      { type: "marker", name: "middle", label: "中间", atMs: 400 },
+      { type: "output", data: "C", atMs: 600 },
+      { type: "marker", name: "end", atMs: 800 },
+      { type: "end", truncated: false, atMs: 1000 },
+    ]);
+    const millisecondDir = join(directory, "frames-ms");
+    const milliseconds = await exportRecordingFrames(source, millisecondDir, {
+      everyMs: 200,
+      fromMs: 200,
+      toMs: 600,
+    });
+    assert.equal(milliseconds.startMs, 200);
+    assert.equal(milliseconds.endMs, 600);
+    assert.deepEqual(
+      milliseconds.frames.map((frame) => frame.atMs),
+      [200, 400, 600]
+    );
+    const manifest = JSON.parse(await readFile(join(millisecondDir, "frames.json"), "utf8")) as {
+      startMs: number;
+      endMs: number;
+    };
+    assert.equal(manifest.startMs, 200);
+    assert.equal(manifest.endMs, 600);
+
+    const markerDir = join(directory, "frames-markers");
+    const markers = await exportRecordingFrames(source, markerDir, {
+      atMarkers: true,
+      fromMarker: "start",
+      toMarker: "中间",
+    });
+    assert.equal(markers.startMs, 100);
+    assert.equal(markers.endMs, 400);
+    assert.deepEqual(
+      markers.frames.map((frame) => frame.atMs),
+      [100, 400]
+    );
+
+    await assert.rejects(
+      exportRecordingFrames(source, join(directory, "conflict-1"), { atMarkers: true, fromMs: 0, fromMarker: "start" }),
+      { code: "INVALID_ARGUMENT" }
+    );
+    await assert.rejects(
+      exportRecordingFrames(source, join(directory, "conflict-2"), { atMarkers: true, toMs: 500, toMarker: "end" }),
+      { code: "INVALID_ARGUMENT" }
+    );
+    await assert.rejects(
+      exportRecordingFrames(source, join(directory, "ordered"), { atMarkers: true, fromMs: 800, toMs: 200 }),
+      { code: "INVALID_ARGUMENT" }
+    );
+    await assert.rejects(
+      exportRecordingFrames(source, join(directory, "huge"), {
+        everyMs: 100,
+        toMs: 7 * 24 * 60 * 60 * 1000 + 1,
+      }),
+      { code: "INVALID_ARGUMENT" }
+    );
+    await assert.rejects(
+      exportRecordingFrames(source, join(directory, "missing"), { atMarkers: true, fromMarker: "missing" }),
+      (error: unknown) => {
+        const failure = error as {
+          code?: string;
+          message: string;
+          details?: { query?: string; available?: string[] };
+        };
+        assert.equal(failure.code, "INVALID_ARGUMENT");
+        assert.match(failure.message, /missing/u);
+        assert.equal(failure.details?.query, "missing");
+        assert.deepEqual(failure.details?.available, ["start", "middle", "end"]);
+        return true;
+      }
+    );
+    // 可用 marker 列表最多 10 个。
+    const manyEvents: unknown[] = Array.from({ length: 12 }, (_, index) => ({
+      type: "marker",
+      name: `m${index}`,
+      atMs: index * 10,
+    }));
+    manyEvents.push({ type: "end", truncated: false, atMs: 200 });
+    const manyMarkers = await recordingNamed(directory, "many-markers.jsonl", header, manyEvents);
+    await assert.rejects(
+      exportRecordingFrames(manyMarkers, join(directory, "many-out"), { atMarkers: true, fromMarker: "nope" }),
+      (error: unknown) => {
+        const failure = error as { details?: { available?: string[] } };
+        assert.equal(failure.details?.available?.length, 10);
+        return true;
+      }
+    );
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("GIF 导出参数校验、去重、停顿压缩、循环与有界截断", { timeout: 120000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-record-gif-bounds-"));
+  const manager = new SessionManager({ artifactDir: directory });
+  try {
+    const source = await recording(directory, [
+      { type: "output", data: "A", atMs: 0 },
+      { type: "marker", name: "m1", atMs: 100 },
+      { type: "marker", name: "m2", atMs: 200 },
+      { type: "output", data: "B", atMs: 300 },
+      { type: "marker", name: "m3", atMs: 1000 },
+      { type: "end", truncated: false, atMs: 1100 },
+    ]);
+    // 互斥参数、越界选项和缺失 marker 都在创建引擎前拒绝。
+    await assert.rejects(
+      exportRecordingToGif(source, join(directory, "conflict.gif"), { fromMs: 0, fromMarker: "m1" }),
+      { code: "INVALID_ARGUMENT" }
+    );
+    await assert.rejects(
+      exportRecordingToGif(source, join(directory, "conflict-2.gif"), { toMs: 100, toMarker: "m1" }),
+      { code: "INVALID_ARGUMENT" }
+    );
+    await assert.rejects(exportRecordingToGif(source, join(directory, "every.gif"), { everyMs: 49 }), {
+      code: "INVALID_ARGUMENT",
+    });
+    await assert.rejects(exportRecordingToGif(source, join(directory, "frame.gif"), { minFrameMs: 19 }), {
+      code: "INVALID_ARGUMENT",
+    });
+    await assert.rejects(exportRecordingToGif(source, join(directory, "frames.gif"), { maxFrames: 301 }), {
+      code: "INVALID_ARGUMENT",
+    });
+    await assert.rejects(
+      exportRecordingToGif(source, join(directory, "bytes.gif"), { maxBytes: 16 * 1024 * 1024 + 1 }),
+      {
+        code: "INVALID_ARGUMENT",
+      }
+    );
+    await assert.rejects(exportRecordingToGif(source, join(directory, "loop.gif"), { loop: -2 }), {
+      code: "INVALID_ARGUMENT",
+    });
+    await assert.rejects(
+      exportRecordingToGif(source, join(directory, "no-marker.gif"), {
+        atMarkers: true,
+        fromMs: 900,
+        toMs: 950,
+      }),
+      { code: "INVALID_ARGUMENT" }
+    );
+    // CLI 对错误格式的参数和空数值都返回 INVALID_ARGUMENT。
+    const cliFailure = async (args: string[]): Promise<void> => {
+      await assert.rejects(run(process.execPath, [cli, "export", source, ...args]), (error: unknown) => {
+        assert.match(String((error as { stdout?: string }).stdout), /INVALID_ARGUMENT/u);
+        return true;
+      });
+    };
+    await cliFailure(["--format", "cast", "--out", join(directory, "bad.cast"), "--loop", "5"]);
+    await cliFailure(["--format", "gif", "--out", join(directory, "empty.gif"), "--end-hold-ms="]);
+
+    // A 在 0/m1/m2，B 在 300/m3；atMarkers 命中 100、200、1000，连续相同帧应去重。
+    // maxIdleMs 153 与 endHoldMs 95 经 gifenc 厘秒取整后应为 150 + 100。
+    const dedupedPath = join(directory, "dedupe.gif");
+    const deduped = await exportRecordingToGif(source, dedupedPath, {
+      atMarkers: true,
+      maxIdleMs: 153,
+      endHoldMs: 95,
+      loop: 3,
+    });
+    assert.equal(deduped.frames, 2);
+    assert.equal(deduped.durationMs, 250);
+    assert.equal(deduped.truncated, false);
+    assert.equal((await stat(dedupedPath)).size, deduped.bytes);
+    const decoded = decodeGif(await readFile(dedupedPath));
+    assert.equal(decoded.loop, 3);
+    assert.equal(decoded.frames.length, 2);
+    assert.deepEqual(
+      decoded.frames.map((frame) => frame.delayMs),
+      [150, 100]
+    );
+
+    // 协议层互斥与范围校验发生在调度前，不会创建引擎。
+    await assert.rejects(
+      dispatch(
+        manager,
+        "exportRecording",
+        { path: source, out: join(directory, "protocol.gif"), format: "gif", fromMs: 0, fromMarker: "m1" },
+        new AbortController().signal
+      ),
+      { code: "INVALID_ARGUMENT" }
+    );
+    await assert.rejects(
+      dispatch(
+        manager,
+        "exportRecording",
+        { path: source, out: join(directory, "protocol-2.gif"), format: "gif", everyMs: 49 },
+        new AbortController().signal
+      ),
+      { code: "INVALID_ARGUMENT" }
+    );
+    // 格式专属字段在协议层拒绝，而不是静默忽略。
+    await assert.rejects(
+      dispatch(
+        manager,
+        "exportRecording",
+        { path: source, out: join(directory, "protocol-3.cast"), format: "cast", fromMs: 0 },
+        new AbortController().signal
+      ),
+      { code: "INVALID_ARGUMENT" }
+    );
+    await assert.rejects(
+      dispatch(
+        manager,
+        "exportRecording",
+        { path: source, out: join(directory, "protocol-4"), format: "frames", atMarkers: true, loop: -1 },
+        new AbortController().signal
+      ),
+      { code: "INVALID_ARGUMENT" }
+    );
+    // dispatcher 必须把取消信号传给导出器。
+    const aborted = new AbortController();
+    aborted.abort();
+    await assert.rejects(
+      dispatch(
+        manager,
+        "exportRecording",
+        { path: source, out: join(directory, "aborted.gif"), format: "gif" },
+        aborted.signal
+      ),
+      { code: "ABORTED" }
+    );
+
+    // 经 IPC dispatcher 路由同一个 GIF 导出；maxFrames 截断与源录制截断相互独立。
+    const dispatched = (await dispatch(
+      manager,
+      "exportRecording",
+      {
+        path: source,
+        out: join(directory, "truncated.gif"),
+        format: "gif",
+        everyMs: 100,
+        fromMs: 100,
+        toMs: 900,
+        maxFrames: 2,
+      },
+      new AbortController().signal
+    )) as {
+      format: string;
+      truncated: boolean;
+      sourceTruncated: boolean;
+      frames: number;
+      startMs: number;
+      endMs: number;
+    };
+    assert.equal(dispatched.format, "gif");
+    assert.equal(dispatched.startMs, 100);
+    assert.equal(dispatched.endMs, 900);
+    assert.equal(dispatched.truncated, true);
+    assert.equal(dispatched.sourceTruncated, false);
+
+    // maxBytes 触发后停止追加后续帧。
+    const largeEvents: unknown[] = Array.from({ length: 12 }, (_, index) => ({
+      type: "output",
+      data: `${ESC}[${(index % 20) + 1};1H\x1b[3${(index % 7) + 1}mframe-${index}-${"x".repeat(40)}`,
+      atMs: index * 100,
+    }));
+    largeEvents.push({ type: "end", truncated: false, atMs: 1200 });
+    const large = await recordingNamed(
+      directory,
+      "large.jsonl",
+      { type: "header", version: 2, cols: 80, rows: 24, renderer: "headless" },
+      largeEvents
+    );
+    const limitedPath = join(directory, "limited.gif");
+    const limited = await exportRecordingToGif(large, limitedPath, { everyMs: 100, maxBytes: 4096 });
+    assert.equal(limited.truncated, true);
+    assert.ok(limited.frames >= 1);
+    assert.ok(limited.bytes >= 4096);
+    assert.equal((await stat(limitedPath)).size, limited.bytes);
+
+    // 单帧/最终帧也必须检查 maxBytes；endHoldMs 低于 GIF 最小值时按 20 ms 输出。
+    const single = await recordingNamed(
+      directory,
+      "single.jsonl",
+      { type: "header", version: 2, cols: 80, rows: 24, renderer: "headless" },
+      [
+        {
+          type: "output",
+          data: Array.from(
+            { length: 24 },
+            (_, row) =>
+              `${ESC}[${row + 1};1H\x1b[38;2;${(row * 37) % 256};${(row * 91) % 256};${(row * 53) % 256}m${"█".repeat(80)}`
+          ).join(""),
+          atMs: 0,
+        },
+        { type: "end", truncated: false, atMs: 0 },
+      ]
+    );
+    const singlePath = join(directory, "single.gif");
+    const singleResult = await exportRecordingToGif(single, singlePath, { maxBytes: 4096, endHoldMs: 0 });
+    assert.equal(singleResult.frames, 1);
+    assert.ok(singleResult.bytes >= 4096);
+    assert.equal(singleResult.truncated, true);
+    assert.equal(singleResult.durationMs, 20);
+    const singleGif = decodeGif(await readFile(singlePath));
+    assert.equal(singleGif.frames[0]?.delayMs, 20);
+  } finally {
+    await manager.closeAll();
+    await rm(directory, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+test("Kitty 内联图片录制可导出 GIF，区间起点从 0 预热保留图片状态", { timeout: 120000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-record-gif-kitty-"));
+  try {
+    const redImage = `${apc(`a=T,f=100,i=7,C=1,c=2,r=2;${solidPng(255, 0, 0)}`)}`;
+    const greenImage = `${apc(`a=T,f=100,i=8,C=1,c=2,r=2;${solidPng(0, 255, 0)}`)}`;
+    const source = await recordingNamed(
+      directory,
+      "kitty.jsonl",
+      {
+        type: "header",
+        version: 2,
+        cols: 20,
+        rows: 8,
+        renderer: "dom",
+        profile: { name: "kitty-export", capabilities: { graphics: { kitty: true, sixel: true, iterm: true } } },
+      },
+      [
+        {
+          type: "output",
+          data: `${ESC}[?25l${ESC}[2J${ESC}[H\x1b[38;2;255;255;0mPRELUDE${ESC}[2;3H${redImage}`,
+          atMs: 0,
+        },
+        { type: "marker", name: "red", atMs: 100 },
+        {
+          type: "output",
+          data: `${ESC}[?25l${ESC}[2;3H${apc("a=d,d=A")}${greenImage}`,
+          atMs: 400,
+        },
+        { type: "marker", name: "green", atMs: 600 },
+        { type: "end", truncated: false, atMs: 800 },
+      ]
+    );
+    const fullPath = join(directory, "full.gif");
+    const full = await exportRecordingToGif(source, fullPath, {});
+    assert.ok(full.frames >= 2);
+    assert.ok(full.width > 0 && full.height > 0);
+    assert.equal(full.truncated, false);
+    assert.equal(full.sourceTruncated, false);
+    const fullGif = decodeGif(await readFile(fullPath));
+    assert.equal(fullGif.loop, 0);
+    assert.ok(countGifColor(fullGif.frames[0]!, reddish) > 50);
+    assert.equal(countGifColor(fullGif.frames[0]!, greenish), 0);
+    const lastFull = fullGif.frames.at(-1)!;
+    assert.ok(countGifColor(lastFull, greenish) > 50);
+    assert.equal(countGifColor(lastFull, reddish), 0);
+    // 起点之前的文字在两帧中都应保留。
+    assert.ok(countGifColor(fullGif.frames[0]!, yellowish) > 20);
+    assert.ok(countGifColor(lastFull, yellowish) > 20);
+
+    // fromMarker 起点为 600；若跳过 0..600 的事件，首帧不会包含绿色图片。
+    const rangePath = join(directory, "range.gif");
+    const ranged = await exportRecordingToGif(source, rangePath, { fromMarker: "green", toMarker: "green" });
+    assert.equal(ranged.startMs, 600);
+    assert.equal(ranged.endMs, 600);
+    assert.equal(ranged.frames, 1);
+    const rangeGif = decodeGif(await readFile(rangePath));
+    assert.ok(countGifColor(rangeGif.frames[0]!, greenish) > 50);
+    assert.equal(countGifColor(rangeGif.frames[0]!, reddish), 0);
+    assert.ok(countGifColor(rangeGif.frames[0]!, yellowish) > 20);
+
+    // CLI 成功路径：gif 格式、区间 marker 与 --loop=-1 一起生效。
+    const cliPath = join(directory, "cli.gif");
+    const cliRun = await run(
+      process.execPath,
+      [cli, "export", source, "--format", "gif", "--out", cliPath, "--from-marker", "green", "--loop=-1"],
+      { maxBuffer: 20 * 1024 * 1024 }
+    );
+    const payload = JSON.parse(cliRun.stdout) as {
+      ok: boolean;
+      data: { format: string; frames: number; startMs: number; truncated: boolean; sourceTruncated: boolean };
+    };
+    assert.equal(payload.ok, true);
+    assert.equal(payload.data.format, "gif");
+    assert.equal(payload.data.frames, 1);
+    assert.equal(payload.data.startMs, 600);
+    assert.equal(payload.data.truncated, false);
+    assert.equal(payload.data.sourceTruncated, false);
+    assert.equal(decodeGif(await readFile(cliPath)).loop, null);
+  } finally {
+    await rm(directory, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+test("GIF 导出在区间中途 resize 时固定画布并独立标记源录制截断", { timeout: 90000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-record-gif-resize-"));
+  try {
+    const source = await recordingNamed(
+      directory,
+      "resize.jsonl",
+      { type: "header", version: 2, cols: 20, rows: 8, renderer: "headless" },
+      [
+        { type: "output", data: "small", atMs: 0 },
+        { type: "resize", cols: 30, rows: 10, atMs: 200 },
+        { type: "output", data: "large", atMs: 600 },
+        { type: "marker", name: "done", atMs: 700 },
+        { type: "end", truncated: true, atMs: 800 },
+      ]
+    );
+    const gifPath = join(directory, "resize.gif");
+    const result = await exportRecordingToGif(source, gifPath, { minFrameMs: 150, endHoldMs: 50 });
+    assert.ok(result.frames >= 2);
+    assert.equal(result.truncated, false);
+    assert.equal(result.sourceTruncated, true);
+    const decoded = decodeGif(await readFile(gifPath));
+    assert.equal(decoded.frames.length, result.frames);
+    // 首帧画布为 20x8，后续 30x10 帧被左上对齐裁剪并填充背景。
+    assert.equal(decoded.width, result.width);
+    assert.equal(decoded.height, result.height);
+    for (const frame of decoded.frames) {
+      assert.equal(frame.width, decoded.width);
+      assert.equal(frame.height, decoded.height);
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true, maxRetries: 5 });
   }
 });

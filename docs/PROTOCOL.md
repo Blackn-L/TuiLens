@@ -63,6 +63,34 @@ preferentially, and the PTY write path never waits for a consumer.
 `mark` is an ID-based method: `{ id, name, label?, data? }` returns `{ atMs }`. It writes a bounded marker
 into an active recording and is a no-op returning the current relative time when recording is off.
 
+## Recording export
+
+`exportRecording` is a local file method:
+
+```json
+{
+  "path": "artifacts/session.recording.jsonl",
+  "out": "session.gif",
+  "format": "gif",
+  "fromMarker": "login",
+  "toMarker": "done",
+  "everyMs": 100,
+  "maxFrames": 120,
+  "loop": 0
+}
+```
+
+`format` is `cast`, `frames` or `gif`. `fromMs`/`toMs` and `fromMarker`/`toMarker` select an inclusive window for
+`frames` and `gif`; the two forms in each pair are mutually exclusive. Range fields are rejected for `cast`, and
+GIF-only fields are rejected for any non-`gif` format. Markers match by `name` or `label`, and `toMarker` takes the
+first match at or after the start. GIF-only fields are `minFrameMs` (20–5000), `maxIdleMs` (50–30000), `endHoldMs`
+(0–30000), `maxBytes` (4096–16777216) and `loop` (-1 or 0–65535). `everyMs` has a minimum of 50 for GIF and 100 for
+frames. The start must not be later than the end; otherwise the method fails with `INVALID_ARGUMENT`.
+
+The response mirrors the SDK result and adds `format`. `truncated` reports frame/byte limits; `sourceTruncated`
+reports the source recording independently. GIF export replays once from t=0 internally when the window starts later,
+preserving earlier text and inline-image state. See [Recording](RECORDING.md#gif).
+
 ## Exact targeting
 
 ```json
