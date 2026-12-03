@@ -767,6 +767,46 @@ test("recording HTML 报告解析 header、resize、exit 与 truncated", { timeo
   }
 });
 
+test("旧录制缺少 exit code 时报告按 -1 读取", { timeout: 30000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-html-legacy-exit-"));
+  try {
+    const path = join(directory, "legacy.recording.jsonl");
+    const lines = [
+      { type: "header", version: 2, cols: 20, rows: 4, renderer: "headless" },
+      { type: "output", data: "LEGACY", atMs: 10 },
+      { type: "exit", atMs: 20 },
+      { type: "end", truncated: false, atMs: 30 },
+    ];
+    await writeFile(path, `${lines.map((line) => JSON.stringify(line)).join("\n")}\n`);
+    const recording = await readRecordingReport(path);
+    assert.equal(recording.exitCode, -1);
+    const exit = recording.events.find((event) => event.type === "exit");
+    assert.ok(exit && exit.type === "exit");
+    assert.equal(exit.code, -1);
+    const report = await renderRecordingHtmlReport(path, { generatedAt: "2026-01-01T00:00:00.000Z" });
+    assert.equal(report.manifest.kind, "recording");
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("显式畸形的 exit code 仍被报告拒绝", { timeout: 30000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-html-bad-exit-"));
+  try {
+    const path = join(directory, "bad.recording.jsonl");
+    const lines = [
+      { type: "header", version: 2, cols: 20, rows: 4, renderer: "headless" },
+      { type: "output", data: "BAD", atMs: 10 },
+      { type: "exit", code: "7", atMs: 20 },
+      { type: "end", truncated: false, atMs: 30 },
+    ];
+    await writeFile(path, `${lines.map((line) => JSON.stringify(line)).join("\n")}\n`);
+    await assert.rejects(readRecordingReport(path), { code: "INVALID_RECORDING" });
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("recording HTML 报告展示 startedAt 与可跳转的 marker 锚点并转义 XSS", { timeout: 30000 }, async () => {
   const directory = await mkdtemp(join(tmpdir(), "tuilens-html-recording-marker-"));
   try {

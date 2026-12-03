@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.2
+
+### Fixed
+
+- Exit events no longer lose their `code`. When the PTY terminates without a numeric exit status, the recorder now
+  writes `code: -1` instead of omitting the field, and replay, `.cast`/frames/GIF export and recording reports accept
+  older recordings that already lack it. `-1` means the exit status is unknown; `SessionInfo.exitCode` uses the same
+  sentinel after such a termination. Previously TuiLens could write a recording that its own `INVALID_RECORDING`
+  parser rejected, blocking replay and export of the whole session.
+
 ## 0.7.1
 
 ### Added

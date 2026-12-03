@@ -207,8 +207,13 @@ function parseRecordingFile(text: string): ParsedRecording {
           : {}),
         atMs,
       });
-    } else if (item.type === "exit" && typeof item.code === "number") {
-      events.push({ type: "exit", code: item.code, atMs });
+    } else if (item.type === "exit") {
+      // 兼容旧版录制：PTY 未给出退出码时记录缺 code，按 -1 导出；显式 code 仍须为整数。
+      const code = item.code === undefined ? -1 : item.code;
+      if (typeof code !== "number" || !Number.isInteger(code)) {
+        throw new TuiLensError("INVALID_RECORDING", "录制事件格式不合法");
+      }
+      events.push({ type: "exit", code, atMs });
     } else {
       throw new TuiLensError("INVALID_RECORDING", "录制事件格式不合法");
     }

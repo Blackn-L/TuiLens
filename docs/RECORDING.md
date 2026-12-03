@@ -16,6 +16,8 @@ implicit image-mode mapping.
 
 The file limit is 4 KiB–64 MiB. Reaching capacity or discarding received output at close/failure marks it truncated.
 A missing end marker is incomplete, not a successful recording. Disabled recording performs no journal I/O.
+When the PTY terminates without a numeric status, the exit event carries `code: -1` (unknown); recordings written
+by older versions without `code` are read as `-1` by replay, export and reports.
 
 ## Markers
 

@@ -92,6 +92,75 @@ test("录制标记截断并在并发 append 与 close 时保留合法顺序", as
   }
 });
 
+test("退出码缺失时录制写出 -1 并可被自身回放", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-record-exit-code-"));
+  try {
+    const writer = await RecordingWriter.create(directory, "legacy-exit", header);
+    await writer.append({ type: "output", data: "bye" });
+    await writer.append({ type: "exit", code: undefined as unknown as number });
+    await writer.close();
+    const records = (await readFile(writer.path, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    assert.equal(records.find((record) => record.type === "exit")?.code, -1);
+
+    const memory = fake();
+    const result = await replayRecording(writer.path, {
+      artifactDir: directory,
+      engineFactory: async () => memory.engine,
+    });
+    assert.deepEqual(memory.calls.write, ["bye"]);
+    assert.equal(result.totalEvents, 3);
+  } finally {
+    await rm(directory, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+test("旧录制缺少 exit code 时仍可回放与导出 cast", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-record-legacy-exit-"));
+  try {
+    const path = await recording(directory, [
+      { type: "output", data: "legacy", atMs: 10 },
+      { type: "exit", atMs: 20 },
+      { type: "end", truncated: false, atMs: 30 },
+    ]);
+    const memory = fake();
+    const result = await replayRecording(path, {
+      artifactDir: directory,
+      engineFactory: async () => memory.engine,
+    });
+    assert.deepEqual(memory.calls.write, ["legacy"]);
+    assert.equal(result.totalEvents, 3);
+
+    const castPath = join(directory, "legacy.cast");
+    const cast = await exportRecordingToCast(path, castPath);
+    assert.equal(cast.events, 1);
+    assert.match(await readFile(castPath, "utf8"), /"legacy"/u);
+  } finally {
+    await rm(directory, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+test("显式畸形的 exit code 仍被回放与导出拒绝", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-record-bad-exit-code-"));
+  try {
+    for (const code of ["7", null, 1.5]) {
+      const path = await recording(directory, [
+        { type: "output", data: "x", atMs: 10 },
+        { type: "exit", code, atMs: 20 },
+        { type: "end", truncated: false, atMs: 30 },
+      ]);
+      await assert.rejects(replayRecording(path, { artifactDir: directory }), { code: "INVALID_RECORDING" });
+      await assert.rejects(exportRecordingToCast(path, join(directory, "bad.cast")), {
+        code: "INVALID_RECORDING",
+      });
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
 test("录制容量参数与大小上限拒绝超限数据", async () => {
   const directory = await mkdtemp(join(tmpdir(), "tuilens-record-cap-"));
   try {

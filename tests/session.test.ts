@@ -4,7 +4,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type { IPty } from "node-pty";
-import { ManagedSession, MAX_FRAME_HISTORY, type SessionEvent, type WatchEventName } from "../src/session/session.js";
+import {
+  ManagedSession,
+  MAX_FRAME_HISTORY,
+  type SessionEvent,
+  type SessionExitEvent,
+  type WatchEventName,
+} from "../src/session/session.js";
 import { SessionManager } from "../src/session/manager.js";
 import { ProtocolReplyGuard } from "../src/session/protocol-replies.js";
 import { createBrowserEngine } from "../src/engine/browser-engine.js";
@@ -20,7 +26,7 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
-function fixture(engine: TerminalEngine, path: string) {
+function fixture(engine: TerminalEngine, path: string, recorder?: RecordingWriter) {
   const data = new Set<(data: string) => void>();
   const exit = new Set<(event: { exitCode: number }) => void>();
   const written: string[] = [];
@@ -62,7 +68,8 @@ function fixture(engine: TerminalEngine, path: string) {
     },
     engine,
     pty,
-    path
+    path,
+    recorder
   );
   return {
     session,
@@ -254,6 +261,43 @@ test("会话退出订阅先处理最后输出，再通知 exit 和退出码", as
     assert.match(memory.current, /FINAL_OUTPUT/u);
   } finally {
     await f.session.close();
+  }
+});
+
+test("PTY 未提供退出码时按 -1 归一化并写入录制", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-session-exit-code-"));
+  const writer = await RecordingWriter.create(directory, "session-exit", {
+    type: "header",
+    version: 2,
+    cols: 10,
+    rows: 2,
+    renderer: "headless",
+  });
+  const memory = memoryEngine();
+  const f = fixture(memory.engine, directory, writer);
+  try {
+    const exited = new Promise<SessionExitEvent>((resolve) => {
+      f.session.subscribe(
+        (event) => {
+          if (event.type === "exit") resolve(event);
+        },
+        { coalesceMs: 0 }
+      );
+    });
+    for (const listener of f.exit) listener({ exitCode: undefined as unknown as number });
+    const exit = await exited;
+    assert.equal(exit.exitCode, -1);
+    assert.equal(f.session.info().exitCode, -1);
+    await writer.close();
+    const recorded = (await readFile(writer.path, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+      .find((record) => record.type === "exit");
+    assert.equal(recorded?.code, -1);
+  } finally {
+    await f.session.close();
+    await rm(directory, { recursive: true, force: true, maxRetries: 5 });
   }
 });
 

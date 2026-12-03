@@ -154,6 +154,8 @@ export class RecordingWriter {
 
   append(event: RecordedEvent): Promise<void> {
     if (this.closed || this.truncated) return Promise.resolve();
+    // 录制文件必须能被自身解析器完整读回；PTY 未给出退出码时统一写 -1。
+    if (event.type === "exit" && !Number.isInteger(event.code)) event = { ...event, code: -1 };
     if (event.type === "marker") {
       try {
         const marker = validateMarker(event.name, event.label, event.data);

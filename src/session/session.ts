@@ -199,16 +199,19 @@ export class ManagedSession {
     this.disposables.push(pty.onData((data) => this.receive(data)));
     this.disposables.push(
       pty.onExit(({ exitCode }) => {
+        // Windows 终止路径上 node-pty 可能不给退出码；录制与事件统一记为 -1，
+        // 避免写出自身 replay/export 解析器拒绝的 exit 事件。
+        const code = Number.isInteger(exitCode) ? exitCode : -1;
         this.exited = true;
         this.resolveExit();
         // 最后一批输出先入队；已退出状态只能在它完成后对外可见。
         this.sealBatch();
         void this.enqueue(async () => {
           this.details.status = "exited";
-          this.details.exitCode = exitCode;
+          this.details.exitCode = code;
           try {
-            await this.recorder?.append({ type: "exit", code: exitCode });
-            this.pushWatchEvent({ type: "exit", code: exitCode, atMs: this.currentAtMs() });
+            await this.recorder?.append({ type: "exit", code });
+            this.pushWatchEvent({ type: "exit", code, atMs: this.currentAtMs() });
             await this.recorder?.close();
           } finally {
             this.publishExit();
