@@ -95,6 +95,44 @@ Independent bounds apply before allocation: 4M pixels and 4096 pixels per side; 
 128 images; 256 placements; 65536 cumulative declared placement cells, including offscreen cells.
 PNG container/CRC validation precedes browser decoding. Old images are evicted when the cache fills.
 
+## Recording a range and exporting GIF
+
+Record with an image-capable profile, then export only the segment that matters:
+
+```sh
+tuilens launch --terminal-profile kitty --cols 80 --rows 24 --record -- node app.mjs
+tuilens mark <id> image-ready
+# ... exercise the UI ...
+tuilens mark <id> done
+tuilens export <recordingPath> --format gif --out image.gif --from-marker image-ready --to-marker done
+```
+
+`<recordingPath>` is returned by `launch` when recording is enabled. The range export replays from t=0 internally, so
+Kitty/SIXEL/iTerm2 images placed before `image-ready` are already present in the first GIF frame. Markers match by
+name or label; `--from-ms`/`--to-ms` are the time-based equivalents.
+
+```ts
+import { exportRecordingToGif, SessionManager } from "tuilens";
+
+const manager = new SessionManager({ artifactDir: "artifacts" });
+const session = await manager.launch({
+  command: "node",
+  args: ["app.mjs"],
+  terminalProfile: "kitty",
+  recording: {},
+});
+await manager.mark(session.id, "image-ready");
+// ... exercise the app ...
+await manager.mark(session.id, "done");
+await exportRecordingToGif(session.recordingPath!, "image.gif", {
+  fromMarker: "image-ready",
+  toMarker: "done",
+});
+await manager.close(session.id);
+```
+
+The same range flags work with `--format frames`; per-frame PNGs keep the image layers at full resolution.
+
 ## Capture
 
 ```json

@@ -21,14 +21,19 @@ export { replayRecording } from "./recording/replay.js";
 export {
   exportRecordingFrames,
   exportRecordingToCast,
+  exportRecordingToGif,
   MAX_EXPORT_FRAMES,
+  MAX_GIF_BYTES,
   previewText,
 } from "./recording/export.js";
 export type {
   CastExportOptions,
   CastExportResult,
+  ExportRangeOptions,
   FramesExportOptions,
   FramesExportResult,
+  GifExportOptions,
+  GifExportResult,
 } from "./recording/export.js";
 export { DEFAULT_TERMINAL_THEME } from "./engine/theme.js";
 export type { DefaultTerminalTheme } from "./engine/theme.js";

@@ -68,8 +68,19 @@ SDK：在 `SessionManager` 上调用 `await manager.replay(path, { untilMs, unti
 
 ## 导出
 
-`tuilens export <录制文件> --format cast|frames --out <路径>` 把录制转换为外部工具可用的格式。
+`tuilens export <录制文件> --format cast|frames|gif --out <路径>` 把录制转换为外部工具可用的格式。
 这是本地文件操作；`.cast` 导出不启动 daemon 或浏览器。
+
+### 区间裁剪
+
+`--from-ms`、`--to-ms`、`--from-marker` 与 `--to-marker` 为 `frames` 和 `gif` 选择包含端点的裁剪窗口。
+`--from-ms` 与 `--from-marker`、`--to-ms` 与 `--to-marker` 分别互斥。marker 按 `name` 或 `label` 精确匹配；
+`--to-marker` 取起点及之后的首次命中。未命中时返回 `INVALID_ARGUMENT`，并列出录制中最多 10 个可用 marker 名称。
+时间边界为 `0..604800000` 毫秒的整数，起点不能晚于终点。
+
+即使窗口从 0 之后开始，导出也会先从 t=0 顺序重放所有 `output` 与 `resize` 事件再采样，
+以还原文字、alternate screen、调色板以及此前放置的 Kitty/SIXEL/iTerm2 图片；
+裁剪后的导出从真实画面开始，而不是空白终端。`FramesExportResult` 与 `frames.json` 会带有 `startMs`、`endMs`。
 
 ### asciicast v2（`.cast`）
 
@@ -93,13 +104,48 @@ tuilens export artifacts/session.recording.jsonl --format frames --out frames/ -
 tuilens export artifacts/session.recording.jsonl --format frames --out frames/ --at-markers
 ```
 
-`--every-ms` 按固定间隔采样（最小 100 ms）；`--at-markers` 在每个 marker 时间点截帧，两者可组合。
-录制只顺序重放一次，不会每帧从头重放。输出 `frame-0001.png` 与 `frames.json` 清单（含 `atMs` 和可选 marker 标签）。
-同一毫秒的多条 marker 会聚合到同一帧：`marker` 保留第一条标签以向后兼容，`markers` 列出全部。
-默认上限 300 帧；`maxFrames` 可调低。只有达到该上限时 `frames.json` 才标记 `truncated`；
-源录制本身被标记截断时则通过 `sourceTruncated` 区分。
+`--every-ms` 从窗口起点按固定间隔采样（最小 100 ms）；`--at-markers` 截取窗口内每个 marker 时间点，
+两者可组合。录制只顺序重放一次，不会每帧从头重放。输出 `frame-0001.png` 与 `frames.json` 清单
+（含 `atMs`、窗口 `startMs`/`endMs` 和可选 marker 标签）。同一毫秒的多条 marker 会聚合到同一帧：
+`marker` 保留第一条标签以向后兼容，`markers` 列出全部。默认上限 300 帧；`maxFrames` 可调低。
+只有达到该上限时 `frames.json` 才标记 `truncated`；源录制本身被标记截断时则通过 `sourceTruncated` 区分。
 
-SDK：`exportRecordingFrames(recordingPath, outputDir, { everyMs, atMarkers, maxFrames, signal, onProgress })`。
+SDK：`exportRecordingFrames(recordingPath, outputDir, { everyMs, atMarkers, maxFrames, fromMs, toMs, fromMarker, toMarker, signal, onProgress })`。
+
+### GIF
+
+```sh
+tuilens export artifacts/session.recording.jsonl --format gif --out session.gif
+tuilens export artifacts/session.recording.jsonl --format gif --out session.gif --from-marker login --to-marker done
+tuilens export artifacts/session.recording.jsonl --format gif --out session.gif --every-ms 100 --max-frames 120
+```
+
+GIF 导出在单个浏览器引擎中顺序重放一次，并使用内置的纯 JS `gifenc` 编码，无需安装 ffmpeg 或 `agg`。
+截图包含 Kitty、SIXEL 与 iTerm2 图片。每帧独立生成 256 色 `rgb565` 调色板，彩色图片不会被首帧全局调色板压暗。
+连续相同像素帧会合并到上一帧的停留时间；超过 `maxIdleMs` 的停顿会被压缩。
+若只使用 `atMarkers` 采样且窗口内没有 marker，导出会返回 `INVALID_ARGUMENT`。
+
+| 选项          | 默认值              | 行为                                                                 |
+| ------------- | ------------------- | -------------------------------------------------------------------- |
+| `everyMs`     | 变化驱动            | 固定采样间隔毫秒；最小 50。与 `atMarkers` 均未指定时按画面变化采样。 |
+| `atMarkers`   | `false`             | 仅在窗口内 marker 时刻采帧，可与 `everyMs` 组合。                    |
+| `minFrameMs`  | `80`                | 同一窗口（20–5000 ms）内的密集刷屏只保留窗口末尾状态。               |
+| `maxIdleMs`   | `1500`              | 相邻帧间隔上限（50–30000 ms），超出部分被压缩。                      |
+| `endHoldMs`   | `1000`              | 最后一帧停留时长（0–30000 ms）；低于 20 ms 时按 GIF 最小延迟 20 ms 输出。 |
+| `maxFrames`   | `200`               | 硬上限 300；超过时 `truncated` 为 true。                             |
+| `maxBytes`    | `16777216`（16 MiB） | 4096 字节–16 MiB；超过时停止追加后续帧并设置 `truncated`。          |
+| `loop`        | `0`                 | `0` 无限循环，`-1` 不写循环扩展，正整数表示重复次数。               |
+
+首帧尺寸固定为 GIF 逻辑画布。后续 `resize` 改变尺寸时，新帧左上角对齐、超出部分安全裁剪，
+其余区域用默认终端背景填充。`truncated` 反映 `maxFrames` 采样上限或 `maxBytes` 字节上限，
+包括最终帧使文件达到字节上限的情况；`sourceTruncated` 独立反映源录制是否截断。
+`durationMs` 为按厘秒取整、合并与停顿压缩后的实际编码播放时长。
+
+SDK：`exportRecordingToGif(recordingPath, outputPath, { fromMs, toMs, fromMarker, toMarker, everyMs, atMarkers, minFrameMs, maxIdleMs, endHoldMs, maxFrames, maxBytes, loop, signal, onProgress })`
+返回 `{ path, width, height, frames, durationMs, bytes, startMs, endMs, truncated, sourceTruncated }`。
+CLI 成功输出为 `{ "ok": true, "data": { "format": "gif", ... } }`。
+区间参数与 `exportRecordingFrames` 共享 `ExportRangeOptions`。两个 SDK 导出函数都接受可选的
+`engineFactory`，供测试或自定义渲染使用；缺省启动内置浏览器引擎。
 
 ## 场景
 

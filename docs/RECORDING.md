@@ -74,8 +74,21 @@ Invalid values fail before any engine is created.
 
 ## Export
 
-`tuilens export <recording> --format cast|frames --out <path>` converts a recording for external tooling.
+`tuilens export <recording> --format cast|frames|gif --out <path>` converts a recording for external tooling.
 It is a local file operation; it never starts the daemon or a browser for `.cast`.
+
+### Range slicing
+
+`--from-ms`, `--to-ms`, `--from-marker` and `--to-marker` select an inclusive time window for `frames` and `gif`.
+`--from-ms`/`--from-marker` and `--to-ms`/`--to-marker` are pairs: the two forms in each pair are mutually exclusive.
+Markers match by `name` or `label`; `--to-marker` takes the first match at or after the start. A missing marker fails
+with `INVALID_ARGUMENT` and lists up to ten available marker names. Time bounds are integers in `0..604800000` ms,
+and the start must not be later than the end.
+
+Even when the window starts after 0, export replays every `output` and `resize` event from t=0 before sampling.
+This restores text, alternate-screen state, palette changes and Kitty/SIXEL/iTerm2 images placed earlier, so a clipped
+export starts from the real screen instead of an empty terminal. `FramesExportResult` and `frames.json` expose `startMs`
+and `endMs`.
 
 ### asciicast v2 (`.cast`)
 
@@ -100,15 +113,52 @@ tuilens export artifacts/session.recording.jsonl --format frames --out frames/ -
 tuilens export artifacts/session.recording.jsonl --format frames --out frames/ --at-markers
 ```
 
-`--every-ms` samples at a fixed interval (minimum 100 ms); `--at-markers` captures each marker time point.
-Both may be combined. The recording is replayed once in order, never from the start per frame. Output is
-`frame-0001.png` plus a `frames.json` manifest with `atMs` and the optional marker label. Several markers at
-the same millisecond collapse into one frame: `marker` keeps the first label for compatibility and `markers`
-lists all of them. The default cap is 300 frames; `maxFrames` can lower it. `frames.json` reports
-`truncated` only when that cap was reached, and `sourceTruncated` when the source recording itself was
-marked truncated.
+`--every-ms` samples at a fixed interval (minimum 100 ms) starting at the window start; `--at-markers` captures each
+marker time point inside the window. Both may be combined. The recording is replayed once in order, never from the
+start per frame. Output is `frame-0001.png` plus a `frames.json` manifest with `atMs`, the window (`startMs`,
+`endMs`) and the optional marker label. Several markers at the same millisecond collapse into one frame: `marker`
+keeps the first label for compatibility and `markers` lists all of them. The default cap is 300 frames; `maxFrames`
+can lower it. `frames.json` reports `truncated` only when that cap was reached, and `sourceTruncated` when the source
+recording itself was marked truncated.
 
-SDK: `exportRecordingFrames(recordingPath, outputDir, { everyMs, atMarkers, maxFrames, signal, onProgress })`.
+SDK: `exportRecordingFrames(recordingPath, outputDir, { everyMs, atMarkers, maxFrames, fromMs, toMs, fromMarker, toMarker, signal, onProgress })`.
+
+### GIF
+
+```sh
+tuilens export artifacts/session.recording.jsonl --format gif --out session.gif
+tuilens export artifacts/session.recording.jsonl --format gif --out session.gif --from-marker login --to-marker done
+tuilens export artifacts/session.recording.jsonl --format gif --out session.gif --every-ms 100 --max-frames 120
+```
+
+GIF export replays the recording once in a single browser engine and encodes frames with the bundled pure-JS
+`gifenc` encoder. ffmpeg and `agg` are not required. Screenshots include Kitty, SIXEL and iTerm2 images. Each frame
+gets its own 256-color `rgb565` palette, so colorful images are not forced into the first frame's palette. Identical
+consecutive frames are merged into the previous frame's delay, and gaps longer than `maxIdleMs` are compressed.
+If `atMarkers` is the only sampling mode and the window contains no markers, export fails with `INVALID_ARGUMENT`.
+
+| Option        | Default            | Behavior                                                                             |
+| ------------- | ------------------ | ------------------------------------------------------------------------------------ |
+| `everyMs`     | change-driven      | Fixed sampling interval in ms; minimum 50. Without it (and without `atMarkers`), samples follow screen changes. |
+| `atMarkers`   | `false`            | Sample marker times inside the window; combinable with `everyMs`.                    |
+| `minFrameMs`  | `80`               | Bursts inside one window (20–5000 ms) keep only the window's final state.            |
+| `maxIdleMs`   | `1500`             | Clamp adjacent-frame gaps (50–30000 ms) to remove long idle pauses.                  |
+| `endHoldMs`   | `1000`             | Final-frame hold (0–30000 ms); values below 20 ms use the GIF minimum of 20 ms.     |
+| `maxFrames`   | `200`              | Hard cap 300; exceeding it sets `truncated`.                                         |
+| `maxBytes`    | `16777216` (16 MiB) | 4096 bytes–16 MiB; exceeding it stops appending frames and sets `truncated`.        |
+| `loop`        | `0`                | `0` loops forever, `-1` omits the loop extension, a positive value is the repeat count. |
+
+The first frame fixes the logical canvas. If a later `resize` changes dimensions, the new frame is aligned to the
+top-left, cropped safely and the remaining area is filled with the default terminal background. `truncated` reports
+the `maxFrames` sample cap or a `maxBytes` hit, including when the final frame brings the encoded file to the cap;
+`sourceTruncated` independently reports a truncated source recording. `durationMs` is the encoded playback duration
+after centisecond rounding, frame merging and idle compression.
+
+SDK: `exportRecordingToGif(recordingPath, outputPath, { fromMs, toMs, fromMarker, toMarker, everyMs, atMarkers, minFrameMs, maxIdleMs, endHoldMs, maxFrames, maxBytes, loop, signal, onProgress })`
+returns `{ path, width, height, frames, durationMs, bytes, startMs, endMs, truncated, sourceTruncated }`.
+CLI success output wraps the same fields in `{ "ok": true, "data": { "format": "gif", ... } }`.
+Range options are shared with `exportRecordingFrames` through `ExportRangeOptions`. Both SDK exporters accept
+an optional `engineFactory` for tests or custom renderers; the default starts the bundled browser engine.
 
 ## Scenarios
 

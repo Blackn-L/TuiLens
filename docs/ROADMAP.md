@@ -23,6 +23,15 @@
   in scenario reports, and the `tuilens/testing` harness with `expectLink` / `expectClipboard` (0.7.0).
 - Recording `startedAt` and bounded business markers, asciicast v2 and bounded PNG frame export, and
   `watch` event streaming with opt-in interaction evidence (0.7.0).
+- Recording range slicing (`--from-ms`/`--to-ms`, `--from-marker`/`--to-marker`) and native GIF export with
+  per-frame 256-color palettes, frame dedupe, idle compression and bounded frame/byte output (0.7.1).
+
+## 0.7.1
+
+0.7.1 adds range slicing and native GIF export for image-aware recordings. A window starting after 0 replays from
+t=0 first, so earlier text and Kitty/SIXEL/iTerm2 images survive. `--format gif` needs no ffmpeg or `agg`; it uses
+change-driven sampling, per-frame palettes, identical-frame merging, resize-safe canvases and `maxFrames`/`maxBytes`
+bounds. See [Recording](RECORDING.md#gif) and [Images](IMAGES.md#recording-a-range-and-exporting-gif).
 
 ## 0.7.0
 
@@ -34,8 +43,8 @@ See [Testing fixtures](TESTING.md), [Images](IMAGES.md), [Recording](RECORDING.m
 ## 0.5.x plan
 
 0.5.1–0.5.5 are landed. Version 0.6.0 completed the architecture and reporting work, 0.6.1 added MCP
-session ownership and explicit handoff, and the current release, 0.7.0, delivers the terminal protocol,
-replay seeking, step diff and testing fixture work listed under Implemented.
+session ownership and explicit handoff, and the current release, 0.7.1, delivers range slicing and native
+GIF export on top of the 0.7.0 terminal protocol, replay seeking, step diff and testing fixture work.
 
 ### 0.5.0 Delivery foundation (landed)
 

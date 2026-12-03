@@ -105,6 +105,44 @@ PNG 完整签名、分块边界、CRC 与结束块在浏览器解码前校验，
 达到图片缓存上限时逐出最旧图像及其放置，已移出缓冲区的直接放置自动释放。
 超大或不支持的请求按协议返回错误；`q=2` 请求不会收到响应。
 
+## 截取区间并导出 GIF
+
+用支持图片的 profile 录制，然后只导出真正需要的片段：
+
+```sh
+tuilens launch --terminal-profile kitty --cols 80 --rows 24 --record -- node app.mjs
+tuilens mark <id> image-ready
+# ... 操作应用 ...
+tuilens mark <id> done
+tuilens export <录制路径> --format gif --out image.gif --from-marker image-ready --to-marker done
+```
+
+开启录制后，`launch` 返回的结果包含 `<录制路径>`。区间导出会在内部从 t=0 预热重放，
+因此 `image-ready` 之前放置的 Kitty/SIXEL/iTerm2 图片已存在于 GIF 首帧。marker 按名称或 label 匹配；
+`--from-ms`/`--to-ms` 是等价的按时间定位方式。
+
+```ts
+import { exportRecordingToGif, SessionManager } from "tuilens";
+
+const manager = new SessionManager({ artifactDir: "artifacts" });
+const session = await manager.launch({
+  command: "node",
+  args: ["app.mjs"],
+  terminalProfile: "kitty",
+  recording: {},
+});
+await manager.mark(session.id, "image-ready");
+// ... 操作应用 ...
+await manager.mark(session.id, "done");
+await exportRecordingToGif(session.recordingPath!, "image.gif", {
+  fromMarker: "image-ready",
+  toMarker: "done",
+});
+await manager.close(session.id);
+```
+
+同一组区间参数也适用于 `--format frames`；逐帧 PNG 会保留图片层的完整分辨率。
+
 ## 区域截图
 
 `observe` 的 `region` 使用从 0 起算的字符格坐标：
