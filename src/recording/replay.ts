@@ -63,7 +63,8 @@ const event = z.discriminatedUnion("type", [
       atMs: time,
     })
     .strict(),
-  z.object({ type: z.literal("exit"), code: z.number().int(), atMs: time }).strict(),
+  // 旧版录制在 PTY 未给出退出码时可能缺少 code；按未知退出码 -1 兼容读取。
+  z.object({ type: z.literal("exit"), code: z.number().int().default(-1), atMs: time }).strict(),
   z.object({ type: z.literal("end"), truncated: z.boolean(), atMs: time }).strict(),
 ]);
 export interface ReplayResult {

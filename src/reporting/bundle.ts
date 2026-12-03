@@ -443,9 +443,12 @@ function parseRecord(line: string): ParsedRecord {
     case "resize":
       if (!validColumns(record.cols) || !validRows(record.rows)) throw invalidRecord();
       return { type: "resize", atMs: record.atMs, cols: record.cols, rows: record.rows };
-    case "exit":
+    case "exit": {
+      // 旧版录制可能缺少 code（PTY 未提供退出码）；缺省按 -1 生成报告，显式值仍须为整数。
+      if (record.code === undefined) return { type: "exit", atMs: record.atMs, code: -1 };
       if (typeof record.code !== "number" || !Number.isInteger(record.code)) throw invalidRecord();
       return { type: "exit", atMs: record.atMs, code: record.code };
+    }
     case "end":
       if (typeof record.truncated !== "boolean") throw invalidRecord();
       return { type: "end", atMs: record.atMs, truncated: record.truncated };

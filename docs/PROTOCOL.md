@@ -54,7 +54,8 @@ switches the same stream to raw events:
 
 Each event arrives on the `exit` channel with a discriminated `type`: `output` (raw ANSI chunk plus `atMs`),
 `input` (the action plus `atMs`), `resize` (`cols`, `rows`, `atMs`), `marker` (`name`, `label?`, `data?`, `atMs`),
-`dropped` (`droppedEvents`, `droppedBytes`, `atMs`) and `exit` (`code`, `atMs`). `includeFrames: true` also
+`dropped` (`droppedEvents`, `droppedBytes`, `atMs`) and `exit` (`code`, `atMs`). A termination without a numeric
+PTY status is reported as `code: -1` (unknown). `includeFrames: true` also
 emits compact `frame` events. `text` and `paste` input is redacted to a length summary unless
 `includeInputText: true`. Every subscriber keeps an independent bounded queue (256 events or 2 MiB); when it
 fills, the oldest `output` block is dropped and a `dropped` event is emitted. Resize and exit are retained

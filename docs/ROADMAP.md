@@ -25,6 +25,14 @@
   `watch` event streaming with opt-in interaction evidence (0.7.0).
 - Recording range slicing (`--from-ms`/`--to-ms`, `--from-marker`/`--to-marker`) and native GIF export with
   per-frame 256-color palettes, frame dedupe, idle compression and bounded frame/byte output (0.7.1).
+- Recording exit events without a numeric PTY status are normalized to `-1`, and existing recordings that lack
+  `code` are accepted by replay, export and recording reports (0.7.2).
+
+## 0.7.2
+
+0.7.2 fixes a recording round-trip edge case: a session that exits without a numeric PTY status could produce an
+`exit` event with no `code`, which replay and export then rejected as `INVALID_RECORDING`. The recorder now writes
+`-1`, and recordings without `code` are read as `-1` by replay, export and recording reports.
 
 ## 0.7.1
 
@@ -43,8 +51,8 @@ See [Testing fixtures](TESTING.md), [Images](IMAGES.md), [Recording](RECORDING.m
 ## 0.5.x plan
 
 0.5.1–0.5.5 are landed. Version 0.6.0 completed the architecture and reporting work, 0.6.1 added MCP
-session ownership and explicit handoff, and the current release, 0.7.1, delivers range slicing and native
-GIF export on top of the 0.7.0 terminal protocol, replay seeking, step diff and testing fixture work.
+session ownership and explicit handoff, and the current release, 0.7.2, fixes a recording round-trip edge
+case on top of 0.7.1's range slicing and native GIF export.
 
 ### 0.5.0 Delivery foundation (landed)
 

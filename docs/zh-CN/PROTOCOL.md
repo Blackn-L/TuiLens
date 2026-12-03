@@ -52,6 +52,7 @@ MCP 实例在鉴权帧的 `ownerId` 字段中附带私有 UUID，并要求 `auth
 每个事件通过 `exit` 通道到达，并用 `type` 区分：`output`（原始 ANSI 块 + `atMs`）、`input`
 （动作 + `atMs`）、`resize`（`cols`、`rows`、`atMs`）、`marker`（`name`、`label?`、`data?`、`atMs`）、
 `dropped`（`droppedEvents`、`droppedBytes`、`atMs`）和 `exit`（`code`、`atMs`）。
+PTY 未提供数字退出码时记为 `code: -1`（未知）。
 `includeFrames: true` 会额外推送 compact `frame`。`text`/`paste` 输入默认脱敏为长度摘要，
 `includeInputText: true` 才携带明文。每个订阅者维护独立有界队列（256 条或 2 MiB）；队列满时丢弃最旧的
 `output` 块并发出 `dropped` 事件。resize 与 exit 优先保留，PTY 写入路径绝不等待消费端。
