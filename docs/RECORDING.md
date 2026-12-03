@@ -157,7 +157,8 @@ after centisecond rounding, frame merging and idle compression.
 SDK: `exportRecordingToGif(recordingPath, outputPath, { fromMs, toMs, fromMarker, toMarker, everyMs, atMarkers, minFrameMs, maxIdleMs, endHoldMs, maxFrames, maxBytes, loop, signal, onProgress })`
 returns `{ path, width, height, frames, durationMs, bytes, startMs, endMs, truncated, sourceTruncated }`.
 CLI success output wraps the same fields in `{ "ok": true, "data": { "format": "gif", ... } }`.
-Range options are shared with `exportRecordingFrames` through `ExportRangeOptions`.
+Range options are shared with `exportRecordingFrames` through `ExportRangeOptions`. Both SDK exporters accept
+an optional `engineFactory` for tests or custom renderers; the default starts the bundled browser engine.
 
 ## Scenarios
 

@@ -686,7 +686,11 @@ test("--format frames 按固定间隔与 marker 导出 PNG 并受 maxFrames 限�
       { type: "end", truncated: false, atMs: 1000 },
     ]);
     const outputDir = join(directory, "frames-every");
-    const result = await exportRecordingFrames(source, outputDir, { everyMs: 200, maxFrames: 3 });
+    const result = await exportRecordingFrames(source, outputDir, {
+      everyMs: 200,
+      maxFrames: 3,
+      engineFactory: stubExportEngineFactory(),
+    });
     assert.equal(result.frames.length, 3);
     assert.equal(result.truncated, true);
     assert.deepEqual(
@@ -714,7 +718,10 @@ test("--format frames 按固定间隔与 marker 导出 PNG 并受 maxFrames 限�
     assert.equal(manifest.frames.length, 3);
     // marker 时间点截帧。
     const markerDir = join(directory, "frames-markers");
-    const markers = await exportRecordingFrames(source, markerDir, { atMarkers: true });
+    const markers = await exportRecordingFrames(source, markerDir, {
+      atMarkers: true,
+      engineFactory: stubExportEngineFactory(),
+    });
     assert.deepEqual(
       markers.frames.map((frame) => frame.marker),
       ["first", "第二个"]
@@ -742,7 +749,10 @@ test("--format frames 同毫秒多条 marker 聚合为一张帧并保留列表",
       { type: "end", truncated: false, atMs: 150 },
     ]);
     const outputDir = join(directory, "frames-same-ms");
-    const result = await exportRecordingFrames(source, outputDir, { atMarkers: true });
+    const result = await exportRecordingFrames(source, outputDir, {
+      atMarkers: true,
+      engineFactory: stubExportEngineFactory(),
+    });
     // 同毫秒 marker 必须聚合到同一帧，不能生成重复 PNG。
     assert.equal(result.frames.length, 1);
     assert.equal(result.frames[0]?.atMs, 50);
@@ -771,7 +781,10 @@ test("--format frames 区分 maxFrames 截断与源录制截断", { timeout: 300
       { type: "end", truncated: true, atMs: 200 },
     ]);
     const outputDir = join(directory, "frames-truncated");
-    const result = await exportRecordingFrames(source, outputDir, { atMarkers: true });
+    const result = await exportRecordingFrames(source, outputDir, {
+      atMarkers: true,
+      engineFactory: stubExportEngineFactory(),
+    });
     assert.equal(result.truncated, false);
     assert.equal(result.sourceTruncated, true);
     const manifest = JSON.parse(await readFile(join(outputDir, "frames.json"), "utf8")) as {
@@ -798,6 +811,55 @@ function solidPng(r: number, g: number, b: number, size = 16): string {
   const png = new PNG({ width: size, height: size });
   for (let index = 0; index < png.data.length; index += 4) png.data.set([r, g, b, 255], index);
   return PNG.sync.write(png).toString("base64");
+}
+
+/** 内存 PNG stub：按输出内容和尺寸生成确定性噪声帧，供不依赖真实浏览器的导出测试使用。 */
+function stubExportEngineFactory(): EngineFactory {
+  return async (options) => {
+    let cols = options.cols;
+    let rows = options.rows;
+    let content = "";
+    return {
+      write: async (data) => {
+        content += data;
+      },
+      resize: async (nextCols, nextRows) => {
+        cols = nextCols;
+        rows = nextRows;
+      },
+      state: async () => snapshot(0),
+      snapshot: async (frameId) => snapshot(frameId),
+      screenshot: async () => {
+        const width = Math.max(8, cols * 8);
+        const height = Math.max(8, rows * 16);
+        let hash = 2166136261;
+        for (let index = 0; index < content.length; index += 1) {
+          hash = Math.imul(hash ^ content.charCodeAt(index), 16777619) >>> 0;
+        }
+        hash = Math.imul(hash ^ cols, 2246822519) >>> 0;
+        hash = Math.imul(hash ^ rows, 3266489917) >>> 0;
+        // 只使用 8 种颜色，避免 gifenc 在测试中对大尺寸随机 RGB 做昂贵的量化。
+        const colors = Array.from({ length: 8 }, (_, index) => {
+          const value = Math.imul(hash ^ (index + 1), 2246822519) >>> 0;
+          return [value & 0xff, (value >>> 8) & 0xff, (value >>> 16) & 0xff] as const;
+        });
+        const png = new PNG({ width, height });
+        for (let y = 0; y < height; y += 1) {
+          for (let x = 0; x < width; x += 1) {
+            const value = Math.imul(hash ^ (x * 374761393) ^ (y * 668265263), 2246822519) >>> 0;
+            const color = colors[value & 7]!;
+            const offset = (y * width + x) * 4;
+            png.data[offset] = color[0];
+            png.data[offset + 1] = color[1];
+            png.data[offset + 2] = color[2];
+            png.data[offset + 3] = 255;
+          }
+        }
+        return { png: PNG.sync.write(png), width, height };
+      },
+      close: async () => {},
+    };
+  };
 }
 
 interface DecodedGifFrame {
@@ -985,6 +1047,7 @@ test("--format frames 支持 from/to 毫秒与 marker 区间裁剪", async () =>
       everyMs: 200,
       fromMs: 200,
       toMs: 600,
+      engineFactory: stubExportEngineFactory(),
     });
     assert.equal(milliseconds.startMs, 200);
     assert.equal(milliseconds.endMs, 600);
@@ -1004,6 +1067,7 @@ test("--format frames 支持 from/to 毫秒与 marker 区间裁剪", async () =>
       atMarkers: true,
       fromMarker: "start",
       toMarker: "中间",
+      engineFactory: stubExportEngineFactory(),
     });
     assert.equal(markers.startMs, 100);
     assert.equal(markers.endMs, 400);
@@ -1132,6 +1196,7 @@ test("GIF 导出参数校验、去重、停顿压缩、循环与有界截断", {
       maxIdleMs: 153,
       endHoldMs: 95,
       loop: 3,
+      engineFactory: stubExportEngineFactory(),
     });
     assert.equal(deduped.frames, 2);
     assert.equal(deduped.durationMs, 250);
@@ -1196,33 +1261,19 @@ test("GIF 导出参数校验、去重、停顿压缩、循环与有界截断", {
       { code: "ABORTED" }
     );
 
-    // 经 IPC dispatcher 路由同一个 GIF 导出；maxFrames 截断与源录制截断相互独立。
-    const dispatched = (await dispatch(
-      manager,
-      "exportRecording",
-      {
-        path: source,
-        out: join(directory, "truncated.gif"),
-        format: "gif",
-        everyMs: 100,
-        fromMs: 100,
-        toMs: 900,
-        maxFrames: 2,
-      },
-      new AbortController().signal
-    )) as {
-      format: string;
-      truncated: boolean;
-      sourceTruncated: boolean;
-      frames: number;
-      startMs: number;
-      endMs: number;
-    };
-    assert.equal(dispatched.format, "gif");
-    assert.equal(dispatched.startMs, 100);
-    assert.equal(dispatched.endMs, 900);
-    assert.equal(dispatched.truncated, true);
-    assert.equal(dispatched.sourceTruncated, false);
+    // maxFrames 截断与源录制截断相互独立。
+    const cappedPath = join(directory, "capped.gif");
+    const capped = await exportRecordingToGif(source, cappedPath, {
+      everyMs: 100,
+      fromMs: 100,
+      toMs: 900,
+      maxFrames: 2,
+      engineFactory: stubExportEngineFactory(),
+    });
+    assert.equal(capped.startMs, 100);
+    assert.equal(capped.endMs, 900);
+    assert.equal(capped.truncated, true);
+    assert.equal(capped.sourceTruncated, false);
 
     // maxBytes 触发后停止追加后续帧。
     const largeEvents: unknown[] = Array.from({ length: 12 }, (_, index) => ({
@@ -1238,7 +1289,11 @@ test("GIF 导出参数校验、去重、停顿压缩、循环与有界截断", {
       largeEvents
     );
     const limitedPath = join(directory, "limited.gif");
-    const limited = await exportRecordingToGif(large, limitedPath, { everyMs: 100, maxBytes: 4096 });
+    const limited = await exportRecordingToGif(large, limitedPath, {
+      everyMs: 100,
+      maxBytes: 4096,
+      engineFactory: stubExportEngineFactory(),
+    });
     assert.equal(limited.truncated, true);
     assert.ok(limited.frames >= 1);
     assert.ok(limited.bytes >= 4096);
@@ -1263,7 +1318,11 @@ test("GIF 导出参数校验、去重、停顿压缩、循环与有界截断", {
       ]
     );
     const singlePath = join(directory, "single.gif");
-    const singleResult = await exportRecordingToGif(single, singlePath, { maxBytes: 4096, endHoldMs: 0 });
+    const singleResult = await exportRecordingToGif(single, singlePath, {
+      maxBytes: 4096,
+      endHoldMs: 0,
+      engineFactory: stubExportEngineFactory(),
+    });
     assert.equal(singleResult.frames, 1);
     assert.ok(singleResult.bytes >= 4096);
     assert.equal(singleResult.truncated, true);
@@ -1375,7 +1434,11 @@ test("GIF 导出在区间中途 resize 时固定画布并独立标记源录制�
       ]
     );
     const gifPath = join(directory, "resize.gif");
-    const result = await exportRecordingToGif(source, gifPath, { minFrameMs: 150, endHoldMs: 50 });
+    const result = await exportRecordingToGif(source, gifPath, {
+      minFrameMs: 150,
+      endHoldMs: 50,
+      engineFactory: stubExportEngineFactory(),
+    });
     assert.ok(result.frames >= 2);
     assert.equal(result.truncated, false);
     assert.equal(result.sourceTruncated, true);

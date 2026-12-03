@@ -144,7 +144,8 @@ GIF 导出在单个浏览器引擎中顺序重放一次，并使用内置的纯 
 SDK：`exportRecordingToGif(recordingPath, outputPath, { fromMs, toMs, fromMarker, toMarker, everyMs, atMarkers, minFrameMs, maxIdleMs, endHoldMs, maxFrames, maxBytes, loop, signal, onProgress })`
 返回 `{ path, width, height, frames, durationMs, bytes, startMs, endMs, truncated, sourceTruncated }`。
 CLI 成功输出为 `{ "ok": true, "data": { "format": "gif", ... } }`。
-区间参数与 `exportRecordingFrames` 共享 `ExportRangeOptions`。
+区间参数与 `exportRecordingFrames` 共享 `ExportRangeOptions`。两个 SDK 导出函数都接受可选的
+`engineFactory`，供测试或自定义渲染使用；缺省启动内置浏览器引擎。
 
 ## 场景
 

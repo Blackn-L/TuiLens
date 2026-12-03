@@ -6,7 +6,7 @@ import { DEFAULT_TERMINAL_THEME } from "../engine/theme.js";
 import { createBrowserEngine } from "../engine/browser-engine.js";
 import { readBoundedFile } from "../core/bounded-file.js";
 import { TuiLensError } from "../core/errors.js";
-import type { InputAction, TerminalEngine } from "../core/types.js";
+import type { BrowserEngineOptions, EngineFactory, InputAction, TerminalEngine } from "../core/types.js";
 import type { RecordingTerminalProfile } from "./replay.js";
 
 const require = createRequire(import.meta.url);
@@ -15,8 +15,6 @@ const MAX_CAST_DATA_CHARS = 1024 * 1024;
 export const MAX_EXPORT_FRAMES = 300;
 /** GIF 输出字节硬上限；与协议层校验保持一致。 */
 export const MAX_GIF_BYTES = 16 * 1024 * 1024;
-/** 单帧截图的 PNG 字节上限，与截图路径一致。 */
-const MAX_FRAME_PNG_BYTES = 32 * 1024 * 1024;
 /** 与录制/回放时间轴一致，避免超大 toMs 让固定间隔采样退化为死循环。 */
 const MAX_EXPORT_RANGE_MS = 7 * 24 * 60 * 60 * 1000;
 const MIN_GIF_EVERY_MS = 50;
@@ -61,6 +59,8 @@ export interface FramesExportOptions extends ExportRangeOptions {
   atMarkers?: boolean;
   /** 默认 300。 */
   maxFrames?: number;
+  /** 可选引擎工厂；测试或自定义渲染使用，缺省启动内置浏览器引擎。 */
+  engineFactory?: EngineFactory;
   signal?: AbortSignal;
   onProgress?: (current: number, total: number) => void;
 }
@@ -82,6 +82,8 @@ export interface GifExportOptions extends ExportRangeOptions {
   maxBytes?: number;
   /** 0 无限循环（默认）；-1 不写入循环扩展；正整数表示重复次数。 */
   loop?: number;
+  /** 可选引擎工厂；测试或自定义渲染使用，缺省启动内置浏览器引擎。 */
+  engineFactory?: EngineFactory;
   signal?: AbortSignal;
   onProgress?: (current: number, total: number) => void;
 }
@@ -303,15 +305,19 @@ export function resolveExportWindow(
   return { startMs, endMs };
 }
 
-async function createExportEngine(header: ParsedRecording["header"]): Promise<TerminalEngine> {
-  return createBrowserEngine({
+async function createExportEngine(
+  header: ParsedRecording["header"],
+  engineFactory?: EngineFactory
+): Promise<TerminalEngine> {
+  const options: BrowserEngineOptions = {
     cols: header.cols,
     rows: header.rows,
     onData: () => {},
     ...(header.profile ? { profile: header.profile as never } : {}),
     // 录制时的 headless 无法截图；导出帧需要可视化层，统一升级为 dom。
     renderer: header.renderer === "webgl" ? "webgl" : "dom",
-  });
+  };
+  return engineFactory ? engineFactory(options) : createBrowserEngine(options);
 }
 
 /** 剥离 ANSI 控制序列并折叠为单行；用于 --include-input-text 的受控预览。 */
@@ -460,7 +466,7 @@ export async function exportRecordingFrames(
   const selected = [...times.entries()].sort((left, right) => left[0] - right[0]).slice(0, maxFrames);
   await mkdir(target, { recursive: true, mode: 0o700 });
   const frames: FramesExportResult["frames"] = [];
-  const engine = await createExportEngine(header);
+  const engine = await createExportEngine(header, options.engineFactory);
   try {
     let cursor = 0;
     for (const [index, [atMs, markers]] of selected.entries()) {
@@ -723,7 +729,7 @@ export async function exportRecordingToGif(
   const selected = sampleTimes.slice(0, maxFrames);
   const { GIFEncoder, quantize, applyPalette } = loadGifenc();
   const gif = GIFEncoder();
-  const engine = await createExportEngine(header);
+  const engine = await createExportEngine(header, options.engineFactory);
   const background = themeBackgroundRgb();
   let cursor = 0;
   let canvasWidth = 0;
