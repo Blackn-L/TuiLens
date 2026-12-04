@@ -1,5 +1,7 @@
 import { z } from "zod";
 import { pick } from "./i18n.js";
+import { splitGraphemes } from "./graphemes.js";
+import { MAX_TEXT_DELAY_MS, MAX_TOTAL_TYPING_MS } from "./validation.js";
 
 const dimension = z.number().int().min(2).max(500);
 const coordinate = z.number().int().min(0).max(499);
@@ -183,7 +185,26 @@ const guardSchema = z
   })
   .strict();
 export const inputSchema = z.union([
-  z.object({ type: z.literal("text"), text }).strict(),
+  z
+    .object({
+      type: z.literal("text"),
+      text,
+      delayMs: z.number().int().min(0).max(MAX_TEXT_DELAY_MS).optional(),
+    })
+    .strict()
+    .superRefine((action, context) => {
+      const totalMs = splitGraphemes(action.text).length * (action.delayMs ?? 0);
+      if (totalMs > MAX_TOTAL_TYPING_MS) {
+        context.addIssue({
+          code: "custom",
+          message: pick(
+            `Total typing time ${totalMs} ms exceeds the ${MAX_TOTAL_TYPING_MS} ms limit.`,
+            `逐字输入总时长 ${totalMs} ms 超过上限 ${MAX_TOTAL_TYPING_MS} ms`
+          ),
+          path: ["delayMs"],
+        });
+      }
+    }),
   z.object({ type: z.literal("paste"), text }).strict(),
   z.object({ type: z.literal("raw"), data: text }).strict(),
   z.object({ type: z.literal("key"), key: z.string().min(1).max(100) }).strict(),
@@ -366,6 +387,7 @@ export const methodSchemas = {
       maxIdleMs: z.number().int().min(50).max(30_000).optional(),
       endHoldMs: z.number().int().min(0).max(30_000).optional(),
       loop: z.number().int().min(-1).max(65_535).optional(),
+      showClicks: z.boolean().optional(),
       maxBytes: z
         .number()
         .int()
@@ -401,7 +423,7 @@ export const methodSchemas = {
         }
       }
       if (value.format !== "gif") {
-        for (const field of ["minFrameMs", "maxIdleMs", "endHoldMs", "maxBytes", "loop"] as const) {
+        for (const field of ["minFrameMs", "maxIdleMs", "endHoldMs", "maxBytes", "loop", "showClicks"] as const) {
           if (value[field] !== undefined) {
             context.addIssue({
               code: "custom",

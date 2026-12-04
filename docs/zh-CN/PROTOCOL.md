@@ -81,7 +81,8 @@ marker；未开启录制时 no-op 并返回当前相对时间。
 选择包含端点的窗口；每一对内部互斥。`cast` 会拒绝区间字段，非 `gif` 格式会拒绝 GIF 专用字段。
 marker 按 `name` 或 `label` 匹配，`toMarker` 取起点及之后的首次命中。
 GIF 专用字段为 `minFrameMs`（20–5000）、`maxIdleMs`（50–30000）、`endHoldMs`（0–30000）、
-`maxBytes`（4096–16777216）与 `loop`（-1 或 0–65535）。`everyMs` 在 GIF 下最小 50，在 frames 下最小 100。
+`maxBytes`（4096–16777216）、`loop`（-1 或 0–65535）与 `showClicks`（布尔值，默认 false；在点击时刻的帧上叠加点击落点标记）。
+`everyMs` 在 GIF 下最小 50，在 frames 下最小 100。
 起点不能晚于终点，否则返回 `INVALID_ARGUMENT`。
 
 响应与 SDK 结果一致并附带 `format`。`truncated` 反映帧数/字节限制，`sourceTruncated` 独立反映源录制截断。
@@ -232,6 +233,21 @@ CLI 的 `--cwd` 可覆盖规格文件中的 `launch.cwd`。
 ```
 
 mouseDown/mouseUp 使用 x、y、button、modifiers。鼠标要求协商字符格 SGR，拖拽还需移动上报。
+
+## 逐字输入
+
+```json
+{ "id": "SESSION_UUID", "action": { "type": "text", "text": "hello", "delayMs": 40 } }
+```
+
+`delayMs` 为可选字段，仅 `text` 动作接受：0–1000 的整数，默认 `0`。
+为 `0` 或缺省时仍是一次性写入，与既有行为完全一致；大于 0 时按完整字素逐个写入，字素之间等待该时长，
+中文、Emoji 与组合字素都不会被拆断。等待可在字素之间取消，进程退出时也会停止。
+默认操作超时预算会扩大到预计打字时长加 10 秒；调用方显式传入 `timeoutMs` 时以调用方为准。
+`字素数 × delayMs` 不能超过 30000 ms，否则在任何字素写入前就返回 `INVALID_ARGUMENT`。
+录制与 `watch` 仍只记录一条 `input` 事件；终端回显按真实时间间隔作为普通 `output` 事件到达。
+
+CLI：`tuilens type <id> <文本> [--delay-ms <毫秒>]`，`input-wait` 同样透传该参数。场景的 `input` 步骤在 `text` 动作上接受 `delayMs`。
 
 ## 等待与比较
 

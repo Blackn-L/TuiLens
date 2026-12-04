@@ -571,6 +571,110 @@ test("输入捕获 frameId 与光标，且显式输入只写一次", async () =>
   }
 });
 
+test("text 逐字输入按完整字素发送，且录制只保留一条 input 事件", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-typing-"));
+  const writer = await RecordingWriter.create(directory, "typing", {
+    type: "header",
+    version: 2,
+    cols: 10,
+    rows: 2,
+    renderer: "headless",
+  });
+  const memory = memoryEngine();
+  const f = fixture(memory.engine, directory, writer);
+  try {
+    const started = performance.now();
+    await f.session.input({ type: "text", text: "你好😀é", delayMs: 20 });
+    const elapsed = performance.now() - started;
+    // 中文、代理对 Emoji 与组合字素都不被拆断。
+    assert.deepEqual(f.written, ["你", "好", "😀", "é"]);
+    // 4 个字素之间只有 3 次等待。
+    assert.ok(elapsed >= 55, `elapsed ${elapsed}ms`);
+    await writer.close();
+    const inputs = (await readFile(writer.path, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line))
+      .filter((record) => record.type === "input");
+    assert.deepEqual(
+      inputs.map((record) => record.action),
+      [{ type: "text", text: "你好😀é", delayMs: 20 }]
+    );
+  } finally {
+    await f.session.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("逐字输入在最后一个字素后不再等待", async () => {
+  const memory = memoryEngine();
+  const f = fixture(memory.engine, tmpdir());
+  try {
+    const started = performance.now();
+    await f.session.input({ type: "text", text: "a", delayMs: 1000 });
+    const elapsed = performance.now() - started;
+    assert.deepEqual(f.written, ["a"]);
+    // 末尾若仍等待 1000 ms，这里会接近 1 秒。
+    assert.ok(elapsed < 500, `elapsed ${elapsed}ms`);
+  } finally {
+    await f.session.close();
+  }
+});
+
+test("逐字输入可被取消信号中途打断", async () => {
+  const memory = memoryEngine();
+  const f = fixture(memory.engine, tmpdir());
+  try {
+    const controller = new AbortController();
+    const pending = f.session.input({ type: "text", text: "abcdefghij", delayMs: 100 }, undefined, {
+      signal: controller.signal,
+    });
+    for (let attempt = 0; attempt < 200 && f.written.length === 0; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.equal(f.written.length, 1);
+    controller.abort();
+    await assert.rejects(pending, { code: "ABORTED" });
+    // 取消后不再写入任何字素。
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    assert.equal(f.written.length, 1);
+    await f.session.input({ type: "key", key: "Enter" });
+    assert.deepEqual(f.written, ["a", "\r"]);
+  } finally {
+    await f.session.close();
+  }
+});
+
+test("逐字输入拒绝越界 delayMs 与超限总时长", async () => {
+  const memory = memoryEngine();
+  const f = fixture(memory.engine, tmpdir());
+  try {
+    await assert.rejects(f.session.input({ type: "text", text: "a", delayMs: 1001 }), { code: "INVALID_ARGUMENT" });
+    await assert.rejects(f.session.input({ type: "text", text: "a", delayMs: 1.5 }), { code: "INVALID_ARGUMENT" });
+    await assert.rejects(f.session.input({ type: "text", text: "a", delayMs: -1 }), { code: "INVALID_ARGUMENT" });
+    // 31 个字素 × 1000 ms = 31 s，超过 30 s 上限。
+    await assert.rejects(f.session.input({ type: "text", text: "a".repeat(31), delayMs: 1000 }), {
+      code: "INVALID_ARGUMENT",
+    });
+    assert.deepEqual(f.written, []);
+  } finally {
+    await f.session.close();
+  }
+});
+
+test("delayMs 缺省或 0 时保持一次性写入", async () => {
+  const memory = memoryEngine();
+  const f = fixture(memory.engine, tmpdir());
+  try {
+    await f.session.input({ type: "text", text: "你好😀" });
+    await f.session.input({ type: "text", text: "ab", delayMs: 0 });
+    assert.deepEqual(f.written, ["你好😀", "ab"]);
+    assert.equal(memory.counts().states, 2);
+  } finally {
+    await f.session.close();
+  }
+});
+
 test("inputAndWait 在可观测输出后返回，超时保留已接收证据", { timeout: 10000 }, async () => {
   const memory = memoryEngine();
   const manager = new SessionManager({ artifactDir: tmpdir(), engineFactory: async () => memory.engine });

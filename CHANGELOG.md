@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.7.3
+
+### Added
+
+- `text` input actions accept an optional `delayMs` (integer 0–1000, default `0`) for per-grapheme typing. A positive
+  value writes one complete grapheme at a time and waits between graphemes, so CJK characters, emoji and combining
+  sequences are never split; the wait is cancellable and stops when the process exits. `graphemeCount * delayMs`
+  must not exceed 30000 ms, otherwise the input is rejected with `INVALID_ARGUMENT` before anything is written.
+  CLI `tuilens type` and `tuilens input-wait` accept `--delay-ms <ms>`, and scenario `input` steps accept `delayMs`
+  on `text` actions. Recording and `watch` still emit a single `input` event for the whole action.
+- `tuilens export --format gif --show-clicks` (SDK `showClicks: true`) overlays a click landing marker on the frame at
+  each `click`/`mouseDown` time. Click times inside the window become their own sample time in change-driven,
+  `--every-ms` and `--at-markers` sampling alike. The marker is a two-layer ring with a center crosshair in the same
+  colors as the `clickText` `annotateTarget` evidence, positioned with the frame's own screenshot size and the live
+  terminal size so it stays aligned after a `resize`. Markers are drawn before identical-frame merging, so a click
+  frame is never dropped as a duplicate. `showClicks` requires `format: "gif"`; `cast` and `frames` reject it with
+  `INVALID_ARGUMENT`. CLI help, `docs/RECORDING.md` and `docs/PROTOCOL.md` are updated in English and Simplified Chinese.
+
+### Compatibility
+
+- Both capabilities are opt-in and default to off. `text` without `delayMs` is still written in a single call, and
+  GIF export without `showClicks` produces the same frames as 0.7.2.
+- Slow `text` input now sizes its default operation timeout to the estimated typing time plus 10 seconds; an explicit
+  `timeoutMs` still wins. `inputAndWait` applies its wait budget only after the input is accepted.
+
 ## 0.7.2
 
 ### Fixed

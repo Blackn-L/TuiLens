@@ -131,6 +131,7 @@ SDK: `exportRecordingFrames(recordingPath, outputDir, { everyMs, atMarkers, maxF
 tuilens export artifacts/session.recording.jsonl --format gif --out session.gif
 tuilens export artifacts/session.recording.jsonl --format gif --out session.gif --from-marker login --to-marker done
 tuilens export artifacts/session.recording.jsonl --format gif --out session.gif --every-ms 100 --max-frames 120
+tuilens export artifacts/session.recording.jsonl --format gif --out session.gif --show-clicks
 ```
 
 GIF export replays the recording once in a single browser engine and encodes frames with the bundled pure-JS
@@ -149,6 +150,19 @@ If `atMarkers` is the only sampling mode and the window contains no markers, exp
 | `maxFrames`   | `200`              | Hard cap 300; exceeding it sets `truncated`.                                         |
 | `maxBytes`    | `16777216` (16 MiB) | 4096 bytes–16 MiB; exceeding it stops appending frames and sets `truncated`.        |
 | `loop`        | `0`                | `0` loops forever, `-1` omits the loop extension, a positive value is the repeat count. |
+| `showClicks`  | `false`            | Overlay a click landing marker on frames at `click`/`mouseDown` times; GIF only.      |
+
+### Click markers
+
+`--show-clicks` (SDK `showClicks: true`) overlays a click landing marker on the frame at each click time. It is off by
+default. While enabled, every `click` and `mouseDown` input event inside the window becomes its own sample time in
+change-driven, `--every-ms` and `--at-markers` sampling alike, so each click is shown at the moment it happened.
+The marker is a two-layer ring (blue outer, amber inner) with an amber crosshair at the cell center, blended with the
+same colors as the `clickText` `annotateTarget` evidence. Cell coordinates are converted with the frame's own
+screenshot size and the terminal size at that moment, so the marker stays aligned after a `resize`; markers that fall
+outside the fixed canvas are cropped with the frame. Markers are drawn before identical-frame merging, so a click
+frame is never dropped as a duplicate and the next frame returns to the unmarked picture. `--show-clicks` requires
+`--format gif`; `cast` and `frames` reject it with `INVALID_ARGUMENT`.
 
 The first frame fixes the logical canvas. If a later `resize` changes dimensions, the new frame is aligned to the
 top-left, cropped safely and the remaining area is filled with the default terminal background. `truncated` reports
@@ -156,7 +170,7 @@ the `maxFrames` sample cap or a `maxBytes` hit, including when the final frame b
 `sourceTruncated` independently reports a truncated source recording. `durationMs` is the encoded playback duration
 after centisecond rounding, frame merging and idle compression.
 
-SDK: `exportRecordingToGif(recordingPath, outputPath, { fromMs, toMs, fromMarker, toMarker, everyMs, atMarkers, minFrameMs, maxIdleMs, endHoldMs, maxFrames, maxBytes, loop, signal, onProgress })`
+SDK: `exportRecordingToGif(recordingPath, outputPath, { fromMs, toMs, fromMarker, toMarker, everyMs, atMarkers, minFrameMs, maxIdleMs, endHoldMs, maxFrames, maxBytes, loop, showClicks, signal, onProgress })`
 returns `{ path, width, height, frames, durationMs, bytes, startMs, endMs, truncated, sourceTruncated }`.
 CLI success output wraps the same fields in `{ "ok": true, "data": { "format": "gif", ... } }`.
 Range options are shared with `exportRecordingFrames` through `ExportRangeOptions`. Both SDK exporters accept

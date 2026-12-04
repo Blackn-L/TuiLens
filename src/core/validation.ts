@@ -1,6 +1,8 @@
 import { TuiLensError } from "./errors.js";
+import { splitGraphemes } from "./graphemes.js";
 import type {
   ClickTextOptions,
+  InputAction,
   InputGuard,
   LaunchOptions,
   MatchOptions,
@@ -8,6 +10,11 @@ import type {
   Region,
   WaitOptions,
 } from "./types.js";
+
+/** text 动作逐字输入的单字素延时上限（毫秒）。 */
+export const MAX_TEXT_DELAY_MS = 1000;
+/** 单次逐字输入的总时长上限（毫秒），防止一次输入长期锁死会话队列。 */
+export const MAX_TOTAL_TYPING_MS = 30_000;
 
 function object(value: unknown, label: string): asserts value is object {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
@@ -228,6 +235,26 @@ export function inputGuard(guard: InputGuard | undefined, cols: number, rows: nu
       throw new TuiLensError("INVALID_ARGUMENT", "guard.region.fingerprint 必须是非空且大小有界的字符串");
     }
   }
+}
+
+/**
+ * 校验 text 动作的 `delayMs` 并返回逐字延时；缺省或 0 表示一次性写入。
+ * 总打字时长（字素数 × delayMs）超过上限时拒绝，避免一次输入长期锁死会话队列。
+ */
+export function textDelayMs(action: InputAction): number {
+  if (action.type !== "text" || action.delayMs === undefined) return 0;
+  integer(action.delayMs, "delayMs", 0, MAX_TEXT_DELAY_MS);
+  if (typeof action.text !== "string") return action.delayMs;
+  const totalMs = splitGraphemes(action.text).length * action.delayMs;
+  if (totalMs > MAX_TOTAL_TYPING_MS) {
+    throw new TuiLensError(
+      "INVALID_ARGUMENT",
+      `逐字输入总时长 ${totalMs} ms 超过上限 ${MAX_TOTAL_TYPING_MS} ms`,
+      { totalMs, maxTotalMs: MAX_TOTAL_TYPING_MS },
+      `Total typing time ${totalMs} ms exceeds the ${MAX_TOTAL_TYPING_MS} ms limit.`
+    );
+  }
+  return action.delayMs;
 }
 
 export function waitOptions(options: WaitOptions): void {

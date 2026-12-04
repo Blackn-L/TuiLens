@@ -100,6 +100,7 @@ export async function dispatch(
           ...(args.maxFrames === undefined ? {} : { maxFrames: args.maxFrames }),
           ...(args.maxBytes === undefined ? {} : { maxBytes: args.maxBytes }),
           ...(args.loop === undefined ? {} : { loop: args.loop }),
+          showClicks: args.showClicks === true,
         });
         return { format: "gif", ...gif };
       }

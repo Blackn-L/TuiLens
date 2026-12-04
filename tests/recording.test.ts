@@ -15,6 +15,7 @@ import { exportRecordingToGif as exportRecordingToGifFromSdk, MAX_GIF_BYTES } fr
 import { DEFAULT_TERMINAL_THEME } from "../src/engine/theme.js";
 import { SessionManager } from "../src/session/manager.js";
 import { dispatch } from "../src/transport/dispatcher.js";
+import { methodSchemas } from "../src/core/protocol.js";
 import type { EngineFactory, TerminalEngine, TerminalSnapshot } from "../src/core/types.js";
 import { resolveTerminalProfile } from "../src/profiles/index.js";
 
@@ -1521,6 +1522,199 @@ test("GIF 导出在区间中途 resize 时固定画布并独立标记源录制�
       assert.equal(frame.height, decoded.height);
     }
   } finally {
+    await rm(directory, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+/**
+ * 固定深色背景的内存 PNG stub：画面始终相同，用于验证叠画与去重。
+ * resize 之后像素格尺寸从 8×16 变为 10×20，用于验证落点按实时终端尺寸换算。
+ */
+function solidExportEngineFactory(): EngineFactory {
+  return async (options) => {
+    let cols = options.cols;
+    let rows = options.rows;
+    let resizes = 0;
+    return {
+      write: async () => {},
+      resize: async (nextCols, nextRows) => {
+        cols = nextCols;
+        rows = nextRows;
+        resizes += 1;
+      },
+      state: async () => snapshot(0),
+      snapshot: async (frameId) => snapshot(frameId),
+      screenshot: async () => {
+        const width = cols * (resizes > 0 ? 10 : 8);
+        const height = rows * (resizes > 0 ? 20 : 16);
+        const png = new PNG({ width, height });
+        for (let index = 0; index < png.data.length; index += 4) png.data.set([16, 16, 16, 255], index);
+        return { png: PNG.sync.write(png), width, height };
+      },
+      close: async () => {},
+    };
+  };
+}
+
+function gifPixel(frame: DecodedGifFrame, x: number, y: number): [number, number, number] {
+  const offset = (y * frame.width + x) * 4;
+  return [frame.pixels[offset]!, frame.pixels[offset + 1]!, frame.pixels[offset + 2]!];
+}
+
+test("GIF --show-clicks 在点击时刻叠画落点、保留点击帧并在 resize 后对齐", { timeout: 120000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-record-gif-clicks-"));
+  const manager = new SessionManager({ artifactDir: directory });
+  const amber = (r: number, g: number, b: number): boolean => r > 200 && g > 150 && b < 80;
+  const blue = (r: number, g: number, b: number): boolean => b > 170 && r < 90 && g < 140;
+  try {
+    const source = await recordingNamed(
+      directory,
+      "clicks.jsonl",
+      { type: "header", version: 2, cols: 20, rows: 8, renderer: "headless" },
+      [
+        { type: "output", data: "ready", atMs: 0 },
+        { type: "input", action: { type: "click", x: 2, y: 1 }, atMs: 300 },
+        { type: "output", data: "clicked", atMs: 600 },
+        { type: "end", truncated: false, atMs: 700 },
+      ]
+    );
+
+    // 默认关闭：纯色画面全程相同，只有一帧且没有任何标记色。
+    const plainPath = join(directory, "plain.gif");
+    await exportRecordingToGif(source, plainPath, { engineFactory: solidExportEngineFactory() });
+    const plain = decodeGif(await readFile(plainPath));
+    assert.equal(plain.frames.length, 1);
+    assert.equal(countGifColor(plain.frames[0]!, amber), 0);
+    assert.equal(countGifColor(plain.frames[0]!, blue), 0);
+
+    // 开启后：点击时刻固定成帧，带标记的帧不被 samePixels 去重，下一帧恢复原画面。
+    const markedPath = join(directory, "marked.gif");
+    const marked = await exportRecordingToGif(source, markedPath, {
+      showClicks: true,
+      engineFactory: solidExportEngineFactory(),
+    });
+    const markedGif = decodeGif(await readFile(markedPath));
+    assert.equal(marked.frames, 3);
+    assert.equal(markedGif.frames.length, 3);
+    assert.equal(countGifColor(markedGif.frames[0]!, amber), 0);
+    // 字符格 (2,1) 在 20×8、8×16 像素格下的中心是 (20,24)。
+    assert.ok(amber(...gifPixel(markedGif.frames[1]!, 20, 24)));
+    assert.ok(countGifColor(markedGif.frames[1]!, amber) > 0);
+    assert.ok(countGifColor(markedGif.frames[1]!, blue) > 0);
+    assert.equal(countGifColor(markedGif.frames[2]!, amber), 0);
+    assert.equal(countGifColor(markedGif.frames[2]!, blue), 0);
+
+    // 固定间隔采样同样纳入点击时刻：350 ms 不在 100 ms 网格上，仍单独成帧。
+    const gridSource = await recordingNamed(
+      directory,
+      "grid-clicks.jsonl",
+      { type: "header", version: 2, cols: 20, rows: 8, renderer: "headless" },
+      [
+        { type: "output", data: "ready", atMs: 0 },
+        { type: "input", action: { type: "click", x: 2, y: 1 }, atMs: 350 },
+        { type: "output", data: "clicked", atMs: 600 },
+        { type: "end", truncated: false, atMs: 700 },
+      ]
+    );
+    const gridPath = join(directory, "grid.gif");
+    const grid = await exportRecordingToGif(gridSource, gridPath, {
+      showClicks: true,
+      everyMs: 100,
+      engineFactory: solidExportEngineFactory(),
+    });
+    assert.equal(grid.frames, 3);
+
+    // 窗口之前的点击不叠画；窗口终点恰为点击时刻时，点击帧成为最后一帧。
+    const before = await exportRecordingToGif(source, join(directory, "before.gif"), {
+      showClicks: true,
+      everyMs: 100,
+      fromMs: 400,
+      engineFactory: solidExportEngineFactory(),
+    });
+    assert.equal(before.frames, 1);
+    const endingPath = join(directory, "ending.gif");
+    const ending = await exportRecordingToGif(source, endingPath, {
+      showClicks: true,
+      everyMs: 100,
+      toMs: 300,
+      engineFactory: solidExportEngineFactory(),
+    });
+    const endingGif = decodeGif(await readFile(endingPath));
+    assert.equal(ending.frames, 2);
+    assert.ok(amber(...gifPixel(endingGif.frames[1]!, 20, 24)));
+
+    // 中途 resize：落点按本帧截图与实时终端尺寸换算，而不是首帧画布或录制头尺寸。
+    const resizedSource = await recordingNamed(
+      directory,
+      "resize-clicks.jsonl",
+      { type: "header", version: 2, cols: 20, rows: 8, renderer: "headless" },
+      [
+        { type: "output", data: "small", atMs: 0 },
+        { type: "input", action: { type: "mouseDown", x: 1, y: 0 }, atMs: 200 },
+        { type: "resize", cols: 30, rows: 10, atMs: 400 },
+        { type: "input", action: { type: "click", x: 10, y: 5 }, atMs: 600 },
+        { type: "output", data: "large", atMs: 800 },
+        { type: "end", truncated: false, atMs: 900 },
+      ]
+    );
+    const resizedPath = join(directory, "resized.gif");
+    const resized = await exportRecordingToGif(resizedSource, resizedPath, {
+      showClicks: true,
+      engineFactory: solidExportEngineFactory(),
+    });
+    const resizedGif = decodeGif(await readFile(resizedPath));
+    assert.equal(resized.frames, 5);
+    // mouseDown 同样是点击落点：(1,0) 在 20×8 下的中心是 (12,8)。
+    assert.ok(amber(...gifPixel(resizedGif.frames[1]!, 12, 8)));
+    assert.equal(countGifColor(resizedGif.frames[2]!, amber), 0);
+    // resize 后为 30×10、10×20 像素格：(10,5) 的中心是 (105,110)。
+    assert.ok(amber(...gifPixel(resizedGif.frames[3]!, 105, 110)));
+    assert.ok(countGifColor(resizedGif.frames[3]!, blue) > 0);
+    // 若仍按录制头 20×8 换算，落点会落在 (84,88) 附近，那里不应有标记。
+    assert.equal(amber(...gifPixel(resizedGif.frames[3]!, 84, 88)), false);
+    assert.equal(countGifColor(resizedGif.frames[4]!, amber), 0);
+
+    // 协议层：showClicks 仅适用于 gif。
+    assert.equal(
+      methodSchemas.exportRecording.safeParse({ path: source, out: "x.gif", format: "gif", showClicks: true }).success,
+      true
+    );
+    await assert.rejects(
+      dispatch(
+        manager,
+        "exportRecording",
+        { path: source, out: join(directory, "protocol.cast"), format: "cast", showClicks: true },
+        new AbortController().signal
+      ),
+      { code: "INVALID_ARGUMENT" }
+    );
+    await assert.rejects(
+      dispatch(
+        manager,
+        "exportRecording",
+        { path: source, out: join(directory, "protocol-frames"), format: "frames", everyMs: 100, showClicks: true },
+        new AbortController().signal
+      ),
+      { code: "INVALID_ARGUMENT" }
+    );
+    await assert.rejects(
+      run(process.execPath, [
+        cli,
+        "export",
+        source,
+        "--format",
+        "cast",
+        "--out",
+        join(directory, "cli.cast"),
+        "--show-clicks",
+      ]),
+      (error: unknown) => {
+        assert.match(String((error as { stdout?: string }).stdout), /INVALID_ARGUMENT/u);
+        return true;
+      }
+    );
+  } finally {
+    await manager.closeAll();
     await rm(directory, { recursive: true, force: true, maxRetries: 5 });
   }
 });

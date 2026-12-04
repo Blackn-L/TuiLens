@@ -6,6 +6,7 @@ import { TuiLensError } from "../core/errors.js";
 import { compactSnapshot } from "../core/compact.js";
 import { diffSnapshots, snapshotLineCells } from "../core/diff.js";
 import { encodeInput, encodeScrollBatches } from "../core/input.js";
+import { splitGraphemes } from "../core/graphemes.js";
 import type {
   ClipboardState,
   CursorState,
@@ -27,7 +28,7 @@ import type {
   WatchEvent,
   WatchEventsOptions,
 } from "../core/types.js";
-import { dimensions, inputGuard, regionWithin } from "../core/validation.js";
+import { dimensions, inputGuard, regionWithin, textDelayMs } from "../core/validation.js";
 import { regionFingerprint } from "../core/locator.js";
 import { validateMarker, type RecordingWriter } from "../recording/writer.js";
 import { ProtocolReplyGuard, rewriteTerminalProfileReplies, type ProtocolRepliesOptions } from "./protocol-replies.js";
@@ -137,6 +138,29 @@ export function controlled<T>(promise: Promise<T>, control: OperationControl, co
       resolve(value);
     }, fail);
   });
+}
+
+interface TypingPlan {
+  graphemes: string[];
+  delayMs: number;
+  estimatedMs: number;
+}
+
+/**
+ * 逐字输入计划；只在 text 且 delayMs 为正整数时存在。
+ * 非法 delayMs 不在此处抛出，由排队后的校验统一拒绝。
+ */
+function typingPlan(action: InputAction): TypingPlan | undefined {
+  if (!action || action.type !== "text" || typeof action.text !== "string") return undefined;
+  const delayMs = action.delayMs;
+  if (typeof delayMs !== "number" || !Number.isInteger(delayMs) || delayMs <= 0) return undefined;
+  const graphemes = splitGraphemes(action.text);
+  return { graphemes, delayMs, estimatedMs: graphemes.length * delayMs };
+}
+
+/** 逐字延时的唤醒信号：调用方取消、会话关闭或外层超时都会立即中断等待。 */
+function typingSignal(control: OperationControl, close: AbortSignal, local: AbortController): AbortSignal {
+  return AbortSignal.any(control.signal ? [control.signal, close, local.signal] : [close, local.signal]);
 }
 
 /** 单会话串行屏障：浏览器状态读取和截图之间不接纳新的终端写入。 */
@@ -990,9 +1014,13 @@ export class ManagedSession {
     const check = () => {
       if (cancelled || control.signal?.aborted) throw new TuiLensError("ABORTED", "输入已取消");
     };
+    // 逐字输入的超时预算必须在排队前确定；非法 delayMs 仍在排队后的校验中拒绝。
+    const typing = typingPlan(action);
+    const typingController = typing ? new AbortController() : undefined;
     const pending = this.enqueue(async () => {
       this.assertUsable(true);
       check();
+      textDelayMs(action);
       inputGuard(guard, this.details.cols, this.details.rows);
       if (guard?.frameId !== undefined && guard.frameId !== this.frameId) {
         throw new TuiLensError("STALE_FRAME", "操作引用的画面已过期，请重新观察");
@@ -1018,6 +1046,20 @@ export class ManagedSession {
           // 让出事件循环，使取消、背压与退出事件能在这批之间生效。
           await new Promise<void>((resolve) => setImmediate(resolve));
         }
+      } else if (typing && typingController) {
+        // 先整体校验（控制字符与长度），避免逐字写到一半才失败。
+        encodeInput(action, state);
+        const signal = typingSignal(control, this.closeController.signal, typingController);
+        const last = typing.graphemes.length - 1;
+        for (const [index, grapheme] of typing.graphemes.entries()) {
+          check();
+          if (this.closing || this.exited) throw new TuiLensError("PROCESS_EXITED", "终端进程已经退出");
+          this.pty.write(grapheme);
+          if (index < last) {
+            // 可取消延时：取消、超时或会话关闭都会立即唤醒，随后由循环顶部的检查统一报错。
+            await sleep(typing.delayMs, undefined, { signal }).catch(() => undefined);
+          }
+        }
       } else {
         this.pty.write(encodeInput(action, state));
       }
@@ -1025,8 +1067,10 @@ export class ManagedSession {
       this.pushWatchEvent({ type: "input", action, atMs: this.currentAtMs() });
       return { session: this.info(), frameId: inputFrameId, cursor: state.cursor };
     });
-    return controlled(pending, { timeoutMs: 10000, ...control }).catch((error) => {
+    const timeoutMs = control.timeoutMs ?? Math.max(10_000, (typing?.estimatedMs ?? 0) + 10_000);
+    return controlled(pending, { ...control, timeoutMs }).catch((error) => {
       cancelled = true;
+      typingController?.abort();
       throw error;
     });
   }

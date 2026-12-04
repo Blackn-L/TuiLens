@@ -28,7 +28,7 @@ list [--all]                         list CLI sessions or inventory the shared d
 handoff <id>                         issue a one-time token for a CLI-owned session
 adopt --stdin                         read a JSON object with id and token to transfer a session to the CLI
 observe <id> [--view compact|diff|full|cells] [--from-frame <id>] [--screenshot] [--show-cursor] [--region x,y,w,h]
-type <id> <text>                     send text without submitting
+type <id> <text> [--delay-ms 0]      send text without submitting; --delay-ms types one grapheme at a time
 paste <id> <text>                    use negotiated bracketed paste
 key <id> Enter                       send a key or chord such as Ctrl+a
 click <id> <x> <y>                   click a character cell
@@ -43,7 +43,7 @@ wait <id> --text <text> [--region x,y,w,h] [--timeout 10000]
 wait <id> --stable 250               wait for text and style stability
 wait --json '{"id":"…","conditions":[…]}'  combine conditions with AND
 input --json '{"id":"…","action":{…}}'    full low-level input interface
-input-wait <id> <text> [--text expected] [--timeout 10000] [--screenshot]
+input-wait <id> <text> [--text expected] [--timeout 10000] [--screenshot] [--delay-ms 0]
                                         send one input and wait for a visible result; no automatic retry
 metrics <id>                         counters without screenshots or full-screen reads
 compare <id> --baseline <PNG> [--region x,y,w,h] [--show-cursor]  generate a visual diff and report
@@ -60,10 +60,11 @@ mark <id> <name> [--label <text>] [--data <JSON>]  add a bounded marker to an ac
 export <recording> --format cast|frames|gif --out <path> [--every-ms <ms>] [--at-markers]
                                       [--from-ms <ms>|--from-marker <name>] [--to-ms <ms>|--to-marker <name>]
                                       [--min-frame-ms 80] [--max-idle-ms 1500] [--end-hold-ms 1000]
-                                      [--max-frames 200] [--max-bytes <bytes>] [--loop 0]
+                                      [--max-frames 200] [--max-bytes <bytes>] [--loop 0] [--show-clicks]
                                       [--no-input-markers] [--include-input-text]
                                       export asciicast v2 (.cast), bounded PNG frames or an animated GIF
                                       range flags apply to frames and gif; --loop=-1 disables looping
+                                      --show-clicks marks click landing points; gif only
 scenario --file <JSON> [--html <path>] [--junit <path>]
                                      run a declarative scenario, retain failure evidence and release the session
                                      the spec may include profiles:[...] to run a terminal matrix
@@ -104,7 +105,7 @@ list [--all]                        列出 CLI 会话，或查看共享 daemon �
 handoff <id>                        为 CLI 持有的会话签发一次性交接令牌
 adopt --stdin                       从标准输入读取含 id 和 token 的 JSON 对象，将会话交给 CLI
 observe <id> [--view compact|diff|full|cells] [--from-frame <id>] [--screenshot] [--show-cursor] [--region x,y,w,h]
-type <id> <文本>                     输入文本，不自动提交
+type <id> <文本> [--delay-ms 0]      输入文本，不自动提交；--delay-ms 按完整字素逐字输入
 paste <id> <文本>                    使用已协商的括号粘贴
 key <id> Enter                      按键或 Ctrl+a 等组合键
 click <id> <x> <y>                   点击字符格
@@ -119,7 +120,7 @@ wait <id> --text <文本> [--region x,y,w,h] [--timeout 10000]
 wait <id> --stable 250               等待区域文字与样式稳定
 wait --json '{"id":"…","conditions":[…]}'  组合 AND 条件
 input --json '{"id":"…","action":{…}}'    完整低层操作接口
-input-wait <id> <文本> [--text 确认文本] [--timeout 10000] [--screenshot]
+input-wait <id> <文本> [--text 确认文本] [--timeout 10000] [--screenshot] [--delay-ms 0]
                                         发送一次输入并等待可见结果，不自动重发
 metrics <id>                        无截图、无全屏读取的计数
 compare <id> --baseline <PNG> [--region x,y,w,h] [--show-cursor]  生成视觉差异和报告
@@ -136,10 +137,11 @@ mark <id> <名称> [--label <文本>] [--data <JSON>]  向正在进行的录制�
 export <录制文件> --format cast|frames|gif --out <路径> [--every-ms <毫秒>] [--at-markers]
                                       [--from-ms <毫秒>|--from-marker <名称>] [--to-ms <毫秒>|--to-marker <名称>]
                                       [--min-frame-ms 80] [--max-idle-ms 1500] [--end-hold-ms 1000]
-                                      [--max-frames 200] [--max-bytes <字节>] [--loop 0]
+                                      [--max-frames 200] [--max-bytes <字节>] [--loop 0] [--show-clicks]
                                       [--no-input-markers] [--include-input-text]
                                       导出 asciicast v2（.cast）、有上限的 PNG 序列帧或动图 GIF
                                       区间参数适用于 frames 与 gif；--loop=-1 表示不循环
+                                      --show-clicks 叠加点击落点标记，仅适用于 gif
 scenario --file <JSON> [--html <路径>] [--junit <路径>]
                                      执行声明式场景，失败留证并释放会话
                                     规格可含 profiles:[...]，按终端 profile 运行矩阵
@@ -322,6 +324,8 @@ async function main(): Promise<void> {
       "max-frames": { type: "string" },
       "max-bytes": { type: "string" },
       loop: { type: "string" },
+      "show-clicks": { type: "boolean" },
+      "delay-ms": { type: "string" },
     },
   });
   if (command === "export") {
@@ -385,6 +389,7 @@ async function main(): Promise<void> {
   } else {
     const [id, first, second, third, fourth] = positionals;
     const region = values.region ? parseRegion(values.region) : undefined;
+    const delayMs = readOptionalInteger(values, "delay-ms", "--delay-ms");
     const modifiers = { shift: values.shift ?? false, ctrl: values.ctrl ?? false, alt: values.alt ?? false };
     const matchOptions = {
       ...(values.unique ? { selection: "unique" } : {}),
@@ -446,7 +451,7 @@ async function main(): Promise<void> {
         break;
       case "type":
         method = "input";
-        params = { id, action: { type: "text", text: first } };
+        params = { id, action: { type: "text", text: first, ...(delayMs === undefined ? {} : { delayMs }) } };
         break;
       case "paste":
         method = "input";
@@ -556,7 +561,7 @@ async function main(): Promise<void> {
         if (values.text) conditions.push({ kind: "text", text: values.text, ...(region ? { region } : {}) });
         params = {
           id,
-          action: { type: "text", text: first },
+          action: { type: "text", text: first, ...(delayMs === undefined ? {} : { delayMs }) },
           wait: {
             ...(conditions.length ? { conditions } : {}),
             timeoutMs: Number(values.timeout ?? 10000),
@@ -1053,6 +1058,7 @@ async function runExport(
     ["end-hold-ms", values["end-hold-ms"]],
     ["loop", values.loop],
     ["max-bytes", values["max-bytes"]],
+    ["show-clicks", values["show-clicks"]],
   ] as const;
   const usedGifOnly = gifOnly.find(([, value]) => value !== undefined);
   if (format !== "gif" && usedGifOnly) {
@@ -1138,6 +1144,7 @@ async function runExport(
     ...(maxFrames === undefined ? {} : { maxFrames }),
     ...(maxBytes === undefined ? {} : { maxBytes }),
     ...(loop === undefined ? {} : { loop }),
+    showClicks: values["show-clicks"] === true,
   });
   process.stdout.write(
     JSON.stringify({

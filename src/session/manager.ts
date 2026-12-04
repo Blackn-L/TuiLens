@@ -704,8 +704,10 @@ export class SessionManager {
     // evidence 采集（可能触发 Chromium 冷启动）不计入 wait 预算，否则 before 截图会耗尽超时。
     const started = performance.now();
     const accepted = await session.inputWithFrame(action, guard, control);
+    // wait 预算只约束输入被接受之后的等待；逐字输入等慢速输入不占用它。
+    const waitStarted = performance.now();
     const timeout = options.timeoutMs ?? 10_000;
-    const remaining = () => Math.max(1, timeout - (performance.now() - started));
+    const remaining = () => Math.max(1, timeout - (performance.now() - waitStarted));
     try {
       const waited = await this.wait(
         id,
