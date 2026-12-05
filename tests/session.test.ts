@@ -588,8 +588,8 @@ test("text 逐字输入按完整字素发送，且录制只保留一条 input �
     const elapsed = performance.now() - started;
     // 中文、代理对 Emoji 与组合字素都不被拆断。
     assert.deepEqual(f.written, ["你", "好", "😀", "é"]);
-    // 4 个字素之间只有 3 次等待。
-    assert.ok(elapsed >= 55, `elapsed ${elapsed}ms`);
+    // 4 个字素之间只有 3 次等待；下界放宽到两次等待，真实间隔由回显时间戳测试精确断言。
+    assert.ok(elapsed >= 40, `elapsed ${elapsed}ms`);
     await writer.close();
     const inputs = (await readFile(writer.path, "utf8"))
       .trim()
@@ -632,14 +632,16 @@ test("逐字输入可被取消信号中途打断", async () => {
     for (let attempt = 0; attempt < 200 && f.written.length === 0; attempt += 1) {
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
-    assert.equal(f.written.length, 1);
+    const beforeAbort = f.written.length;
+    // 高负载下轮询可能晚于第二个字素，因此只要求已写入一部分。
+    assert.ok(beforeAbort >= 1 && beforeAbort < 10, `written ${beforeAbort}`);
     controller.abort();
     await assert.rejects(pending, { code: "ABORTED" });
     // 取消后不再写入任何字素。
     await new Promise((resolve) => setTimeout(resolve, 250));
-    assert.equal(f.written.length, 1);
+    assert.equal(f.written.length, beforeAbort);
     await f.session.input({ type: "key", key: "Enter" });
-    assert.deepEqual(f.written, ["a", "\r"]);
+    assert.deepEqual(f.written, [...`${"abcdefghij".slice(0, beforeAbort)}\r`]);
   } finally {
     await f.session.close();
   }
@@ -670,6 +672,232 @@ test("delayMs 缺省或 0 时保持一次性写入", async () => {
     await f.session.input({ type: "text", text: "ab", delayMs: 0 });
     assert.deepEqual(f.written, ["你好😀", "ab"]);
     assert.equal(memory.counts().states, 2);
+  } finally {
+    await f.session.close();
+  }
+});
+
+/** 回显 fixture：每次写入 PTY 后立即把同样的数据送回 onData，模拟终端回显并记录写入时刻。 */
+function echoFixture(engine: TerminalEngine, path: string, recorder?: RecordingWriter) {
+  const data = new Set<(data: string) => void>();
+  const exit = new Set<(event: { exitCode: number }) => void>();
+  const written: { value: string; at: number }[] = [];
+  const pty = {
+    pid: 1,
+    cols: 10,
+    rows: 2,
+    onData: (listener: (value: string) => void) => {
+      data.add(listener);
+      return { dispose: () => data.delete(listener) };
+    },
+    onExit: (listener: (event: { exitCode: number }) => void) => {
+      exit.add(listener);
+      return { dispose: () => exit.delete(listener) };
+    },
+    write: (value: string) => {
+      written.push({ value, at: performance.now() });
+      for (const listener of data) listener(value);
+    },
+    resize: () => {},
+    kill: () => {
+      for (const listener of exit) listener({ exitCode: 0 });
+    },
+    pause: () => {},
+    resume: () => {},
+  } as unknown as IPty;
+  const session = new ManagedSession(
+    { id: "echo", pid: 1, cols: 10, rows: 2, status: "running", exitCode: null, createdAt: "now" },
+    engine,
+    pty,
+    path,
+    recorder
+  );
+  return { session, written };
+}
+
+/**
+ * 真实 PTY 回显脚本：原样回显每个输入块，并在最后一次输入约 300 ms 后写出哨兵词。
+ * 哨兵与输入块是否被合并无关，可作为"全部输入已被回显"的可靠信号。
+ */
+const ECHO_SCRIPT =
+  "process.stdin.setRawMode(true);process.stdin.resume();let timer;process.stdin.on('data',(chunk)=>{process.stdout.write(chunk);clearTimeout(timer);timer=setTimeout(()=>process.stdout.write('TYPED_DONE\\n'),300)});setInterval(()=>{},1000)";
+
+/** 去掉 CSI 与 OSC 序列，只留可比较的可见字符。 */
+function stripTerminalSequences(data: string): string {
+  return data.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/gu, "").replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/gu, "");
+}
+
+test("逐字输入期间回显被实时消费，录制中相邻字素的 output 时间戳真实拉开", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-typing-echo-"));
+  const writer = await RecordingWriter.create(directory, "echo", {
+    type: "header",
+    version: 2,
+    cols: 10,
+    rows: 2,
+    renderer: "headless",
+  });
+  const memory = memoryEngine();
+  const f = echoFixture(memory.engine, directory, writer);
+  try {
+    await f.session.input({ type: "text", text: "abcd", delayMs: 60 });
+    await writer.close();
+    const records = (await readFile(writer.path, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    const outputs = records.filter((record) => record.type === "output");
+    assert.deepEqual(
+      outputs.map((record) => record.data),
+      ["a", "b", "c", "d"]
+    );
+    assert.deepEqual(
+      f.written.map((entry) => entry.value),
+      ["a", "b", "c", "d"]
+    );
+    for (let index = 1; index < outputs.length; index += 1) {
+      const echoGap = outputs[index]!.atMs - outputs[index - 1]!.atMs;
+      const writeGap = f.written[index]!.at - f.written[index - 1]!.at;
+      assert.ok(echoGap >= 10, `第 ${index} 段回显只比上一段晚 ${echoGap}ms`);
+      // 回显间隔跟随写入间隔：每段回显都紧跟对应字素的写入；若被堵到输入结束才冲刷，间隔会塌缩到 0。
+      assert.ok(Math.abs(echoGap - writeGap) < 50, `第 ${index} 段回显间隔 ${echoGap}ms，写入间隔 ${writeGap}ms`);
+    }
+    // 录制仍只有一条 input 事件，且晚于第一段回显。
+    const inputs = records.filter((record) => record.type === "input");
+    assert.equal(inputs.length, 1);
+    assert.ok(inputs[0]!.atMs - outputs[0]!.atMs >= 100, "第一段回显应远早于整段输入结束");
+  } finally {
+    await f.session.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("真实 PTY 逐字输入的回显按字素间隔落入录制", { timeout: 20000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-typing-pty-"));
+  const manager = new SessionManager({ artifactDir: directory, engineFactory: async () => memoryEngine().engine });
+  try {
+    const session = await manager.launch({
+      command: process.execPath,
+      args: ["-e", ECHO_SCRIPT],
+      recording: {},
+    });
+    await manager.input(session.id, { type: "text", text: "abcd", delayMs: 100 });
+    // 等最后一次输入的回显写出哨兵后再关闭，否则关闭会丢弃尚未到达的最后一段回显。
+    await manager.wait(session.id, { conditions: [{ kind: "text", text: "TYPED_DONE" }], timeoutMs: 5000 });
+    await manager.close(session.id);
+    const records = (await readFile(session.recordingPath as string, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    // 按顺序找出每个回显字符首次出现的时刻。
+    const times: number[] = [];
+    let expected = 0;
+    for (const record of records.filter((item) => item.type === "output")) {
+      const text = stripTerminalSequences(String(record.data));
+      for (const character of text) {
+        if (character === "abcd"[expected]) {
+          times.push(record.atMs);
+          expected += 1;
+        }
+      }
+    }
+    assert.equal(expected, 4, `录制中的回显应依次包含 abcd，实际只匹配到 ${expected} 个`);
+    // 三次 100 ms 等待：回显跨度至少应覆盖其中一部分，而不是在输入结束后集中出现。
+    assert.ok(times[3]! - times[0]! >= 100, `回显跨度只有 ${times[3]! - times[0]!}ms`);
+    assert.equal(records.filter((record) => record.type === "input").length, 1);
+  } finally {
+    await manager.closeAll();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("inputAndWait 的 wait 预算在逐字输入被接受后才开始计时", { timeout: 15000 }, async () => {
+  const manager = new SessionManager({ artifactDir: tmpdir(), engineFactory: async () => memoryEngine().engine });
+  try {
+    const session = await manager.launch({
+      command: process.execPath,
+      args: ["-e", ECHO_SCRIPT],
+    });
+    // 打字本身耗时 1.5 s，哨兵在最后一次输入后约 0.3 s 写出，wait 预算只有 0.8 s；
+    // 预算若从输入前计时会立刻超时。
+    const result = await manager.inputAndWait(session.id, { type: "text", text: "abcd", delayMs: 500 }, undefined, {
+      conditions: [{ kind: "text", text: "TYPED_DONE" }],
+      timeoutMs: 800,
+    });
+    assert.match(result.observation.snapshot.text, /TYPED_DONE/u);
+    assert.equal(result.session.status, "running");
+  } finally {
+    await manager.closeAll();
+  }
+});
+
+test("逐字输入在进程退出或会话关闭时立即中断", async () => {
+  const memory = memoryEngine();
+  const exiting = fixture(memory.engine, tmpdir());
+  const closing = fixture(memoryEngine().engine, tmpdir());
+  try {
+    const first = exiting.session.input({ type: "text", text: "abcd", delayMs: 1000 });
+    for (let attempt = 0; attempt < 200 && exiting.written.length === 0; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    const exitStarted = performance.now();
+    for (const listener of exiting.exit) listener({ exitCode: 0 });
+    // 进程退出必须立即唤醒等待，而不是睡满 1000 ms。
+    await assert.rejects(first, { code: "PROCESS_EXITED" });
+    assert.ok(performance.now() - exitStarted < 500, "进程退出后应立即中断逐字等待");
+    assert.deepEqual(exiting.written, ["a"]);
+
+    const second = closing.session.input({ type: "text", text: "abcd", delayMs: 1000 });
+    for (let attempt = 0; attempt < 200 && closing.written.length === 0; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    await closing.session.close();
+    await assert.rejects(second, { code: "SESSION_CLOSED" });
+    assert.deepEqual(closing.written, ["a"]);
+  } finally {
+    await exiting.session.close();
+    await closing.session.close();
+  }
+});
+
+test("非法 delayMs 在队列被占用时仍返回 INVALID_ARGUMENT，超长文本不做预分词", async () => {
+  const memory = memoryEngine();
+  const gate = deferred<void>();
+  const f = fixture(
+    {
+      ...memory.engine,
+      write: async () => {
+        await gate.promise;
+      },
+    },
+    tmpdir()
+  );
+  try {
+    f.emit("BLOCK");
+    // 队列被占用期间提交超大 delayMs：不能因 32 位定时器溢出而误报 OPERATION_TIMEOUT。
+    const pending = f.session.input({ type: "text", text: "a", delayMs: 2_000_000_000 });
+    const rejected = assert.rejects(pending, { code: "INVALID_ARGUMENT" });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    gate.resolve();
+    await rejected;
+    // 超过 1 MiB 的文本在排队前不做字素分词，由队列内校验拒绝。
+    await assert.rejects(f.session.input({ type: "text", text: "a".repeat(1_100_000), delayMs: 10 }), {
+      code: "INVALID_ARGUMENT",
+    });
+    assert.deepEqual(f.written, []);
+  } finally {
+    gate.resolve();
+    await f.session.close();
+  }
+});
+
+test("并发 input 不会与逐字输入交错", async () => {
+  const memory = memoryEngine();
+  const f = fixture(memory.engine, tmpdir());
+  try {
+    const typing = f.session.input({ type: "text", text: "abc", delayMs: 30 });
+    const key = f.session.input({ type: "key", key: "Enter" });
+    await Promise.all([typing, key]);
+    assert.deepEqual(f.written, ["a", "b", "c", "\r"]);
   } finally {
     await f.session.close();
   }

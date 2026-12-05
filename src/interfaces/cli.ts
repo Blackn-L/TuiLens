@@ -328,6 +328,16 @@ async function main(): Promise<void> {
       "delay-ms": { type: "string" },
     },
   });
+  // --delay-ms 只对 text 输入有意义；其他命令显式拒绝，避免悄悄吞参。
+  const delayMs = readOptionalInteger(values, "delay-ms", "--delay-ms");
+  if (delayMs !== undefined && command !== "type" && command !== "input-wait") {
+    throw new TuiLensError(
+      "INVALID_ARGUMENT",
+      "--delay-ms 仅适用于 type 或 input-wait",
+      { command },
+      "--delay-ms applies only to type or input-wait."
+    );
+  }
   if (command === "export") {
     await runExport(positionals[0], values);
     return;
@@ -389,7 +399,6 @@ async function main(): Promise<void> {
   } else {
     const [id, first, second, third, fourth] = positionals;
     const region = values.region ? parseRegion(values.region) : undefined;
-    const delayMs = readOptionalInteger(values, "delay-ms", "--delay-ms");
     const modifiers = { shift: values.shift ?? false, ctrl: values.ctrl ?? false, alt: values.alt ?? false };
     const matchOptions = {
       ...(values.unique ? { selection: "unique" } : {}),

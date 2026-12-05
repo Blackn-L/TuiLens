@@ -5,7 +5,7 @@ import type { IDisposable } from "node-pty";
 import { TuiLensError } from "../core/errors.js";
 import { compactSnapshot } from "../core/compact.js";
 import { diffSnapshots, snapshotLineCells } from "../core/diff.js";
-import { encodeInput, encodeScrollBatches } from "../core/input.js";
+import { encodeInput, encodeScrollBatches, MAX_INPUT_BYTES } from "../core/input.js";
 import { splitGraphemes } from "../core/graphemes.js";
 import type {
   ClipboardState,
@@ -20,6 +20,7 @@ import type {
   SnapshotFrame,
   TerminalEngine,
   TerminalSnapshot,
+  TerminalState,
   FrameAccessOptions,
   MatchStyle,
   Region,
@@ -28,7 +29,14 @@ import type {
   WatchEvent,
   WatchEventsOptions,
 } from "../core/types.js";
-import { dimensions, inputGuard, regionWithin, textDelayMs } from "../core/validation.js";
+import {
+  dimensions,
+  inputGuard,
+  MAX_TEXT_DELAY_MS,
+  MAX_TOTAL_TYPING_MS,
+  regionWithin,
+  textDelayMs,
+} from "../core/validation.js";
 import { regionFingerprint } from "../core/locator.js";
 import { validateMarker, type RecordingWriter } from "../recording/writer.js";
 import { ProtocolReplyGuard, rewriteTerminalProfileReplies, type ProtocolRepliesOptions } from "./protocol-replies.js";
@@ -147,20 +155,31 @@ interface TypingPlan {
 }
 
 /**
- * 逐字输入计划；只在 text 且 delayMs 为正整数时存在。
- * 非法 delayMs 不在此处抛出，由排队后的校验统一拒绝。
+ * 逐字输入计划；只在 text、delayMs 为合法正整数且文本长度合法时存在。
+ * 非法值一律返回 undefined，由排队后的 textDelayMs()/encodeInput() 抛 INVALID_ARGUMENT，
+ * 避免在排队前做无界分词或把超时预算算到 setTimeout 的 32 位上限之外。
  */
 function typingPlan(action: InputAction): TypingPlan | undefined {
   if (!action || action.type !== "text" || typeof action.text !== "string") return undefined;
   const delayMs = action.delayMs;
-  if (typeof delayMs !== "number" || !Number.isInteger(delayMs) || delayMs <= 0) return undefined;
+  if (typeof delayMs !== "number" || !Number.isInteger(delayMs) || delayMs <= 0 || delayMs > MAX_TEXT_DELAY_MS) {
+    return undefined;
+  }
+  if (Buffer.byteLength(action.text) > MAX_INPUT_BYTES) return undefined;
   const graphemes = splitGraphemes(action.text);
-  return { graphemes, delayMs, estimatedMs: graphemes.length * delayMs };
+  return { graphemes, delayMs, estimatedMs: Math.min(graphemes.length * delayMs, MAX_TOTAL_TYPING_MS) };
 }
 
-/** 逐字延时的唤醒信号：调用方取消、会话关闭或外层超时都会立即中断等待。 */
-function typingSignal(control: OperationControl, close: AbortSignal, local: AbortController): AbortSignal {
-  return AbortSignal.any(control.signal ? [control.signal, close, local.signal] : [close, local.signal]);
+/** 逐字延时的唤醒信号：调用方取消、会话关闭、进程退出或外层超时都会立即中断等待。 */
+function typingSignal(
+  control: OperationControl,
+  close: AbortSignal,
+  exit: AbortSignal,
+  local: AbortController
+): AbortSignal {
+  const signals = [close, exit, local.signal];
+  if (control.signal) signals.push(control.signal);
+  return AbortSignal.any(signals);
 }
 
 /** 单会话串行屏障：浏览器状态读取和截图之间不接纳新的终端写入。 */
@@ -185,7 +204,10 @@ export class ManagedSession {
   private readonly frameHistory = new Map<number, SnapshotFrame>();
   private exitPublished = false;
   private readonly closeController = new AbortController();
+  private readonly exitController = new AbortController();
   private exited = false;
+  /** 输入互斥链：保证 input() 之间保序；逐字等待不占用 this.tail。 */
+  private inputTail: Promise<void> = Promise.resolve();
   private readonly protocolGuard: ProtocolReplyGuard;
   private readonly startedAt = performance.now();
 
@@ -227,6 +249,8 @@ export class ManagedSession {
         // 避免写出自身 replay/export 解析器拒绝的 exit 事件。
         const code = Number.isInteger(exitCode) ? exitCode : -1;
         this.exited = true;
+        // 进程退出立即唤醒逐字输入的等待，不必睡满当前字素间隔。
+        this.exitController.abort();
         this.resolveExit();
         // 最后一批输出先入队；已退出状态只能在它完成后对外可见。
         this.sealBatch();
@@ -1016,8 +1040,38 @@ export class ManagedSession {
     };
     // 逐字输入的超时预算必须在排队前确定；非法 delayMs 仍在排队后的校验中拒绝。
     const typing = typingPlan(action);
-    const typingController = typing ? new AbortController() : undefined;
-    const pending = this.enqueue(async () => {
+    const typingController = new AbortController();
+    // 输入之间用独立互斥链保序；逐字等待不占用 this.tail，回显才能在字素间隔内被消费并记录真实时间戳。
+    const pending = this.inputTail.then(() =>
+      this.performInput(action, guard, control, frame, check, typing, typingController)
+    );
+    this.inputTail = pending.then(
+      () => {},
+      () => {}
+    );
+    const timeoutMs = control.timeoutMs ?? Math.max(10_000, (typing?.estimatedMs ?? 0) + 10_000);
+    return controlled(pending, { ...control, timeoutMs }).catch((error) => {
+      cancelled = true;
+      typingController.abort();
+      throw error;
+    });
+  }
+
+  private async performInput(
+    action: InputAction,
+    guard: InputGuard | undefined,
+    control: OperationControl,
+    frame: FrameAccessOptions,
+    check: () => void,
+    typing: TypingPlan | undefined,
+    typingController: AbortController
+  ): Promise<{
+    session: SessionInfo;
+    frameId: number;
+    cursor: CursorState;
+  }> {
+    // 校验、guard 与状态读取仍在 this.tail 内原子完成；逐字写入随后在链外进行。
+    const prepared = await this.enqueue(async () => {
       this.assertUsable(true);
       check();
       textDelayMs(action);
@@ -1035,6 +1089,11 @@ export class ManagedSession {
       const state = await this.engine.state();
       check();
       const inputFrameId = this.frameId;
+      if (typing) {
+        // 先整体校验（控制字符与长度），避免逐字写到一半才失败。
+        encodeInput(action, state);
+        return { typing: true as const, inputFrameId, cursor: state.cursor };
+      }
       // 到达首/尾的滚动分批发往 PTY：单次写入 2000 个事件会形成突发输入，
       // 且无法在中间取消。普通输入仍是一次写入。
       const batches = encodeScrollBatches(action, state);
@@ -1046,33 +1105,50 @@ export class ManagedSession {
           // 让出事件循环，使取消、背压与退出事件能在这批之间生效。
           await new Promise<void>((resolve) => setImmediate(resolve));
         }
-      } else if (typing && typingController) {
-        // 先整体校验（控制字符与长度），避免逐字写到一半才失败。
-        encodeInput(action, state);
-        const signal = typingSignal(control, this.closeController.signal, typingController);
-        const last = typing.graphemes.length - 1;
-        for (const [index, grapheme] of typing.graphemes.entries()) {
-          check();
-          if (this.closing || this.exited) throw new TuiLensError("PROCESS_EXITED", "终端进程已经退出");
-          this.pty.write(grapheme);
-          if (index < last) {
-            // 可取消延时：取消、超时或会话关闭都会立即唤醒，随后由循环顶部的检查统一报错。
-            await sleep(typing.delayMs, undefined, { signal }).catch(() => undefined);
-          }
-        }
       } else {
         this.pty.write(encodeInput(action, state));
       }
       await this.recorder?.append({ type: "input", action });
       this.pushWatchEvent({ type: "input", action, atMs: this.currentAtMs() });
-      return { session: this.info(), frameId: inputFrameId, cursor: state.cursor };
+      return { typing: false as const, result: { session: this.info(), frameId: inputFrameId, cursor: state.cursor } };
     });
-    const timeoutMs = control.timeoutMs ?? Math.max(10_000, (typing?.estimatedMs ?? 0) + 10_000);
-    return controlled(pending, { ...control, timeoutMs }).catch((error) => {
-      cancelled = true;
-      typingController?.abort();
-      throw error;
-    });
+    if (!prepared.typing) return prepared.result;
+    if (!typing) throw new TuiLensError("INVALID_ARGUMENT", "逐字输入计划丢失");
+    return this.typeGraphemes(action, typing, prepared, control, typingController, check);
+  }
+
+  /**
+   * 逐字写入在 this.tail 之外进行：字素之间的等待不阻塞回显消费、录制、观察与退出处理。
+   * 输入互斥链保证其他 input() 不会与这里的写入交错。
+   */
+  private async typeGraphemes(
+    action: InputAction,
+    typing: TypingPlan,
+    prepared: { inputFrameId: number; cursor: CursorState },
+    control: OperationControl,
+    typingController: AbortController,
+    check: () => void
+  ): Promise<{
+    session: SessionInfo;
+    frameId: number;
+    cursor: CursorState;
+  }> {
+    const signal = typingSignal(control, this.closeController.signal, this.exitController.signal, typingController);
+    const last = typing.graphemes.length - 1;
+    for (const [index, grapheme] of typing.graphemes.entries()) {
+      check();
+      if (this.closing) throw new TuiLensError("SESSION_CLOSED", "会话已关闭");
+      if (this.exited) throw new TuiLensError("PROCESS_EXITED", "终端进程已经退出");
+      this.pty.write(grapheme);
+      if (index < last) {
+        // 可取消延时：取消、超时、进程退出或会话关闭都会立即唤醒，随后由循环顶部的检查统一报错。
+        await sleep(typing.delayMs, undefined, { signal }).catch(() => undefined);
+      }
+    }
+    // 录制与 watch 仍只记录一条 input 事件；回显由 sealBatch 按真实时间写入 output 事件。
+    await this.recorder?.append({ type: "input", action });
+    this.pushWatchEvent({ type: "input", action, atMs: this.currentAtMs() });
+    return { session: this.info(), frameId: prepared.inputFrameId, cursor: prepared.cursor };
   }
 
   resize(cols: number, rows: number, control: OperationControl = {}): Promise<SessionInfo> {

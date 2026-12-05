@@ -244,11 +244,14 @@ function encodeDrag(action: Extract<InputAction, { type: "drag" }>, state: Termi
   return events.join("");
 }
 
+/** 单次 text/paste/raw 输入的字节上限；与协议层 256 KiB 字符上限共同约束输入体积。 */
+export const MAX_INPUT_BYTES = 1_048_576;
+
 export function encodeInput(action: InputAction, snapshot: TerminalState): string {
   if (!action || typeof action !== "object") throw new TuiLensError("INVALID_ARGUMENT", "无效输入操作");
   if (action.type === "text" || action.type === "paste" || action.type === "raw") {
     const value = action.type === "raw" ? action.data : action.text;
-    if (typeof value !== "string" || Buffer.byteLength(value) > 1_048_576) {
+    if (typeof value !== "string" || Buffer.byteLength(value) > MAX_INPUT_BYTES) {
       throw new TuiLensError("INVALID_ARGUMENT", "单次输入必须为不超过 1 MiB 的字符串");
     }
     if (action.type === "text" && /[\x00-\x1f\x7f]/u.test(value)) {

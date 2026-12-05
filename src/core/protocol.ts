@@ -193,7 +193,9 @@ export const inputSchema = z.union([
     })
     .strict()
     .superRefine((action, context) => {
-      const totalMs = splitGraphemes(action.text).length * (action.delayMs ?? 0);
+      // 缺省或 0 延时是常规路径，不必为它做字素分词。
+      if (!action.delayMs) return;
+      const totalMs = splitGraphemes(action.text).length * action.delayMs;
       if (totalMs > MAX_TOTAL_TYPING_MS) {
         context.addIssue({
           code: "custom",

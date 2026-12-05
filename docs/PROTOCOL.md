@@ -241,14 +241,19 @@ The region guard fails with `STALE_REGION` only when the target region changes.
 `delayMs` is optional and accepted on `text` actions only: an integer from 0 to 1000, default `0`.
 With `0` or omitted, the text is written in one call exactly as before. A positive value writes one complete
 grapheme at a time and waits that many milliseconds between graphemes, so CJK characters, emoji and combining
-sequences are never split. The wait is cancellable between graphemes and stops when the process exits.
+sequences are never split. The wait is cancellable between graphemes and ends immediately when the process exits
+or the session closes.
+The waits run outside the session's serial queue: output, recording, `observe` and exit handling keep running
+between graphemes, so the echo is consumed and recorded at the real time instead of being flushed after the last
+grapheme. Other `input()` calls stay ordered behind a slow input and never interleave with it.
 The default operation timeout grows to the estimated typing time plus 10 seconds; an explicit `timeoutMs` still
 wins. `graphemeCount * delayMs` must not exceed 30000 ms, otherwise the call fails with `INVALID_ARGUMENT`
 before anything is written. Recording and `watch` keep a single `input` event for the whole action; the terminal
 echo arrives as ordinary `output` events at the real times.
 
-CLI: `tuilens type <id> <text> [--delay-ms <ms>]`; `input-wait` forwards the same flag. Scenario `input` steps
-accept `delayMs` on `text` actions.
+CLI: `tuilens type <id> <text> [--delay-ms <ms>]`; `input-wait` forwards the same flag and starts its wait budget
+only after the input is accepted. Any other command rejects `--delay-ms` with `INVALID_ARGUMENT`. Scenario `input`
+steps accept `delayMs` on `text` actions.
 
 ## Drag
 

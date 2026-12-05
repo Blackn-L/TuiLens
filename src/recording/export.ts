@@ -234,18 +234,18 @@ function isRenderEvent(event: ParsedEvent): boolean {
   return event.type === "output" || event.type === "resize" || event.type === "marker";
 }
 
+// "mouseUp" 只为让 Extract 选中 mouseDown | mouseUp 这个联合成员；是否叠画由 isClickEvent 决定。
 type ClickAction = Extract<InputAction, { type: "click" }> | Extract<InputAction, { type: "mouseDown" | "mouseUp" }>;
 type ClickEvent = { type: "input"; action: ClickAction; atMs: number };
 
-/** 点击落点：click（按下并松开）与 mouseDown（独立按下）；坐标必须是字符格整数。 */
+/** 点击落点：click（按下并松开）与 mouseDown（独立按下）；坐标必须是非负字符格整数。 */
 function isClickEvent(event: ParsedEvent): event is ClickEvent {
   if (event.type !== "input") return false;
   const action = event.action as { type?: unknown; x?: unknown; y?: unknown } | null | undefined;
+  if (!action || (action.type !== "click" && action.type !== "mouseDown")) return false;
+  const { x, y } = action;
   return (
-    !!action &&
-    (action.type === "click" || action.type === "mouseDown") &&
-    Number.isInteger(action.x) &&
-    Number.isInteger(action.y)
+    typeof x === "number" && typeof y === "number" && Number.isInteger(x) && Number.isInteger(y) && x >= 0 && y >= 0
   );
 }
 
@@ -617,6 +617,8 @@ function blendPixel(
 /**
  * 在点击落点绘制双层圆环（外环蓝色、内环琥珀色）与中心十字；
  * 按本帧截图尺寸与实时终端尺寸换算字符格中心，resize 后仍与字符格对齐。
+ * 落点不在当前终端网格内（负坐标、x === cols、点击后同毫秒缩小 resize）时不绘制，
+ * 避免圆环从画面边缘渗入残缺弧线；返回是否真的画了标记。
  */
 function drawClickMarker(
   pixels: Uint8Array,
@@ -626,8 +628,8 @@ function drawClickMarker(
   rows: number,
   cellX: number,
   cellY: number
-): void {
-  if (cols <= 0 || rows <= 0) return;
+): boolean {
+  if (cols <= 0 || rows <= 0 || cellX < 0 || cellY < 0 || cellX >= cols || cellY >= rows) return false;
   const cellWidth = width / cols;
   const cellHeight = height / rows;
   const cx = (cellX + 0.5) * cellWidth;
@@ -654,6 +656,7 @@ function drawClickMarker(
   const arm = Math.max(3, Math.round(unit * 0.6));
   for (let x = px - arm; x <= px + arm; x += 1) blendPixel(pixels, width, height, x, py, CLICK_CROSS, 0.95);
   for (let y = py - arm; y <= py + arm; y += 1) blendPixel(pixels, width, height, px, y, CLICK_CROSS, 0.95);
+  return true;
 }
 
 /** resize 后把新帧左上角对齐到首帧画布，超出部分裁剪，空白填默认终端背景。 */
@@ -893,17 +896,18 @@ export async function exportRecordingToGif(
         canvasHeight = png.height;
       }
       // 叠画在 fitToCanvas 之前完成：按本帧截图与实时终端尺寸换算落点，resize 后仍精准对齐。
-      // 同时必须早于 samePixels 去重，带点击标记的帧不会被当作重复画面合并掉。
+      // 带标记的帧不参与 samePixels 去重：每次点击都独立成帧，同坐标的连续点击也不会被合并掉。
+      let marked = false;
       while (clickCursor < clicks.length && clicks[clickCursor]!.atMs <= atMs) {
         const action = clicks[clickCursor]!.action;
-        drawClickMarker(raw, png.width, png.height, currentCols, currentRows, action.x, action.y);
+        if (drawClickMarker(raw, png.width, png.height, currentCols, currentRows, action.x, action.y)) marked = true;
         clickCursor += 1;
       }
       const pixels =
         png.width === canvasWidth && png.height === canvasHeight
           ? raw
           : fitToCanvas(raw, png.width, png.height, canvasWidth, canvasHeight, background);
-      if (pending && samePixels(pending.pixels, pixels)) {
+      if (pending && !marked && samePixels(pending.pixels, pixels)) {
         options.onProgress?.(index + 1, selected.length);
         continue;
       }

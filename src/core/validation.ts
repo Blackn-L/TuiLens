@@ -242,7 +242,7 @@ export function inputGuard(guard: InputGuard | undefined, cols: number, rows: nu
  * 总打字时长（字素数 × delayMs）超过上限时拒绝，避免一次输入长期锁死会话队列。
  */
 export function textDelayMs(action: InputAction): number {
-  if (action.type !== "text" || action.delayMs === undefined) return 0;
+  if (!action || typeof action !== "object" || action.type !== "text" || action.delayMs === undefined) return 0;
   integer(action.delayMs, "delayMs", 0, MAX_TEXT_DELAY_MS);
   if (typeof action.text !== "string") return action.delayMs;
   const totalMs = splitGraphemes(action.text).length * action.delayMs;

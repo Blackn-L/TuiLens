@@ -160,9 +160,11 @@ change-driven, `--every-ms` and `--at-markers` sampling alike, so each click is 
 The marker is a two-layer ring (blue outer, amber inner) with an amber crosshair at the cell center, blended with the
 same colors as the `clickText` `annotateTarget` evidence. Cell coordinates are converted with the frame's own
 screenshot size and the terminal size at that moment, so the marker stays aligned after a `resize`; markers that fall
-outside the fixed canvas are cropped with the frame. Markers are drawn before identical-frame merging, so a click
-frame is never dropped as a duplicate and the next frame returns to the unmarked picture. `--show-clicks` requires
-`--format gif`; `cast` and `frames` reject it with `INVALID_ARGUMENT`.
+outside the fixed canvas are cropped with the frame. A click whose cell is outside the grid at that moment (for
+example a click followed by a shrinking `resize` in the same millisecond) is not marked. Frames that carry a marker
+are never merged with the previous frame, even when two clicks land on the same cell with no screen change in
+between, so every click keeps its own frame and the next frame returns to the unmarked picture. `--show-clicks`
+requires `--format gif`; `cast` and `frames` reject it with `INVALID_ARGUMENT`.
 
 The first frame fixes the logical canvas. If a later `resize` changes dimensions, the new frame is aligned to the
 top-left, cropped safely and the remaining area is filled with the default terminal background. `truncated` reports

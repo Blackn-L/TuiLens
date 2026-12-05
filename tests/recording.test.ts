@@ -1674,6 +1674,63 @@ test("GIF --show-clicks 在点击时刻叠画落点、保留点击帧并在 resi
     assert.equal(amber(...gifPixel(resizedGif.frames[3]!, 84, 88)), false);
     assert.equal(countGifColor(resizedGif.frames[4]!, amber), 0);
 
+    // 同坐标连续点击（双击）且画面未变：两次点击各占一帧，不会被 samePixels 合并。
+    const doubleSource = await recordingNamed(
+      directory,
+      "double-clicks.jsonl",
+      { type: "header", version: 2, cols: 20, rows: 8, renderer: "headless" },
+      [
+        { type: "output", data: "ready", atMs: 0 },
+        { type: "input", action: { type: "click", x: 2, y: 1 }, atMs: 200 },
+        { type: "input", action: { type: "click", x: 2, y: 1 }, atMs: 400 },
+        { type: "output", data: "done", atMs: 600 },
+        { type: "end", truncated: false, atMs: 700 },
+      ]
+    );
+    const doublePath = join(directory, "double.gif");
+    const doubled = await exportRecordingToGif(doubleSource, doublePath, {
+      showClicks: true,
+      engineFactory: solidExportEngineFactory(),
+    });
+    const doubleGif = decodeGif(await readFile(doublePath));
+    assert.equal(doubled.frames, 4);
+    assert.equal(countGifColor(doubleGif.frames[0]!, amber), 0);
+    assert.ok(amber(...gifPixel(doubleGif.frames[1]!, 20, 24)));
+    assert.ok(amber(...gifPixel(doubleGif.frames[2]!, 20, 24)));
+    assert.equal(countGifColor(doubleGif.frames[3]!, amber), 0);
+
+    // 越界坐标不叠画：负坐标不成为采样点；x === cols，以及点击后同毫秒缩小 resize 的落点，
+    // 都不在当前网格内，圆环不会从画面边缘渗入残缺弧线，也不会留下无标记的幽灵帧。
+    const boundsSource = await recordingNamed(
+      directory,
+      "bounds-clicks.jsonl",
+      { type: "header", version: 2, cols: 30, rows: 10, renderer: "headless" },
+      [
+        { type: "output", data: "ready", atMs: 0 },
+        { type: "input", action: { type: "click", x: -1, y: 2 }, atMs: 100 },
+        { type: "input", action: { type: "click", x: 30, y: 3 }, atMs: 200 },
+        { type: "input", action: { type: "click", x: 25, y: 5 }, atMs: 400 },
+        { type: "resize", cols: 20, rows: 8, atMs: 400 },
+        { type: "output", data: "done", atMs: 600 },
+        { type: "end", truncated: false, atMs: 700 },
+      ]
+    );
+    const boundsPath = join(directory, "bounds.gif");
+    const bounds = await exportRecordingToGif(boundsSource, boundsPath, {
+      showClicks: true,
+      engineFactory: solidExportEngineFactory(),
+    });
+    const boundsGif = decodeGif(await readFile(boundsPath));
+    // 帧数与不开 showClicks 的基线一致：越界点击既不叠画，也不会多出无标记的幽灵帧。
+    const boundsBaseline = await exportRecordingToGif(boundsSource, join(directory, "bounds-baseline.gif"), {
+      engineFactory: solidExportEngineFactory(),
+    });
+    assert.equal(bounds.frames, boundsBaseline.frames);
+    for (const frame of boundsGif.frames) {
+      assert.equal(countGifColor(frame, amber), 0);
+      assert.equal(countGifColor(frame, blue), 0);
+    }
+
     // 协议层：showClicks 仅适用于 gif。
     assert.equal(
       methodSchemas.exportRecording.safeParse({ path: source, out: "x.gif", format: "gif", showClicks: true }).success,
@@ -1715,6 +1772,42 @@ test("GIF --show-clicks 在点击时刻叠画落点、保留点击帧并在 resi
     );
   } finally {
     await manager.closeAll();
+    await rm(directory, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+test("CLI --show-clicks 端到端导出带点击标记的 GIF", { timeout: 120000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-record-gif-cli-clicks-"));
+  try {
+    const source = await recordingNamed(
+      directory,
+      "cli-clicks.jsonl",
+      { type: "header", version: 2, cols: 20, rows: 6, renderer: "headless" },
+      [
+        { type: "output", data: `${ESC}[2J${ESC}[Hready`, atMs: 0 },
+        { type: "input", action: { type: "click", x: 5, y: 2 }, atMs: 300 },
+        { type: "output", data: `${ESC}[2J${ESC}[Hclicked`, atMs: 600 },
+        { type: "end", truncated: false, atMs: 700 },
+      ]
+    );
+    const gifPath = join(directory, "cli-clicks.gif");
+    const cliRun = await run(
+      process.execPath,
+      [cli, "export", source, "--format", "gif", "--out", gifPath, "--show-clicks"],
+      { maxBuffer: 20 * 1024 * 1024 }
+    );
+    const payload = JSON.parse(cliRun.stdout) as { ok: boolean; data: { format: string; frames: number } };
+    assert.equal(payload.ok, true, cliRun.stdout);
+    assert.equal(payload.data.format, "gif");
+    const decoded = decodeGif(await readFile(gifPath));
+    assert.ok(decoded.frames.length >= 2);
+    const amber = (r: number, g: number, b: number): boolean => r > 200 && g > 150 && b < 80;
+    const blue = (r: number, g: number, b: number): boolean => b > 170 && r < 90 && g < 140;
+    const marked = decoded.frames.filter(
+      (frame) => countGifColor(frame, amber) > 20 && countGifColor(frame, blue) > 20
+    );
+    assert.equal(marked.length, 1, "应恰有一帧带点击标记");
+  } finally {
     await rm(directory, { recursive: true, force: true, maxRetries: 5 });
   }
 });
