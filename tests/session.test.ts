@@ -740,6 +740,9 @@ test("逐字输入期间回显被实时消费，录制中相邻字素的 output 
   const f = echoFixture(memory.engine, directory, writer);
   try {
     await f.session.input({ type: "text", text: "abcd", delayMs: 60 });
+    // 最后一个字素的回显在写入后的下一个 setImmediate 才封口入队；先让出一次并等队列排空，再关闭录制器。
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await f.session.whenQueuedOperationsSettle();
     await writer.close();
     const records = (await readFile(writer.path, "utf8"))
       .trim()
@@ -948,6 +951,96 @@ test("没有逐字输入在途时，input 与同一事件循环内的 mark/resiz
   } finally {
     await f.session.close();
     await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("被取消的逐字输入不会让同一事件循环内的后续 input 绕到 mark 之后", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-cancel-order-"));
+  const writer = await RecordingWriter.create(directory, "cancel-order", {
+    type: "header",
+    version: 2,
+    cols: 10,
+    rows: 2,
+    renderer: "headless",
+  });
+  const memory = memoryEngine();
+  const f = fixture(memory.engine, directory, writer);
+  try {
+    const controller = new AbortController();
+    const typing = f.session.input({ type: "text", text: "abcd", delayMs: 200 }, undefined, {
+      signal: controller.signal,
+    });
+    for (let attempt = 0; attempt < 200 && f.written.length === 0; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    controller.abort();
+    await assert.rejects(typing, { code: "ABORTED" });
+    // 调用方已拿到结果：逐字循环随后必然停下，同一事件循环内的 input 与 mark 应保持提交顺序。
+    const key = f.session.input({ type: "key", key: "Enter" });
+    const marker = f.session.mark("after-input");
+    await Promise.all([key, marker]);
+    await writer.close();
+    const records = (await readFile(writer.path, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    assert.deepEqual(
+      records.filter((record) => record.type !== "header" && record.type !== "end").map((record) => record.type),
+      ["input", "marker"]
+    );
+  } finally {
+    await f.session.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("引擎故障会立即终止逐字输入", async () => {
+  const memory = memoryEngine();
+  let failing = false;
+  const f = fixture(
+    {
+      ...memory.engine,
+      write: async (value) => {
+        if (failing) throw new Error("engine down");
+        await memory.engine.write(value);
+      },
+    },
+    tmpdir()
+  );
+  try {
+    const typing = f.session.input({ type: "text", text: "abcd", delayMs: 100 });
+    for (let attempt = 0; attempt < 200 && f.written.length === 0; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    failing = true;
+    f.emit("OUTPUT");
+    await assert.rejects(typing, { code: "ENGINE_FAILED" });
+    assert.deepEqual(f.written, ["a"]);
+  } finally {
+    await f.session.close();
+  }
+});
+
+test("whenQueuedOperationsSettle 等待仍在进行的逐字输入", async () => {
+  const memory = memoryEngine();
+  const f = fixture(memory.engine, tmpdir());
+  try {
+    const typing = f.session.input({ type: "text", text: "abc", delayMs: 150 });
+    let settled = false;
+    const settle = f.session.whenQueuedOperationsSettle().then(() => {
+      settled = true;
+    });
+    for (let attempt = 0; attempt < 200 && f.written.length === 0; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    // this.tail 已空闲，但逐字循环还在等待：不能提前报告已排空。
+    assert.equal(settled, false);
+    await typing;
+    await settle;
+    assert.equal(settled, true);
+    assert.deepEqual(f.written, ["a", "b", "c"]);
+  } finally {
+    await f.session.close();
   }
 });
 

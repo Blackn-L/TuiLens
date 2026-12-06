@@ -247,6 +247,8 @@ export function textDelayMs(action: InputAction): number {
   integer(action.delayMs, "delayMs", 0, MAX_TEXT_DELAY_MS);
   // 超长文本不做字素分词，交给 encodeInput 以 INVALID_ARGUMENT 拒绝，避免 SDK 传入大文本时先分配字素数组。
   if (typeof action.text !== "string" || Buffer.byteLength(action.text) > MAX_INPUT_BYTES) return action.delayMs;
+  // 字素数不超过 UTF-16 长度：上界在上限内时必然合法，不必分词。
+  if (action.text.length * action.delayMs <= MAX_TOTAL_TYPING_MS) return action.delayMs;
   const totalMs = splitGraphemes(action.text).length * action.delayMs;
   if (totalMs > MAX_TOTAL_TYPING_MS) {
     throw new TuiLensError(

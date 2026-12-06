@@ -159,13 +159,13 @@ export fails with `INVALID_ARGUMENT`.
 default. While enabled, every `click` and `mouseDown` input event inside the window becomes its own sample time in
 change-driven, `--every-ms` and `--at-markers` sampling alike, so each click is shown at the moment it happened.
 The marker is a two-layer ring (blue outer, amber inner) with an amber crosshair at the cell center, blended with the
-same colors as the `clickText` `annotateTarget` evidence. Cell coordinates are converted with the frame's own
-screenshot size and the terminal size at that moment, so the marker stays aligned after a `resize`. A click is not
-marked when its cell is outside the grid at that moment (for example a click followed by a shrinking `resize` in the
-same millisecond), or when its marker falls entirely outside the fixed canvas after an enlarging `resize`. Frames
-that carry a visible marker are never merged with the previous frame, even when two clicks land on the same cell
-with no screen change in between, so each click time keeps its own frame; clicks recorded in the same millisecond
-share one frame. The next frame returns to the unmarked picture; if the click is the last event in the window, the
+same colors as the `clickText` `evidence.annotateTarget` annotation. Cell coordinates are converted with the frame's own
+screenshot size and the terminal size at that moment, so the marker stays aligned after a `resize`. A click recorded
+in the same millisecond as a `resize` is drawn with the grid size in effect for that frame, after the resize. A click
+is not marked when its cell is outside that grid, or when no part of its marker falls inside the fixed canvas (for
+example after an enlarging `resize`). Frames that carry a visible marker are never merged with the previous frame,
+even when two clicks land on the same cell with no screen change in between, so each click time keeps its own frame;
+clicks recorded in the same millisecond share one frame. The next frame returns to the unmarked picture; if the click is the last event in the window, the
 marker stays on the final frame for its end hold. `--show-clicks` requires `--format gif`; `cast` and `frames`
 reject it with `INVALID_ARGUMENT`.
 

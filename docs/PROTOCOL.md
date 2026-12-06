@@ -246,7 +246,8 @@ or the session closes.
 The waits run outside the session's serial queue: output, recording, `observe` and exit handling keep running
 between graphemes, so the echo is consumed and recorded at the real time instead of being flushed after the last
 grapheme. Other `input()` calls stay ordered behind a slow input and never interleave with it; without an explicit
-`timeoutMs` their budget starts when their turn begins (the wait itself is capped at 40 seconds), so an ordinary
+`timeoutMs` their budget starts when their turn begins (the wait itself is capped at 40 seconds and ends at once when
+the session closes or the process exits), so an ordinary
 key or click is still delivered after a slow typing input. A `frameId` or region guard is checked once, before the
 first grapheme, and is not re-checked while the typing continues.
 The default operation timeout grows to the estimated typing time plus 10 seconds; an explicit `timeoutMs` still

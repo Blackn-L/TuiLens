@@ -150,7 +150,8 @@ export function controlled<T>(promise: Promise<T>, control: OperationControl, co
 }
 
 interface TypingPlan {
-  graphemes: string[];
+  /** 上界在上限内时已分词；否则推迟到队列内校验通过后再分词，避免会被拒绝的大文本分词两次。 */
+  graphemes: string[] | undefined;
   delayMs: number;
   estimatedMs: number;
 }
@@ -167,8 +168,11 @@ function typingPlan(action: InputAction): TypingPlan | undefined {
     return undefined;
   }
   if (Buffer.byteLength(action.text) > MAX_INPUT_BYTES) return undefined;
-  const graphemes = splitGraphemes(action.text);
-  return { graphemes, delayMs, estimatedMs: Math.min(graphemes.length * delayMs, MAX_TOTAL_TYPING_MS) };
+  // 字素数不超过 UTF-16 长度：上界在上限内时必然合法，可以直接分词；
+  // 上界超限时是否合法取决于真实字素数，留给队列内的 textDelayMs() 判定，不在这里先分一次。
+  const upperBoundMs = action.text.length * delayMs;
+  const graphemes = upperBoundMs <= MAX_TOTAL_TYPING_MS ? splitGraphemes(action.text) : undefined;
+  return { graphemes, delayMs, estimatedMs: Math.min(upperBoundMs, MAX_TOTAL_TYPING_MS) };
 }
 
 /** 逐字延时的唤醒信号：调用方取消、会话关闭、进程退出或外层超时都会立即中断等待。 */
@@ -506,7 +510,8 @@ export class ManagedSession {
 
   /** Operations already queued may still be committing after their caller was cancelled. */
   whenQueuedOperationsSettle(): Promise<void> {
-    return this.tail;
+    // 逐字循环不在 this.tail 上：取消后它可能还在写最后一个字素，必须连同输入互斥链一起等待。
+    return Promise.all([this.tail, this.inputTail]).then(() => {});
   }
 
   private assertUsable(requireRunning = false): void {
@@ -1048,6 +1053,14 @@ export class ManagedSession {
       this.performInput(action, guard, control, frame, check, typing, typingController, alreadyQueued);
     let pending: Promise<{ session: SessionInfo; frameId: number; cursor: CursorState }>;
     let acquired: Promise<void> | undefined;
+    let released = false;
+    // 调用方的守卫先于操作结束而拒绝（取消、超时、信号已中止）时也立即释放：
+    // 逐字循环随后必然在下一个检查点停下，不应再让同一事件循环内的后续输入绕到互斥链上。
+    const release = (): void => {
+      if (released) return;
+      released = true;
+      if (typing) this.typingInFlight -= 1;
+    };
     if (typing || this.typingInFlight > 0) {
       // 逐字输入在 this.tail 之外等待；所有输入都要先拿到输入互斥锁，保证 input() 之间保序。
       let signalAcquired = (): void => {};
@@ -1059,14 +1072,7 @@ export class ManagedSession {
         return perform(false);
       });
       if (typing) this.typingInFlight += 1;
-      this.inputTail = operation.then(
-        () => {
-          if (typing) this.typingInFlight -= 1;
-        },
-        () => {
-          if (typing) this.typingInFlight -= 1;
-        }
-      );
+      this.inputTail = operation.then(release, release);
       pending = operation;
     } else {
       // 没有逐字输入在途：与旧实现完全一致，提交时同步入队，保持与 mark()/resize() 的相对顺序。
@@ -1079,16 +1085,28 @@ export class ManagedSession {
     const timeoutMs = control.timeoutMs ?? Math.max(10_000, (typing?.estimatedMs ?? 0) + 10_000);
     // 缺省预算从拿到输入互斥锁后才开始计时，排队等待另有上限，
     // 避免排在慢速逐字输入之后的输入被超时丢弃；调用方显式传入 timeoutMs 时仍从提交起算。
+    // 等待期间会话关闭或进程退出同样立即结束，并报告对应错误而不是等满上限。
     const guarded =
       acquired && control.timeoutMs === undefined
         ? controlled(acquired, {
-            ...(control.signal ? { signal: control.signal } : {}),
+            signal: AbortSignal.any(
+              control.signal
+                ? [control.signal, this.closeController.signal, this.exitController.signal]
+                : [this.closeController.signal, this.exitController.signal]
+            ),
             timeoutMs: MAX_TOTAL_TYPING_MS + 10_000,
-          }).then(() => controlled(pending, { ...control, timeoutMs }))
+          })
+            .catch((error: unknown) => {
+              if (this.closing) throw new TuiLensError("SESSION_CLOSED", "会话已关闭");
+              if (this.exited) throw new TuiLensError("PROCESS_EXITED", "终端进程已经退出");
+              throw error;
+            })
+            .then(() => controlled(pending, { ...control, timeoutMs }))
         : controlled(pending, { ...control, timeoutMs });
     return guarded.catch((error) => {
       cancelled = true;
       typingController.abort();
+      release();
       throw error;
     });
   }
@@ -1173,11 +1191,13 @@ export class ManagedSession {
     cursor: CursorState;
   }> {
     const signal = typingSignal(control, this.closeController.signal, this.exitController.signal, typingController);
-    const last = typing.graphemes.length - 1;
-    for (const [index, grapheme] of typing.graphemes.entries()) {
+    // 队列内校验已通过；上界超限的文本在这里才分词（只分一次）。
+    const graphemes = typing.graphemes ?? splitGraphemes(action.type === "text" ? action.text : "");
+    const last = graphemes.length - 1;
+    for (const [index, grapheme] of graphemes.entries()) {
       check();
-      if (this.closing) throw new TuiLensError("SESSION_CLOSED", "会话已关闭");
-      if (this.exited) throw new TuiLensError("PROCESS_EXITED", "终端进程已经退出");
+      // 会话关闭、引擎故障与进程退出都立即终止逐字写入；引擎故障不能等到写完才被发现。
+      this.assertUsable(true);
       this.pty.write(grapheme);
       if (index < last) {
         // 可取消延时：取消、超时、进程退出或会话关闭都会立即唤醒，随后由循环顶部的检查统一报错。

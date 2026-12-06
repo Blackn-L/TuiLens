@@ -1530,7 +1530,10 @@ test("GIF 导出在区间中途 resize 时固定画布并独立标记源录制�
  * 固定深色背景的内存 PNG stub：画面始终相同，用于验证叠画与去重。
  * resize 之后像素格尺寸从 8×16 变为 10×20，用于验证落点按实时终端尺寸换算。
  */
-function solidExportEngineFactory(): EngineFactory {
+function solidExportEngineFactory(
+  beforeResize: { width: number; height: number } = { width: 8, height: 16 },
+  afterResize: { width: number; height: number } = { width: 10, height: 20 }
+): EngineFactory {
   return async (options) => {
     let cols = options.cols;
     let rows = options.rows;
@@ -1545,8 +1548,9 @@ function solidExportEngineFactory(): EngineFactory {
       state: async () => snapshot(0),
       snapshot: async (frameId) => snapshot(frameId),
       screenshot: async () => {
-        const width = cols * (resizes > 0 ? 10 : 8);
-        const height = rows * (resizes > 0 ? 20 : 16);
+        const cell = resizes > 0 ? afterResize : beforeResize;
+        const width = cols * cell.width;
+        const height = rows * cell.height;
         const png = new PNG({ width, height });
         for (let index = 0; index < png.data.length; index += 4) png.data.set([16, 16, 16, 255], index);
         return { png: PNG.sync.write(png), width, height };
@@ -1650,6 +1654,7 @@ test("GIF --show-clicks 在点击时刻叠画落点、保留点击帧并在 resi
     );
 
     // 放大 resize 后落在裁剪区的点击：标记被固定画布裁掉，不应留下无标记的重复帧。
+    // (35,5) 水平方向出画布，(2,9) 垂直方向出画布，两者都要覆盖。
     const croppedSource = await recordingNamed(
       directory,
       "cropped-clicks.jsonl",
@@ -1658,6 +1663,7 @@ test("GIF --show-clicks 在点击时刻叠画落点、保留点击帧并在 resi
         { type: "output", data: "ready", atMs: 0 },
         { type: "resize", cols: 40, rows: 10, atMs: 200 },
         { type: "input", action: { type: "click", x: 35, y: 5 }, atMs: 400 },
+        { type: "input", action: { type: "click", x: 2, y: 9 }, atMs: 500 },
         { type: "output", data: "done", atMs: 600 },
         { type: "end", truncated: false, atMs: 700 },
       ]
@@ -1670,6 +1676,58 @@ test("GIF --show-clicks 在点击时刻叠画落点、保留点击帧并在 resi
       engineFactory: solidExportEngineFactory(),
     });
     assert.equal(cropped.frames, croppedBaseline.frames);
+
+    // 斜向角落：标记中心在画布右下角之外，包围盒与画布相交，但圆环与十字没有任何像素落进画布。
+    // 10×16 像素格下画布为 200×128，点击 (20,8) 的中心是 (205,136)，圆环半径 9。
+    const cornerSource = await recordingNamed(
+      directory,
+      "corner-clicks.jsonl",
+      { type: "header", version: 2, cols: 20, rows: 8, renderer: "headless" },
+      [
+        { type: "output", data: "ready", atMs: 0 },
+        { type: "resize", cols: 30, rows: 10, atMs: 200 },
+        { type: "input", action: { type: "click", x: 20, y: 8 }, atMs: 400 },
+        { type: "output", data: "done", atMs: 600 },
+        { type: "end", truncated: false, atMs: 700 },
+      ]
+    );
+    const cornerCell = { width: 10, height: 16 };
+    const corner = await exportRecordingToGif(cornerSource, join(directory, "corner.gif"), {
+      showClicks: true,
+      engineFactory: solidExportEngineFactory(cornerCell, cornerCell),
+    });
+    const cornerBaseline = await exportRecordingToGif(cornerSource, join(directory, "corner-baseline.gif"), {
+      engineFactory: solidExportEngineFactory(cornerCell, cornerCell),
+    });
+    assert.equal(corner.frames, cornerBaseline.frames);
+    for (const frame of decodeGif(await readFile(join(directory, "corner.gif"))).frames) {
+      assert.equal(countGifColor(frame, amber), 0);
+      assert.equal(countGifColor(frame, blue), 0);
+    }
+
+    // 标记部分落在画布内时仍然算带标记的帧：点击 (19,5) 的圆环跨过画布右边缘（中心 x=195，半径 9）。
+    const straddlingSource = await recordingNamed(
+      directory,
+      "straddling-clicks.jsonl",
+      { type: "header", version: 2, cols: 20, rows: 8, renderer: "headless" },
+      [
+        { type: "output", data: "ready", atMs: 0 },
+        { type: "resize", cols: 30, rows: 10, atMs: 200 },
+        { type: "input", action: { type: "click", x: 19, y: 5 }, atMs: 400 },
+        { type: "output", data: "done", atMs: 600 },
+        { type: "end", truncated: false, atMs: 700 },
+      ]
+    );
+    const straddlingPath = join(directory, "straddling.gif");
+    const straddling = await exportRecordingToGif(straddlingSource, straddlingPath, {
+      showClicks: true,
+      engineFactory: solidExportEngineFactory(cornerCell, cornerCell),
+    });
+    const straddlingGif = decodeGif(await readFile(straddlingPath));
+    assert.equal(straddling.frames, 3);
+    assert.equal(countGifColor(straddlingGif.frames[0]!, amber), 0);
+    assert.ok(countGifColor(straddlingGif.frames[1]!, amber) > 0);
+    assert.equal(countGifColor(straddlingGif.frames[2]!, amber), 0);
 
     // 窗口之前的点击不叠画；窗口终点恰为点击时刻时，点击帧成为最后一帧。
     const before = await exportRecordingToGif(source, join(directory, "before.gif"), {

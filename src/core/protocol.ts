@@ -195,6 +195,8 @@ export const inputSchema = z.union([
     .superRefine((action, context) => {
       // 缺省或 0 延时是常规路径，不必为它做字素分词。
       if (!action.delayMs) return;
+      // 字素数不超过 UTF-16 长度：上界在上限内时必然合法，不必分词。
+      if (action.text.length * action.delayMs <= MAX_TOTAL_TYPING_MS) return;
       const totalMs = splitGraphemes(action.text).length * action.delayMs;
       if (totalMs > MAX_TOTAL_TYPING_MS) {
         context.addIssue({

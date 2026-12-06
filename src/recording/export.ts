@@ -606,20 +606,22 @@ function blendPixel(
   y: number,
   color: Rgb,
   alpha: number
-): void {
-  if (x < 0 || y < 0 || x >= width || y >= height) return;
+): boolean {
+  if (x < 0 || y < 0 || x >= width || y >= height) return false;
   const offset = (y * width + x) * 4;
   pixels[offset] = Math.round(pixels[offset]! * (1 - alpha) + color.r * alpha);
   pixels[offset + 1] = Math.round(pixels[offset + 1]! * (1 - alpha) + color.g * alpha);
   pixels[offset + 2] = Math.round(pixels[offset + 2]! * (1 - alpha) + color.b * alpha);
+  return true;
 }
 
 /**
  * 在点击落点绘制双层圆环（外环蓝色、内环琥珀色）与中心十字；
  * 按本帧截图尺寸与实时终端尺寸换算字符格中心，resize 后仍与字符格对齐。
  * 落点不在当前终端网格内（负坐标、x === cols、点击后同毫秒缩小 resize）时不绘制，
- * 避免圆环从画面边缘渗入残缺弧线；标记完全落在固定画布之外（放大 resize 后的裁剪区）时也不算，
- * 否则会留下一个看不出标记的重复帧。返回这一帧是否真的带有可见标记。
+ * 避免圆环从画面边缘渗入残缺弧线。返回这一帧是否真的带有可见标记：
+ * 逐像素判断是否至少有一个标记像素落在固定画布内，包围盒相交但圆环与十字都落在裁剪区时不算，
+ * 否则会留下一个看不出标记的重复帧。
  */
 function drawClickMarker(
   pixels: Uint8Array,
@@ -645,22 +647,33 @@ function drawClickMarker(
   const right = Math.min(width - 1, Math.ceil(cx + outer));
   const top = Math.max(0, Math.floor(cy - outer));
   const bottom = Math.min(height - 1, Math.ceil(cy + outer));
-  if (right < 0 || bottom < 0 || left >= canvasWidth || top >= canvasHeight) return false;
+  let visible = false;
   for (let y = top; y <= bottom; y += 1) {
     for (let x = left; x <= right; x += 1) {
       const distance = Math.hypot(x + 0.5 - cx, y + 0.5 - cy);
       if (distance > outer) continue;
-      if (distance > inner + band) blendPixel(pixels, width, height, x, y, CLICK_RING, 0.85);
-      else if (distance > inner) blendPixel(pixels, width, height, x, y, CLICK_CROSS, 0.95);
+      const ring = distance > inner + band;
+      if (!ring && distance <= inner) continue;
+      if (blendPixel(pixels, width, height, x, y, ring ? CLICK_RING : CLICK_CROSS, ring ? 0.85 : 0.95)) {
+        if (x < canvasWidth && y < canvasHeight) visible = true;
+      }
     }
   }
   // 中心十字：覆盖落点周围，绘制在圆环之上。
   const px = Math.floor(cx);
   const py = Math.floor(cy);
   const arm = Math.max(3, Math.round(unit * 0.6));
-  for (let x = px - arm; x <= px + arm; x += 1) blendPixel(pixels, width, height, x, py, CLICK_CROSS, 0.95);
-  for (let y = py - arm; y <= py + arm; y += 1) blendPixel(pixels, width, height, px, y, CLICK_CROSS, 0.95);
-  return true;
+  for (let x = px - arm; x <= px + arm; x += 1) {
+    if (blendPixel(pixels, width, height, x, py, CLICK_CROSS, 0.95) && x < canvasWidth && py < canvasHeight) {
+      visible = true;
+    }
+  }
+  for (let y = py - arm; y <= py + arm; y += 1) {
+    if (blendPixel(pixels, width, height, px, y, CLICK_CROSS, 0.95) && px < canvasWidth && y < canvasHeight) {
+      visible = true;
+    }
+  }
+  return visible;
 }
 
 /** resize 后把新帧左上角对齐到首帧画布，超出部分裁剪，空白填默认终端背景。 */

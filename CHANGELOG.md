@@ -17,9 +17,9 @@
 - `tuilens export --format gif --show-clicks` (SDK `showClicks: true`) overlays a click landing marker on the frame at
   each `click`/`mouseDown` time. Click times inside the window become their own sample time in change-driven,
   `--every-ms` and `--at-markers` sampling alike. The marker is a two-layer ring with a center crosshair in the same
-  colors as the `clickText` `annotateTarget` evidence, positioned with the frame's own screenshot size and the live
-  terminal size so it stays aligned after a `resize`; clicks outside the grid at that moment, or whose marker falls
-  entirely outside the fixed canvas, are not marked. Frames that carry a visible marker are never merged with the
+  colors as the `clickText` `evidence.annotateTarget` annotation, positioned with the frame's own screenshot size and
+  the live terminal size so it stays aligned after a `resize`; clicks outside the grid at that moment, or whose marker
+  has no pixel inside the fixed canvas, are not marked. Frames that carry a visible marker are never merged with the
   previous frame, so each click time keeps its own frame even when two clicks land on the same cell (clicks recorded
   in the same millisecond share one frame). `showClicks` requires `format: "gif"`; `cast` and `frames` reject it with
   `INVALID_ARGUMENT`. CLI help, `docs/RECORDING.md` and `docs/PROTOCOL.md` are updated in English and Simplified Chinese.
