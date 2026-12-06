@@ -4,7 +4,8 @@ import { encodeInput, encodeKey, encodeScrollBatches } from "../src/core/input.j
 import { findText, regionFingerprint } from "../src/core/locator.js";
 import { methodSchemas } from "../src/core/protocol.js";
 import { TuiLensError } from "../src/core/errors.js";
-import { clickTextOptions, launchOptions, waitOptions } from "../src/core/validation.js";
+import { clickTextOptions, launchOptions, textDelayMs, waitOptions } from "../src/core/validation.js";
+import { scenarioSchema } from "../src/scenario/schema.js";
 import type { TerminalCell, TerminalSnapshot } from "../src/core/types.js";
 
 function cell(x: number, text: string, width = 1): TerminalCell {
@@ -203,6 +204,68 @@ test("0.4 新契约严格校验启动应答、点击命中区和光标等待", (
     methodSchemas.wait.safeParse({
       id: "00000000-0000-4000-8000-000000000000",
       conditions: [{ kind: "cursor" }],
+    }).success,
+    false
+  );
+});
+
+test("text 动作的 delayMs 在协议与校验层同步限制范围和总时长", () => {
+  const id = "00000000-0000-4000-8000-000000000000";
+  const accepted = (action: unknown): boolean => methodSchemas.input.safeParse({ id, action }).success;
+  assert.equal(accepted({ type: "text", text: "abc" }), true);
+  assert.equal(accepted({ type: "text", text: "abc", delayMs: 0 }), true);
+  assert.equal(accepted({ type: "text", text: "abc", delayMs: 1000 }), true);
+  assert.equal(accepted({ type: "text", text: "a", delayMs: 1001 }), false);
+  assert.equal(accepted({ type: "text", text: "a", delayMs: 1.5 }), false);
+  assert.equal(accepted({ type: "text", text: "a", delayMs: -1 }), false);
+  // 30 个字素 × 1000 ms 正好在 30 s 上限内，31 个字素超限。
+  assert.equal(accepted({ type: "text", text: "a".repeat(30), delayMs: 1000 }), true);
+  assert.equal(accepted({ type: "text", text: "a".repeat(31), delayMs: 1000 }), false);
+  // 组合字素与代理对 Emoji 各算一个字：30 个 × 1000 ms 仍在上限内，按 UTF-16 code unit 计则会超限。
+  assert.equal(accepted({ type: "text", text: "e\u0301".repeat(30), delayMs: 1000 }), true);
+  assert.equal(accepted({ type: "text", text: "e\u0301".repeat(31), delayMs: 1000 }), false);
+  assert.equal(accepted({ type: "text", text: "😀".repeat(30), delayMs: 1000 }), true);
+  // 只有 text 接受 delayMs。
+  assert.equal(accepted({ type: "paste", text: "a", delayMs: 5 }), false);
+  assert.equal(accepted({ type: "key", key: "Enter", delayMs: 5 }), false);
+
+  assert.equal(textDelayMs({ type: "text", text: "abc" }), 0);
+  assert.equal(textDelayMs({ type: "text", text: "abc", delayMs: 0 }), 0);
+  assert.equal(textDelayMs({ type: "text", text: "abc", delayMs: 25 }), 25);
+  assert.throws(() => textDelayMs({ type: "text", text: "a", delayMs: 1001 }), { code: "INVALID_ARGUMENT" });
+  assert.throws(() => textDelayMs({ type: "text", text: "a", delayMs: 1.5 }), { code: "INVALID_ARGUMENT" });
+  assert.throws(() => textDelayMs({ type: "text", text: "a".repeat(31), delayMs: 1000 }), {
+    code: "INVALID_ARGUMENT",
+  });
+  // inputAndWait 与场景 input 步骤复用同一份校验。
+  assert.equal(
+    methodSchemas.inputAndWait.safeParse({
+      id,
+      action: { type: "text", text: "PING", delayMs: 10 },
+      wait: { conditions: [{ kind: "text", text: "PONG" }] },
+    }).success,
+    true
+  );
+  assert.equal(
+    methodSchemas.inputAndWait.safeParse({
+      id,
+      action: { type: "text", text: "PING", delayMs: 1001 },
+    }).success,
+    false
+  );
+  assert.equal(
+    scenarioSchema.safeParse({
+      version: 1,
+      launch: { command: "node" },
+      steps: [{ type: "input", action: { type: "text", text: "hello", delayMs: 40 } }],
+    }).success,
+    true
+  );
+  assert.equal(
+    scenarioSchema.safeParse({
+      version: 1,
+      launch: { command: "node" },
+      steps: [{ type: "input", action: { type: "text", text: "hello", delayMs: 2000 } }],
     }).success,
     false
   );

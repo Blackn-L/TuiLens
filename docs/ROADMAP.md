@@ -27,6 +27,15 @@
   per-frame 256-color palettes, frame dedupe, idle compression and bounded frame/byte output (0.7.1).
 - Recording exit events without a numeric PTY status are normalized to `-1`, and existing recordings that lack
   `code` are accepted by replay, export and recording reports (0.7.2).
+- Optional per-grapheme typing for `text` input (`delayMs`, CLI `--delay-ms`) and opt-in click landing markers in
+  GIF export (`--show-clicks`) (0.7.3).
+
+## 0.7.3
+
+0.7.3 adds two opt-in capabilities, both off by default. `text` input accepts `delayMs` (0–1000) to type one
+complete grapheme at a time, with the echo recorded at the real times; `tuilens export --format gif --show-clicks`
+overlays a click landing marker on the frame at each `click`/`mouseDown` time.
+See [Protocol](PROTOCOL.md#per-grapheme-typing) and [Recording](RECORDING.md#click-markers).
 
 ## 0.7.2
 
@@ -51,8 +60,8 @@ See [Testing fixtures](TESTING.md), [Images](IMAGES.md), [Recording](RECORDING.m
 ## 0.5.x plan
 
 0.5.1–0.5.5 are landed. Version 0.6.0 completed the architecture and reporting work, 0.6.1 added MCP
-session ownership and explicit handoff, and the current release, 0.7.2, fixes a recording round-trip edge
-case on top of 0.7.1's range slicing and native GIF export.
+session ownership and explicit handoff, and the current release, 0.7.3, adds opt-in per-grapheme typing and
+GIF click markers on top of 0.7.2.
 
 ### 0.5.0 Delivery foundation (landed)
 

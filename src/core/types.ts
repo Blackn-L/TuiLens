@@ -394,7 +394,11 @@ export interface ObserveOptions {
 }
 
 export type InputAction =
-  | { type: "text"; text: string }
+  /**
+   * `delayMs` 为可选逐字延时（0–1000 毫秒整数）；缺省或 0 仍是一次性写入，
+   * 大于 0 时按完整字素逐个写入，字素之间等待该时长。
+   */
+  | { type: "text"; text: string; delayMs?: number }
   | { type: "paste"; text: string }
   | { type: "key"; key: string }
   | { type: "click"; x: number; y: number; button?: "left" | "middle" | "right"; modifiers?: Modifiers }

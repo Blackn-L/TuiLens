@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.7.3
+
+### Added
+
+- `text` input actions accept an optional `delayMs` (integer 0–1000, default `0`) for per-grapheme typing. A positive
+  value writes one complete grapheme at a time and waits between graphemes, so CJK characters, emoji and combining
+  sequences are never split; the wait is cancellable and ends immediately when the process exits or the session closes.
+  The waits run outside the session's serial queue, so output, recording, `observe` and exit handling keep running
+  between graphemes and the echo is recorded at the real time; other `input()` calls stay ordered behind a slow input
+  and, without an explicit `timeoutMs`, start their budget when their turn begins.
+  `graphemeCount * delayMs` must not exceed 30000 ms, otherwise the input is rejected with `INVALID_ARGUMENT` before
+  anything is written. CLI `tuilens type` and `tuilens input-wait` accept `--delay-ms <ms>` (other commands reject it),
+  and scenario `input` steps accept `delayMs` on `text` actions. Recording and `watch` still emit a single `input`
+  event for the whole action.
+- `tuilens export --format gif --show-clicks` (SDK `showClicks: true`) overlays a click landing marker on the frame at
+  each `click`/`mouseDown` time. Click times inside the window become their own sample time in change-driven,
+  `--every-ms` and `--at-markers` sampling alike. The marker is a two-layer ring with a center crosshair in the same
+  colors as the `clickText` `evidence.annotateTarget` annotation, positioned with the frame's own screenshot size and
+  the live terminal size so it stays aligned after a `resize`; clicks outside the grid at that moment, or whose marker
+  has no pixel inside the fixed canvas, are not marked. Frames that carry a visible marker are never merged with the
+  previous frame, so each click time keeps its own frame even when two clicks land on the same cell (clicks recorded
+  in the same millisecond share one frame). `showClicks` requires `format: "gif"`; `cast` and `frames` reject it with
+  `INVALID_ARGUMENT`. CLI help, `docs/RECORDING.md` and `docs/PROTOCOL.md` are updated in English and Simplified Chinese.
+
+### Compatibility
+
+- Both capabilities are opt-in and default to off. `text` without `delayMs` is still written in a single call, and
+  GIF export without `showClicks` produces the same frames as 0.7.2.
+- Slow `text` input now sizes its default operation timeout to the estimated typing time plus 10 seconds; an explicit
+  `timeoutMs` still wins. `inputAndWait` applies its wait budget only after the input is accepted.
+
 ## 0.7.2
 
 ### Fixed

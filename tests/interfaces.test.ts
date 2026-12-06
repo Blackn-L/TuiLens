@@ -578,6 +578,108 @@ test("CLI scroll 拒绝顶/底与方向或数量冲突", async () => {
   }
 });
 
+test("CLI 只在 type 与 input-wait 上接受 --delay-ms", async () => {
+  const home = await mkdtemp(join(tmpdir(), "tuilens-delay-ms-"));
+  const id = "00000000-0000-4000-8000-000000000000";
+  const call = async (args: string[]): Promise<{ ok: boolean; error?: { code?: string } }> => {
+    const result = await run(process.execPath, [cli, ...args], {
+      env: { ...process.env, TUILENS_HOME: home },
+      maxBuffer: 1024 * 1024,
+    }).catch((error: { stdout?: string }) => error);
+    return JSON.parse((result as { stdout?: string }).stdout ?? "{}") as {
+      ok: boolean;
+      error?: { code?: string };
+    };
+  };
+  try {
+    // 拒绝发生在联系 daemon 之前，不会启动本机服务。
+    for (const args of [
+      ["paste", id, "x", "--delay-ms", "50"],
+      ["key", id, "Enter", "--delay-ms", "50"],
+      ["input", "--json", JSON.stringify({ id, action: { type: "text", text: "x" } }), "--delay-ms", "50"],
+      ["export", "missing.jsonl", "--format", "gif", "--out", "x.gif", "--delay-ms", "50"],
+      ["type", id, "x", "--delay-ms", "abc"],
+      ["type", id, "x", "--delay-ms", "1001"],
+    ]) {
+      const payload = await call(args);
+      assert.equal(payload.ok, false, args.join(" "));
+      assert.equal(payload.error?.code, "INVALID_ARGUMENT", args.join(" "));
+    }
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("CLI type/input-wait 透传 --delay-ms，逐字回显按间隔落入录制", { timeout: 90000 }, async () => {
+  const home = await mkdtemp(join(tmpdir(), "tuilens-typing-cli-"));
+  const env = { ...process.env, TUILENS_HOME: home, TUILENS_LANG: "en" };
+  const call = async (args: string[]): Promise<{ ok: boolean; data?: unknown; error?: { code?: string } }> => {
+    const result = await run(process.execPath, [cli, ...args], { env, maxBuffer: 20 * 1024 * 1024 });
+    return JSON.parse(result.stdout) as { ok: boolean; data?: unknown; error?: { code?: string } };
+  };
+  try {
+    const launched = await call([
+      "launch",
+      "--json",
+      JSON.stringify({
+        command: process.execPath,
+        args: [
+          "-e",
+          "process.stdin.setRawMode(true);process.stdin.resume();process.stdout.write('ECHO_READY\\n');let timer;process.stdin.on('data',(chunk)=>{process.stdout.write(chunk);clearTimeout(timer);timer=setTimeout(()=>process.stdout.write('TYPED_DONE\\n'),300)});setInterval(()=>{},1000)",
+        ],
+        cols: 40,
+        rows: 8,
+        recording: {},
+      }),
+    ]);
+    assert.equal(launched.ok, true, JSON.stringify(launched));
+    const session = launched.data as SessionInfo;
+    assert.ok(session.recordingPath, "launch 应返回录制路径");
+    const ready = await call(["wait", session.id, "--text", "ECHO_READY", "--timeout", "5000"]);
+    assert.equal(ready.ok, true, JSON.stringify(ready));
+    const typed = await call(["type", session.id, "abcd", "--delay-ms", "100"]);
+    assert.equal(typed.ok, true, JSON.stringify(typed));
+    const waited = await call([
+      "input-wait",
+      session.id,
+      "ef",
+      "--delay-ms",
+      "100",
+      "--text",
+      "TYPED_DONE",
+      "--timeout",
+      "5000",
+    ]);
+    assert.equal(waited.ok, true, JSON.stringify(waited));
+    const closed = await call(["close", session.id]);
+    assert.equal(closed.ok, true, JSON.stringify(closed));
+
+    const records = (await readFile(session.recordingPath, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { type: string; data?: string; atMs: number });
+    const times: number[] = [];
+    let expected = 0;
+    for (const record of records.filter((item) => item.type === "output")) {
+      const text = String(record.data)
+        .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/gu, "")
+        .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/gu, "");
+      for (const character of text) {
+        if (character === "abcdef"[expected]) {
+          times.push(record.atMs);
+          expected += 1;
+        }
+      }
+    }
+    assert.equal(expected, 6, `录制中的回显应依次包含 abcdef，实际只匹配到 ${expected} 个`);
+    assert.ok(times[5]! - times[0]! >= 250, `回显跨度只有 ${times[5]! - times[0]!}ms`);
+    assert.equal(records.filter((record) => record.type === "input").length, 2);
+  } finally {
+    await run(process.execPath, [cli, "shutdown"], { env }).catch(() => undefined);
+    await rm(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+});
+
 test("mcp-config 覆盖所有客户端与启动模式并输出可粘贴格式", async () => {
   for (const client of MCP_CONFIG_CLIENTS) {
     for (const mode of MCP_CONFIG_MODES) {

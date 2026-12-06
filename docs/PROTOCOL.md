@@ -85,7 +85,8 @@ into an active recording and is a no-op returning the current relative time when
 `frames` and `gif`; the two forms in each pair are mutually exclusive. Range fields are rejected for `cast`, and
 GIF-only fields are rejected for any non-`gif` format. Markers match by `name` or `label`, and `toMarker` takes the
 first match at or after the start. GIF-only fields are `minFrameMs` (20–5000), `maxIdleMs` (50–30000), `endHoldMs`
-(0–30000), `maxBytes` (4096–16777216) and `loop` (-1 or 0–65535). `everyMs` has a minimum of 50 for GIF and 100 for
+(0–30000), `maxBytes` (4096–16777216), `loop` (-1 or 0–65535) and `showClicks` (boolean, default false; overlays
+click landing markers on frames at click times). `everyMs` has a minimum of 50 for GIF and 100 for
 frames. The start must not be later than the end; otherwise the method fails with `INVALID_ARGUMENT`.
 
 The response mirrors the SDK result and adds `format`. `truncated` reports frame/byte limits; `sourceTruncated`
@@ -230,6 +231,33 @@ dimensions can change; re-record visual baselines when switching renderers.
 A stale frame fails with `STALE_FRAME`. Alternatively use
 `guard.region = { bounds: match.region, fingerprint: match.fingerprint }` from a prior find result.
 The region guard fails with `STALE_REGION` only when the target region changes.
+
+## Per-grapheme typing
+
+```json
+{ "id": "SESSION_UUID", "action": { "type": "text", "text": "hello", "delayMs": 40 } }
+```
+
+`delayMs` is optional and accepted on `text` actions only: an integer from 0 to 1000, default `0`.
+With `0` or omitted, the text is written in one call exactly as before. A positive value writes one complete
+grapheme at a time and waits that many milliseconds between graphemes, so CJK characters, emoji and combining
+sequences are never split. The wait is cancellable between graphemes and ends immediately when the process exits
+or the session closes.
+The waits run outside the session's serial queue: output, recording, `observe` and exit handling keep running
+between graphemes, so the echo is consumed and recorded at the real time instead of being flushed after the last
+grapheme. Other `input()` calls stay ordered behind a slow input and never interleave with it; without an explicit
+`timeoutMs` their budget starts when their turn begins (the wait itself is capped at 40 seconds and ends at once when
+the session closes or the process exits), so an ordinary
+key or click is still delivered after a slow typing input. A `frameId` or region guard is checked once, before the
+first grapheme, and is not re-checked while the typing continues.
+The default operation timeout grows to the estimated typing time plus 10 seconds; an explicit `timeoutMs` still
+wins. `graphemeCount * delayMs` must not exceed 30000 ms, otherwise the call fails with `INVALID_ARGUMENT`
+before anything is written. Recording and `watch` keep a single `input` event for the whole action, written after
+the last grapheme; the terminal echo arrives as ordinary `output` events at the real times.
+
+CLI: `tuilens type <id> <text> [--delay-ms <ms>]`; `input-wait` forwards the same flag and starts its wait budget
+only after the input is accepted. Any other command rejects `--delay-ms` with `INVALID_ARGUMENT`. Scenario `input`
+steps accept `delayMs` on `text` actions.
 
 ## Drag
 

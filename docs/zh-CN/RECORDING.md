@@ -120,12 +120,13 @@ SDK：`exportRecordingFrames(recordingPath, outputDir, { everyMs, atMarkers, max
 tuilens export artifacts/session.recording.jsonl --format gif --out session.gif
 tuilens export artifacts/session.recording.jsonl --format gif --out session.gif --from-marker login --to-marker done
 tuilens export artifacts/session.recording.jsonl --format gif --out session.gif --every-ms 100 --max-frames 120
+tuilens export artifacts/session.recording.jsonl --format gif --out session.gif --show-clicks
 ```
 
 GIF 导出在单个浏览器引擎中顺序重放一次，并使用内置的纯 JS `gifenc` 编码，无需安装 ffmpeg 或 `agg`。
 截图包含 Kitty、SIXEL 与 iTerm2 图片。每帧独立生成 256 色 `rgb565` 调色板，彩色图片不会被首帧全局调色板压暗。
 连续相同像素帧会合并到上一帧的停留时间；超过 `maxIdleMs` 的停顿会被压缩。
-若只使用 `atMarkers` 采样且窗口内没有 marker，导出会返回 `INVALID_ARGUMENT`。
+若只使用 `atMarkers` 采样且窗口内既没有 marker、也没有点击时刻（开启 `showClicks` 时），导出会返回 `INVALID_ARGUMENT`。
 
 | 选项          | 默认值              | 行为                                                                 |
 | ------------- | ------------------- | -------------------------------------------------------------------- |
@@ -137,13 +138,27 @@ GIF 导出在单个浏览器引擎中顺序重放一次，并使用内置的纯 
 | `maxFrames`   | `200`               | 硬上限 300；超过时 `truncated` 为 true。                             |
 | `maxBytes`    | `16777216`（16 MiB） | 4096 字节–16 MiB；超过时停止追加后续帧并设置 `truncated`。          |
 | `loop`        | `0`                 | `0` 无限循环，`-1` 不写循环扩展，正整数表示重复次数。               |
+| `showClicks`  | `false`             | 在 `click`/`mouseDown` 时刻的帧上叠加点击落点标记，仅适用于 gif。   |
+
+### 点击落点标记
+
+`--show-clicks`（SDK `showClicks: true`）会在每次点击时刻的帧上叠加点击落点标记，默认关闭。
+开启后，窗口内每个 `click` 与 `mouseDown` 输入事件都会独立成为采样时刻，变化驱动、`--every-ms` 与
+`--at-markers` 采样都适用，保证每次点击都有一帧落在点击时刻。
+标记为双层圆环（外环蓝色、内环琥珀色）加字符格中心的琥珀色十字，颜色与 alpha 混合方式与 `clickText`
+的 `evidence.annotateTarget` 标注一致。字符格坐标按本帧截图尺寸与当时的实时终端尺寸换算，因此 `resize` 后仍与字符格对齐。
+与 `resize` 同毫秒记录的点击，按该帧生效的网格尺寸（resize 之后）绘制。
+落点不在该网格内的点击，以及标记没有任何像素落在固定画布内的点击（例如放大 `resize` 之后），都不叠画。
+带可见标记的帧不参与相同帧合并：同坐标的连续点击也各占一帧，不会被合并掉；同一毫秒内记录的多次点击共用一帧。
+下一帧恢复为无标记的原画面；若点击是窗口内的最后一个事件，标记会留在最后一帧上直到其停留结束。
+`--show-clicks` 仅适用于 `--format gif`；`cast` 与 `frames` 会返回 `INVALID_ARGUMENT`。
 
 首帧尺寸固定为 GIF 逻辑画布。后续 `resize` 改变尺寸时，新帧左上角对齐、超出部分安全裁剪，
 其余区域用默认终端背景填充。`truncated` 反映 `maxFrames` 采样上限或 `maxBytes` 字节上限，
 包括最终帧使文件达到字节上限的情况；`sourceTruncated` 独立反映源录制是否截断。
 `durationMs` 为按厘秒取整、合并与停顿压缩后的实际编码播放时长。
 
-SDK：`exportRecordingToGif(recordingPath, outputPath, { fromMs, toMs, fromMarker, toMarker, everyMs, atMarkers, minFrameMs, maxIdleMs, endHoldMs, maxFrames, maxBytes, loop, signal, onProgress })`
+SDK：`exportRecordingToGif(recordingPath, outputPath, { fromMs, toMs, fromMarker, toMarker, everyMs, atMarkers, minFrameMs, maxIdleMs, endHoldMs, maxFrames, maxBytes, loop, showClicks, signal, onProgress })`
 返回 `{ path, width, height, frames, durationMs, bytes, startMs, endMs, truncated, sourceTruncated }`。
 CLI 成功输出为 `{ "ok": true, "data": { "format": "gif", ... } }`。
 区间参数与 `exportRecordingFrames` 共享 `ExportRangeOptions`。两个 SDK 导出函数都接受可选的

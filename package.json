@@ -1,6 +1,6 @@
 {
   "name": "tuilens",
-  "version": "0.7.2",
+  "version": "0.7.3",
   "description": "Terminal automation for AI agents with PTY sessions, image-aware capture, visual testing, performance regression baselines and MCP.",
   "license": "MIT",
   "homepage": "https://blackn-l.github.io/TuiLens/",

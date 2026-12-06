@@ -1,4 +1,5 @@
 import { TuiLensError } from "./errors.js";
+import { MAX_INPUT_BYTES } from "./limits.js";
 import type { InputAction, KeyboardProtocol, Modifiers, TerminalState } from "./types.js";
 import { integer } from "./validation.js";
 
@@ -248,7 +249,7 @@ export function encodeInput(action: InputAction, snapshot: TerminalState): strin
   if (!action || typeof action !== "object") throw new TuiLensError("INVALID_ARGUMENT", "无效输入操作");
   if (action.type === "text" || action.type === "paste" || action.type === "raw") {
     const value = action.type === "raw" ? action.data : action.text;
-    if (typeof value !== "string" || Buffer.byteLength(value) > 1_048_576) {
+    if (typeof value !== "string" || Buffer.byteLength(value) > MAX_INPUT_BYTES) {
       throw new TuiLensError("INVALID_ARGUMENT", "单次输入必须为不超过 1 MiB 的字符串");
     }
     if (action.type === "text" && /[\x00-\x1f\x7f]/u.test(value)) {

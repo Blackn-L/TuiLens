@@ -82,6 +82,8 @@ export interface GifExportOptions extends ExportRangeOptions {
   maxBytes?: number;
   /** 0 无限循环（默认）；-1 不写入循环扩展；正整数表示重复次数。 */
   loop?: number;
+  /** 默认 false；开启后在每次点击时刻的帧上叠加点击落点标记。 */
+  showClicks?: boolean;
   /** 可选引擎工厂；测试或自定义渲染使用，缺省启动内置浏览器引擎。 */
   engineFactory?: EngineFactory;
   signal?: AbortSignal;
@@ -230,6 +232,21 @@ function markerEvents(events: ParsedEvent[]): MarkerEvent[] {
 
 function isRenderEvent(event: ParsedEvent): boolean {
   return event.type === "output" || event.type === "resize" || event.type === "marker";
+}
+
+// "mouseUp" 只为让 Extract 选中 mouseDown | mouseUp 这个联合成员；是否叠画由 isClickEvent 决定。
+type ClickAction = Extract<InputAction, { type: "click" }> | Extract<InputAction, { type: "mouseDown" | "mouseUp" }>;
+type ClickEvent = { type: "input"; action: ClickAction; atMs: number };
+
+/** 点击落点：click（按下并松开）与 mouseDown（独立按下）；坐标必须是非负字符格整数。 */
+function isClickEvent(event: ParsedEvent): event is ClickEvent {
+  if (event.type !== "input") return false;
+  const action = event.action as { type?: unknown; x?: unknown; y?: unknown } | null | undefined;
+  if (!action || (action.type !== "click" && action.type !== "mouseDown")) return false;
+  const { x, y } = action;
+  return (
+    typeof x === "number" && typeof y === "number" && Number.isInteger(x) && Number.isInteger(y) && x >= 0 && y >= 0
+  );
 }
 
 function assertRangeMs(value: number | undefined, field: "fromMs" | "toMs"): void {
@@ -571,6 +588,94 @@ function samePixels(left: Uint8Array, right: Uint8Array): boolean {
   );
 }
 
+interface Rgb {
+  r: number;
+  g: number;
+  b: number;
+}
+
+/** 与 clickText 的 annotateTargetArtifact 同一套高亮色：蓝色目标框与琥珀色落点。 */
+const CLICK_RING: Rgb = { r: 37, g: 99, b: 235 };
+const CLICK_CROSS: Rgb = { r: 255, g: 193, b: 7 };
+
+function blendPixel(
+  pixels: Uint8Array,
+  width: number,
+  height: number,
+  x: number,
+  y: number,
+  color: Rgb,
+  alpha: number
+): boolean {
+  if (x < 0 || y < 0 || x >= width || y >= height) return false;
+  const offset = (y * width + x) * 4;
+  pixels[offset] = Math.round(pixels[offset]! * (1 - alpha) + color.r * alpha);
+  pixels[offset + 1] = Math.round(pixels[offset + 1]! * (1 - alpha) + color.g * alpha);
+  pixels[offset + 2] = Math.round(pixels[offset + 2]! * (1 - alpha) + color.b * alpha);
+  return true;
+}
+
+/**
+ * 在点击落点绘制双层圆环（外环蓝色、内环琥珀色）与中心十字；
+ * 按本帧截图尺寸与实时终端尺寸换算字符格中心，resize 后仍与字符格对齐。
+ * 落点不在当前终端网格内（负坐标、x === cols、点击后同毫秒缩小 resize）时不绘制，
+ * 避免圆环从画面边缘渗入残缺弧线。返回这一帧是否真的带有可见标记：
+ * 逐像素判断是否至少有一个标记像素落在固定画布内，包围盒相交但圆环与十字都落在裁剪区时不算，
+ * 否则会留下一个看不出标记的重复帧。
+ */
+function drawClickMarker(
+  pixels: Uint8Array,
+  width: number,
+  height: number,
+  cols: number,
+  rows: number,
+  cellX: number,
+  cellY: number,
+  canvasWidth: number,
+  canvasHeight: number
+): boolean {
+  if (cols <= 0 || rows <= 0 || cellX < 0 || cellY < 0 || cellX >= cols || cellY >= rows) return false;
+  const cellWidth = width / cols;
+  const cellHeight = height / rows;
+  const cx = (cellX + 0.5) * cellWidth;
+  const cy = (cellY + 0.5) * cellHeight;
+  const unit = Math.min(cellWidth, cellHeight);
+  const outer = Math.max(6, unit * 0.9);
+  const band = Math.max(2, Math.round(outer * 0.22));
+  const inner = outer - band * 2;
+  const left = Math.max(0, Math.floor(cx - outer));
+  const right = Math.min(width - 1, Math.ceil(cx + outer));
+  const top = Math.max(0, Math.floor(cy - outer));
+  const bottom = Math.min(height - 1, Math.ceil(cy + outer));
+  let visible = false;
+  for (let y = top; y <= bottom; y += 1) {
+    for (let x = left; x <= right; x += 1) {
+      const distance = Math.hypot(x + 0.5 - cx, y + 0.5 - cy);
+      if (distance > outer) continue;
+      const ring = distance > inner + band;
+      if (!ring && distance <= inner) continue;
+      if (blendPixel(pixels, width, height, x, y, ring ? CLICK_RING : CLICK_CROSS, ring ? 0.85 : 0.95)) {
+        if (x < canvasWidth && y < canvasHeight) visible = true;
+      }
+    }
+  }
+  // 中心十字：覆盖落点周围，绘制在圆环之上。
+  const px = Math.floor(cx);
+  const py = Math.floor(cy);
+  const arm = Math.max(3, Math.round(unit * 0.6));
+  for (let x = px - arm; x <= px + arm; x += 1) {
+    if (blendPixel(pixels, width, height, x, py, CLICK_CROSS, 0.95) && x < canvasWidth && py < canvasHeight) {
+      visible = true;
+    }
+  }
+  for (let y = py - arm; y <= py + arm; y += 1) {
+    if (blendPixel(pixels, width, height, px, y, CLICK_CROSS, 0.95) && px < canvasWidth && y < canvasHeight) {
+      visible = true;
+    }
+  }
+  return visible;
+}
+
 /** resize 后把新帧左上角对齐到首帧画布，超出部分裁剪，空白填默认终端背景。 */
 function fitToCanvas(
   source: Uint8Array,
@@ -601,6 +706,7 @@ function fitToCanvas(
 /**
  * 变化驱动采样：起点与区间内所有 output/resize/marker 时间戳都参与，
  * 连续落在一个 minFrameMs 窗口内的事件只保留窗口末尾，避免半帧刷屏。
+ * showClicks 开启时，区间内每个点击时刻都固定成帧，不会被窗口合并掉。
  */
 function collectGifSampleTimes(
   events: ParsedEvent[],
@@ -609,8 +715,15 @@ function collectGifSampleTimes(
   everyMs: number | undefined,
   atMarkers: boolean,
   minFrameMs: number,
-  maxFrames: number
+  maxFrames: number,
+  showClicks: boolean
 ): number[] {
+  const clickTimes = showClicks
+    ? events
+        .filter(isClickEvent)
+        .filter((event) => event.atMs >= startMs && event.atMs <= endMs)
+        .map((event) => event.atMs)
+    : [];
   if (everyMs !== undefined || atMarkers) {
     const times = new Set<number>();
     if (everyMs !== undefined) {
@@ -627,17 +740,28 @@ function collectGifSampleTimes(
         if (marker.atMs >= startMs && marker.atMs <= endMs) times.add(marker.atMs);
       }
     }
+    for (const atMs of clickTimes) times.add(atMs);
     return [...times].sort((left, right) => left - right);
   }
+  const forced = new Set(clickTimes);
   const candidates = new Set<number>([startMs]);
   for (const event of events) {
     if (isRenderEvent(event) && event.atMs >= startMs && event.atMs <= endMs) candidates.add(event.atMs);
   }
+  // 点击不是渲染事件，必须显式加入候选，否则永远进不了强制成帧的分支。
+  for (const atMs of clickTimes) candidates.add(atMs);
   const sorted = [...candidates].sort((left, right) => left - right);
   const times: number[] = [];
   let windowStart: number | undefined;
   let windowEnd = 0;
   for (const atMs of sorted) {
+    if (forced.has(atMs)) {
+      // 点击时刻独立成帧：先冲掉此前的窗口，再固定采样，保证每次点击都有一帧落在点击时刻。
+      if (windowStart !== undefined) times.push(windowEnd);
+      times.push(atMs);
+      windowStart = undefined;
+      continue;
+    }
     if (windowStart === undefined) {
       windowStart = atMs;
       windowEnd = atMs;
@@ -713,6 +837,11 @@ export async function exportRecordingToGif(
   const text = (await readBoundedFile(source, 64 * 1024 * 1024)).toString("utf8");
   const { header, events, truncated } = parseRecordingFile(text);
   const { startMs, endMs } = resolveExportWindow(events, options);
+  const showClicks = options.showClicks === true;
+  // 只叠画窗口内的点击；窗口之前的点击发生在导出区间之外，不属于任何一帧。
+  const clicks = showClicks
+    ? events.filter(isClickEvent).filter((event) => event.atMs >= startMs && event.atMs <= endMs)
+    : [];
   const sampleTimes = collectGifSampleTimes(
     events,
     startMs,
@@ -720,7 +849,8 @@ export async function exportRecordingToGif(
     everyMs,
     options.atMarkers === true,
     minFrameMs,
-    maxFrames
+    maxFrames,
+    showClicks
   );
   if (sampleTimes.length === 0) {
     throw new TuiLensError(
@@ -737,6 +867,9 @@ export async function exportRecordingToGif(
   const engine = await createExportEngine(header, options.engineFactory);
   const background = themeBackgroundRgb();
   let cursor = 0;
+  let clickCursor = 0;
+  let currentCols = header.cols;
+  let currentRows = header.rows;
   let canvasWidth = 0;
   let canvasHeight = 0;
   let pending: { pixels: Uint8Array; atMs: number } | undefined;
@@ -765,7 +898,11 @@ export async function exportRecordingToGif(
       while (cursor < events.length && events[cursor]!.atMs <= atMs) {
         const event = events[cursor]!;
         if (event.type === "output") await engine.write(event.data);
-        else if (event.type === "resize") await engine.resize(event.cols, event.rows);
+        else if (event.type === "resize") {
+          await engine.resize(event.cols, event.rows);
+          currentCols = event.cols;
+          currentRows = event.rows;
+        }
         cursor += 1;
       }
       const capture = await engine.screenshot();
@@ -775,11 +912,30 @@ export async function exportRecordingToGif(
         canvasWidth = png.width;
         canvasHeight = png.height;
       }
+      // 叠画在 fitToCanvas 之前完成：按本帧截图与实时终端尺寸换算落点，resize 后仍精准对齐。
+      // 带标记的帧不参与 samePixels 去重：每次点击都独立成帧，同坐标的连续点击也不会被合并掉。
+      let marked = false;
+      while (clickCursor < clicks.length && clicks[clickCursor]!.atMs <= atMs) {
+        const action = clicks[clickCursor]!.action;
+        const visible = drawClickMarker(
+          raw,
+          png.width,
+          png.height,
+          currentCols,
+          currentRows,
+          action.x,
+          action.y,
+          canvasWidth,
+          canvasHeight
+        );
+        if (visible) marked = true;
+        clickCursor += 1;
+      }
       const pixels =
         png.width === canvasWidth && png.height === canvasHeight
           ? raw
           : fitToCanvas(raw, png.width, png.height, canvasWidth, canvasHeight, background);
-      if (pending && samePixels(pending.pixels, pixels)) {
+      if (pending && !marked && samePixels(pending.pixels, pixels)) {
         options.onProgress?.(index + 1, selected.length);
         continue;
       }
