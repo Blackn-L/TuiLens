@@ -1623,6 +1623,53 @@ test("GIF --show-clicks 在点击时刻叠画落点、保留点击帧并在 resi
       engineFactory: solidExportEngineFactory(),
     });
     assert.equal(grid.frames, 3);
+    // 点击时刻 350 ms 独立成帧：原画面停留 350 ms，点击帧停留 50 ms。
+    // 若点击时刻没有进入采样点，标记会落在 400 ms 的网格帧上，停留时间变成 400 / 100。
+    const gridGif = decodeGif(await readFile(gridPath));
+    assert.deepEqual(
+      gridGif.frames.map((frame) => frame.delayMs),
+      [350, 50, 1000]
+    );
+    assert.ok(amber(...gifPixel(gridGif.frames[1]!, 20, 24)));
+
+    // 只有 atMarkers 且窗口内没有 marker：点击时刻可作为采样点；关闭 showClicks 时仍报 INVALID_ARGUMENT。
+    const markerOnlyPath = join(directory, "marker-only.gif");
+    const markerOnly = await exportRecordingToGif(source, markerOnlyPath, {
+      atMarkers: true,
+      showClicks: true,
+      engineFactory: solidExportEngineFactory(),
+    });
+    assert.equal(markerOnly.frames, 1);
+    assert.ok(amber(...gifPixel(decodeGif(await readFile(markerOnlyPath)).frames[0]!, 20, 24)));
+    await assert.rejects(
+      exportRecordingToGif(source, join(directory, "marker-only-off.gif"), {
+        atMarkers: true,
+        engineFactory: solidExportEngineFactory(),
+      }),
+      { code: "INVALID_ARGUMENT" }
+    );
+
+    // 放大 resize 后落在裁剪区的点击：标记被固定画布裁掉，不应留下无标记的重复帧。
+    const croppedSource = await recordingNamed(
+      directory,
+      "cropped-clicks.jsonl",
+      { type: "header", version: 2, cols: 20, rows: 8, renderer: "headless" },
+      [
+        { type: "output", data: "ready", atMs: 0 },
+        { type: "resize", cols: 40, rows: 10, atMs: 200 },
+        { type: "input", action: { type: "click", x: 35, y: 5 }, atMs: 400 },
+        { type: "output", data: "done", atMs: 600 },
+        { type: "end", truncated: false, atMs: 700 },
+      ]
+    );
+    const cropped = await exportRecordingToGif(croppedSource, join(directory, "cropped.gif"), {
+      showClicks: true,
+      engineFactory: solidExportEngineFactory(),
+    });
+    const croppedBaseline = await exportRecordingToGif(croppedSource, join(directory, "cropped-baseline.gif"), {
+      engineFactory: solidExportEngineFactory(),
+    });
+    assert.equal(cropped.frames, croppedBaseline.frames);
 
     // 窗口之前的点击不叠画；窗口终点恰为点击时刻时，点击帧成为最后一帧。
     const before = await exportRecordingToGif(source, join(directory, "before.gif"), {

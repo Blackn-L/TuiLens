@@ -618,7 +618,8 @@ function blendPixel(
  * 在点击落点绘制双层圆环（外环蓝色、内环琥珀色）与中心十字；
  * 按本帧截图尺寸与实时终端尺寸换算字符格中心，resize 后仍与字符格对齐。
  * 落点不在当前终端网格内（负坐标、x === cols、点击后同毫秒缩小 resize）时不绘制，
- * 避免圆环从画面边缘渗入残缺弧线；返回是否真的画了标记。
+ * 避免圆环从画面边缘渗入残缺弧线；标记完全落在固定画布之外（放大 resize 后的裁剪区）时也不算，
+ * 否则会留下一个看不出标记的重复帧。返回这一帧是否真的带有可见标记。
  */
 function drawClickMarker(
   pixels: Uint8Array,
@@ -627,7 +628,9 @@ function drawClickMarker(
   cols: number,
   rows: number,
   cellX: number,
-  cellY: number
+  cellY: number,
+  canvasWidth: number,
+  canvasHeight: number
 ): boolean {
   if (cols <= 0 || rows <= 0 || cellX < 0 || cellY < 0 || cellX >= cols || cellY >= rows) return false;
   const cellWidth = width / cols;
@@ -642,6 +645,7 @@ function drawClickMarker(
   const right = Math.min(width - 1, Math.ceil(cx + outer));
   const top = Math.max(0, Math.floor(cy - outer));
   const bottom = Math.min(height - 1, Math.ceil(cy + outer));
+  if (right < 0 || bottom < 0 || left >= canvasWidth || top >= canvasHeight) return false;
   for (let y = top; y <= bottom; y += 1) {
     for (let x = left; x <= right; x += 1) {
       const distance = Math.hypot(x + 0.5 - cx, y + 0.5 - cy);
@@ -900,7 +904,18 @@ export async function exportRecordingToGif(
       let marked = false;
       while (clickCursor < clicks.length && clicks[clickCursor]!.atMs <= atMs) {
         const action = clicks[clickCursor]!.action;
-        if (drawClickMarker(raw, png.width, png.height, currentCols, currentRows, action.x, action.y)) marked = true;
+        const visible = drawClickMarker(
+          raw,
+          png.width,
+          png.height,
+          currentCols,
+          currentRows,
+          action.x,
+          action.y,
+          canvasWidth,
+          canvasHeight
+        );
+        if (visible) marked = true;
         clickCursor += 1;
       }
       const pixels =

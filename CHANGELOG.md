@@ -8,7 +8,8 @@
   value writes one complete grapheme at a time and waits between graphemes, so CJK characters, emoji and combining
   sequences are never split; the wait is cancellable and ends immediately when the process exits or the session closes.
   The waits run outside the session's serial queue, so output, recording, `observe` and exit handling keep running
-  between graphemes and the echo is recorded at the real time; other `input()` calls stay ordered behind a slow input.
+  between graphemes and the echo is recorded at the real time; other `input()` calls stay ordered behind a slow input
+  and, without an explicit `timeoutMs`, start their budget when their turn begins.
   `graphemeCount * delayMs` must not exceed 30000 ms, otherwise the input is rejected with `INVALID_ARGUMENT` before
   anything is written. CLI `tuilens type` and `tuilens input-wait` accept `--delay-ms <ms>` (other commands reject it),
   and scenario `input` steps accept `delayMs` on `text` actions. Recording and `watch` still emit a single `input`
@@ -17,9 +18,10 @@
   each `click`/`mouseDown` time. Click times inside the window become their own sample time in change-driven,
   `--every-ms` and `--at-markers` sampling alike. The marker is a two-layer ring with a center crosshair in the same
   colors as the `clickText` `annotateTarget` evidence, positioned with the frame's own screenshot size and the live
-  terminal size so it stays aligned after a `resize`; clicks outside the grid at that moment are not marked. Frames
-  that carry a marker are never merged with the previous frame, so every click keeps its own frame even when two
-  clicks land on the same cell. `showClicks` requires `format: "gif"`; `cast` and `frames` reject it with
+  terminal size so it stays aligned after a `resize`; clicks outside the grid at that moment, or whose marker falls
+  entirely outside the fixed canvas, are not marked. Frames that carry a visible marker are never merged with the
+  previous frame, so each click time keeps its own frame even when two clicks land on the same cell (clicks recorded
+  in the same millisecond share one frame). `showClicks` requires `format: "gif"`; `cast` and `frames` reject it with
   `INVALID_ARGUMENT`. CLI help, `docs/RECORDING.md` and `docs/PROTOCOL.md` are updated in English and Simplified Chinese.
 
 ### Compatibility

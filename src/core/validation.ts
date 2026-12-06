@@ -1,5 +1,6 @@
 import { TuiLensError } from "./errors.js";
 import { splitGraphemes } from "./graphemes.js";
+import { MAX_INPUT_BYTES } from "./limits.js";
 import type {
   ClickTextOptions,
   InputAction,
@@ -244,7 +245,8 @@ export function inputGuard(guard: InputGuard | undefined, cols: number, rows: nu
 export function textDelayMs(action: InputAction): number {
   if (!action || typeof action !== "object" || action.type !== "text" || action.delayMs === undefined) return 0;
   integer(action.delayMs, "delayMs", 0, MAX_TEXT_DELAY_MS);
-  if (typeof action.text !== "string") return action.delayMs;
+  // 超长文本不做字素分词，交给 encodeInput 以 INVALID_ARGUMENT 拒绝，避免 SDK 传入大文本时先分配字素数组。
+  if (typeof action.text !== "string" || Buffer.byteLength(action.text) > MAX_INPUT_BYTES) return action.delayMs;
   const totalMs = splitGraphemes(action.text).length * action.delayMs;
   if (totalMs > MAX_TOTAL_TYPING_MS) {
     throw new TuiLensError(

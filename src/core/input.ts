@@ -1,4 +1,5 @@
 import { TuiLensError } from "./errors.js";
+import { MAX_INPUT_BYTES } from "./limits.js";
 import type { InputAction, KeyboardProtocol, Modifiers, TerminalState } from "./types.js";
 import { integer } from "./validation.js";
 
@@ -243,9 +244,6 @@ function encodeDrag(action: Extract<InputAction, { type: "drag" }>, state: Termi
   events.push(mouseEvent(code, end, true));
   return events.join("");
 }
-
-/** 单次 text/paste/raw 输入的字节上限；与协议层 256 KiB 字符上限共同约束输入体积。 */
-export const MAX_INPUT_BYTES = 1_048_576;
 
 export function encodeInput(action: InputAction, snapshot: TerminalState): string {
   if (!action || typeof action !== "object") throw new TuiLensError("INVALID_ARGUMENT", "无效输入操作");

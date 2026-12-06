@@ -5,8 +5,9 @@ import type { IDisposable } from "node-pty";
 import { TuiLensError } from "../core/errors.js";
 import { compactSnapshot } from "../core/compact.js";
 import { diffSnapshots, snapshotLineCells } from "../core/diff.js";
-import { encodeInput, encodeScrollBatches, MAX_INPUT_BYTES } from "../core/input.js";
+import { encodeInput, encodeScrollBatches } from "../core/input.js";
 import { splitGraphemes } from "../core/graphemes.js";
+import { MAX_INPUT_BYTES } from "../core/limits.js";
 import type {
   ClipboardState,
   CursorState,
@@ -208,6 +209,8 @@ export class ManagedSession {
   private exited = false;
   /** 输入互斥链：保证 input() 之间保序；逐字等待不占用 this.tail。 */
   private inputTail: Promise<void> = Promise.resolve();
+  /** 尚未结束的逐字输入数量；大于 0 时后续输入必须排在输入互斥链上。 */
+  private typingInFlight = 0;
   private readonly protocolGuard: ProtocolReplyGuard;
   private readonly startedAt = performance.now();
 
@@ -1041,16 +1044,49 @@ export class ManagedSession {
     // 逐字输入的超时预算必须在排队前确定；非法 delayMs 仍在排队后的校验中拒绝。
     const typing = typingPlan(action);
     const typingController = new AbortController();
-    // 输入之间用独立互斥链保序；逐字等待不占用 this.tail，回显才能在字素间隔内被消费并记录真实时间戳。
-    const pending = this.inputTail.then(() =>
-      this.performInput(action, guard, control, frame, check, typing, typingController)
-    );
-    this.inputTail = pending.then(
-      () => {},
-      () => {}
-    );
+    const perform = (alreadyQueued: boolean) =>
+      this.performInput(action, guard, control, frame, check, typing, typingController, alreadyQueued);
+    let pending: Promise<{ session: SessionInfo; frameId: number; cursor: CursorState }>;
+    let acquired: Promise<void> | undefined;
+    if (typing || this.typingInFlight > 0) {
+      // 逐字输入在 this.tail 之外等待；所有输入都要先拿到输入互斥锁，保证 input() 之间保序。
+      let signalAcquired = (): void => {};
+      acquired = new Promise<void>((resolve) => {
+        signalAcquired = resolve;
+      });
+      const operation = this.inputTail.then(() => {
+        signalAcquired();
+        return perform(false);
+      });
+      if (typing) this.typingInFlight += 1;
+      this.inputTail = operation.then(
+        () => {
+          if (typing) this.typingInFlight -= 1;
+        },
+        () => {
+          if (typing) this.typingInFlight -= 1;
+        }
+      );
+      pending = operation;
+    } else {
+      // 没有逐字输入在途：与旧实现完全一致，提交时同步入队，保持与 mark()/resize() 的相对顺序。
+      pending = this.enqueue(() => perform(true));
+      this.inputTail = pending.then(
+        () => {},
+        () => {}
+      );
+    }
     const timeoutMs = control.timeoutMs ?? Math.max(10_000, (typing?.estimatedMs ?? 0) + 10_000);
-    return controlled(pending, { ...control, timeoutMs }).catch((error) => {
+    // 缺省预算从拿到输入互斥锁后才开始计时，排队等待另有上限，
+    // 避免排在慢速逐字输入之后的输入被超时丢弃；调用方显式传入 timeoutMs 时仍从提交起算。
+    const guarded =
+      acquired && control.timeoutMs === undefined
+        ? controlled(acquired, {
+            ...(control.signal ? { signal: control.signal } : {}),
+            timeoutMs: MAX_TOTAL_TYPING_MS + 10_000,
+          }).then(() => controlled(pending, { ...control, timeoutMs }))
+        : controlled(pending, { ...control, timeoutMs });
+    return guarded.catch((error) => {
       cancelled = true;
       typingController.abort();
       throw error;
@@ -1064,14 +1100,16 @@ export class ManagedSession {
     frame: FrameAccessOptions,
     check: () => void,
     typing: TypingPlan | undefined,
-    typingController: AbortController
+    typingController: AbortController,
+    alreadyQueued: boolean
   ): Promise<{
     session: SessionInfo;
     frameId: number;
     cursor: CursorState;
   }> {
     // 校验、guard 与状态读取仍在 this.tail 内原子完成；逐字写入随后在链外进行。
-    const prepared = await this.enqueue(async () => {
+    // 调用方已经同步入队时直接执行，不能再入队一次，否则会与自己互相等待。
+    const prepare = async () => {
       this.assertUsable(true);
       check();
       textDelayMs(action);
@@ -1111,7 +1149,8 @@ export class ManagedSession {
       await this.recorder?.append({ type: "input", action });
       this.pushWatchEvent({ type: "input", action, atMs: this.currentAtMs() });
       return { typing: false as const, result: { session: this.info(), frameId: inputFrameId, cursor: state.cursor } };
-    });
+    };
+    const prepared = await (alreadyQueued ? prepare() : this.enqueue(prepare));
     if (!prepared.typing) return prepared.result;
     if (!typing) throw new TuiLensError("INVALID_ARGUMENT", "逐字输入计划丢失");
     return this.typeGraphemes(action, typing, prepared, control, typingController, check);

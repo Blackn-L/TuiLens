@@ -903,6 +903,54 @@ test("并发 input 不会与逐字输入交错", async () => {
   }
 });
 
+test("排在慢速逐字输入之后的普通输入会被送达，非法参数仍报 INVALID_ARGUMENT", { timeout: 60000 }, async () => {
+  const memory = memoryEngine();
+  const f = fixture(memory.engine, tmpdir());
+  try {
+    // 12 个字素 × 1000 ms：逐字输入占用输入互斥锁约 11 秒，超过普通输入 10 秒的缺省预算。
+    const typing = f.session.input({ type: "text", text: "abcdefghijkl", delayMs: 1000 });
+    const key = f.session.input({ type: "key", key: "Enter" });
+    const invalid = f.session.input({ type: "text", text: "x", delayMs: 1001 });
+    await typing;
+    await key;
+    await assert.rejects(invalid, { code: "INVALID_ARGUMENT" });
+    assert.deepEqual(f.written, [...`abcdefghijkl\r`]);
+  } finally {
+    await f.session.close();
+  }
+});
+
+test("没有逐字输入在途时，input 与同一事件循环内的 mark/resize 保持提交顺序", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-input-order-"));
+  const writer = await RecordingWriter.create(directory, "order", {
+    type: "header",
+    version: 2,
+    cols: 10,
+    rows: 2,
+    renderer: "headless",
+  });
+  const memory = memoryEngine();
+  const f = fixture(memory.engine, directory, writer);
+  try {
+    const input = f.session.input({ type: "key", key: "Enter" });
+    const marker = f.session.mark("after-input");
+    const resize = f.session.resize(20, 5);
+    await Promise.all([input, marker, resize]);
+    await writer.close();
+    const records = (await readFile(writer.path, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    assert.deepEqual(
+      records.filter((record) => record.type !== "header" && record.type !== "end").map((record) => record.type),
+      ["input", "marker", "resize"]
+    );
+  } finally {
+    await f.session.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("inputAndWait 在可观测输出后返回，超时保留已接收证据", { timeout: 10000 }, async () => {
   const memory = memoryEngine();
   const manager = new SessionManager({ artifactDir: tmpdir(), engineFactory: async () => memory.engine });

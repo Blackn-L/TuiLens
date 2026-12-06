@@ -138,7 +138,8 @@ GIF export replays the recording once in a single browser engine and encodes fra
 `gifenc` encoder. ffmpeg and `agg` are not required. Screenshots include Kitty, SIXEL and iTerm2 images. Each frame
 gets its own 256-color `rgb565` palette, so colorful images are not forced into the first frame's palette. Identical
 consecutive frames are merged into the previous frame's delay, and gaps longer than `maxIdleMs` are compressed.
-If `atMarkers` is the only sampling mode and the window contains no markers, export fails with `INVALID_ARGUMENT`.
+If `atMarkers` is the only sampling mode and the window contains no markers and no click times (with `showClicks`),
+export fails with `INVALID_ARGUMENT`.
 
 | Option        | Default            | Behavior                                                                             |
 | ------------- | ------------------ | ------------------------------------------------------------------------------------ |
@@ -159,12 +160,14 @@ default. While enabled, every `click` and `mouseDown` input event inside the win
 change-driven, `--every-ms` and `--at-markers` sampling alike, so each click is shown at the moment it happened.
 The marker is a two-layer ring (blue outer, amber inner) with an amber crosshair at the cell center, blended with the
 same colors as the `clickText` `annotateTarget` evidence. Cell coordinates are converted with the frame's own
-screenshot size and the terminal size at that moment, so the marker stays aligned after a `resize`; markers that fall
-outside the fixed canvas are cropped with the frame. A click whose cell is outside the grid at that moment (for
-example a click followed by a shrinking `resize` in the same millisecond) is not marked. Frames that carry a marker
-are never merged with the previous frame, even when two clicks land on the same cell with no screen change in
-between, so every click keeps its own frame and the next frame returns to the unmarked picture. `--show-clicks`
-requires `--format gif`; `cast` and `frames` reject it with `INVALID_ARGUMENT`.
+screenshot size and the terminal size at that moment, so the marker stays aligned after a `resize`. A click is not
+marked when its cell is outside the grid at that moment (for example a click followed by a shrinking `resize` in the
+same millisecond), or when its marker falls entirely outside the fixed canvas after an enlarging `resize`. Frames
+that carry a visible marker are never merged with the previous frame, even when two clicks land on the same cell
+with no screen change in between, so each click time keeps its own frame; clicks recorded in the same millisecond
+share one frame. The next frame returns to the unmarked picture; if the click is the last event in the window, the
+marker stays on the final frame for its end hold. `--show-clicks` requires `--format gif`; `cast` and `frames`
+reject it with `INVALID_ARGUMENT`.
 
 The first frame fixes the logical canvas. If a later `resize` changes dimensions, the new frame is aligned to the
 top-left, cropped safely and the remaining area is filled with the default terminal background. `truncated` reports
