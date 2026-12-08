@@ -53,6 +53,14 @@ test("架构门禁：side-effect / export* / 动态 import / require / 字符串
     'export { "a-b" as c } from "../session/s.js";\n',
     'const n = require("../perf/p.js");\n',
     'import x = require("../transport/t.js");\n',
+    'const s = `${await import("../recording/r.js")}`;\n',
+    'foo(/* c */ /[\'`]/);\nimport "../engine/x.js";\n',
+    'import foo from "../engine/x.js";\n',
+    'import * as ns from "../engine/x.js";\n',
+    'import {\n  a,\n  b,\n} from "../engine/x.js";\n',
+    'export { a } from "../engine/x.js";\n',
+    'export type { T } from "../engine/x.js";\n',
+    'import { type T } from "../engine/x.js";\n',
   ];
   for (const content of cases) {
     const result = await runGate({ "src/core/f.ts": content });
@@ -70,6 +78,11 @@ test("架构门禁：注释/模板/正则字面量不误报，且正则不会吞
       'const s = `import "../engine/z.js"`;',
       "const re = /[&<>\"'`]/gu;",
       'const text = "import x from \\"../visual/fake.js\\"";',
+      "const fakeImport = \"import '../engine/x.js'\";",
+      "const fakeFrom = \"loaded from 'playwright-core'\";",
+      "const obj = { import() {}, require() {} };",
+      'obj.import("../engine/x.js");',
+      'obj.require("../engine/x.js");',
       "",
     ].join("\n"),
     "src/core/a.ts": "export const a = 1;\n",
@@ -81,6 +94,16 @@ test("架构门禁：注释/模板/正则字面量不误报，且正则不会吞
   });
   assert.equal(desync.code, 1, desync.output);
   assert.match(desync.output, /engine/u);
+});
+
+test("架构门禁：core 只能依赖 core 内部与 version.js", async () => {
+  for (const target of ["../doctor.js", "../index.js", "../probe.js"]) {
+    const result = await runGate({ "src/core/f.ts": `import "${target}";\n` });
+    assert.equal(result.code, 1, `${target} should be rejected:\n${result.output}`);
+    assert.match(result.output, /core.*must not import/u);
+  }
+  const version = await runGate({ "src/core/f.ts": 'import { VERSION } from "../version.js";\n' });
+  assert.equal(version.code, 0, version.output);
 });
 
 test("架构门禁：导入逃出 src 与 Playwright 边界", async () => {

@@ -34,8 +34,8 @@
 - No public API, CLI or exported-file format changes. A crash or forced kill that leaves a recording without an
   `end` line but with at least one event still exports, and frames/GIF results now report `sourceTruncated`; a file
   with neither events nor `end` remains rejected as incomplete. Records after `end` are rejected consistently by
-  export, replay and reports. Export and reports also reject non-object input actions; replay keeps accepting any
-  JSON `action` value as before, but now rejects a missing `action`.
+  export, replay and reports. Input events now share one contract in export, replay and reports: `action` must be an
+  object with a string `type`, so a malformed action can no longer pass replay while failing export or reporting.
 - GIF output stays within `maxBytes` when at least one frame can be rolled back; a single first frame that alone
   exceeds the budget is still written and marked truncated.
 

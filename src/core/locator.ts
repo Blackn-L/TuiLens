@@ -112,11 +112,12 @@ function selectMatches(matches: TextMatch[], options: MatchOptions): TextMatch[]
   }
 }
 
-/** UTF-8 编码会把孤立代理项替换成 U+FFFD；先转义，避免不同代理项产生相同指纹。 */
+/** UTF-8 编码会把孤立代理项替换成 U+FFFD；反斜杠与会转义序列也可能彼此碰撞，先一并转义。 */
 function fingerprintText(text: string): string {
-  return /[\uD800-\uDFFF]/u.test(text)
-    ? text.replace(/[\uD800-\uDFFF]/gu, (unit) => `\\u${unit.charCodeAt(0).toString(16)}`)
-    : text;
+  if (!/[\uD800-\uDFFF\\]/u.test(text)) return text;
+  return text.replace(/[\uD800-\uDFFF\\]/gu, (unit) =>
+    unit === "\\" ? "\\\\" : `\\u${unit.charCodeAt(0).toString(16)}`
+  );
 }
 
 /**

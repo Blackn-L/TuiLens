@@ -148,7 +148,7 @@ node dist/src/interfaces/cli.js scenario --file examples/scenario.json --html sc
 | --- | --- |
 | 临时运行一次 | 使用 `npx -y tuilens doctor`。 |
 | pnpm 10+ 阻止了 `node-pty` 的构建脚本 | 全局安装时运行 `pnpm add -g tuilens` 和 `pnpm approve-builds -g`，然后选择 `node-pty`。项目依赖需在对应项目中批准构建。 |
-| 在项目中使用 npm 12+ | 安装前将 `"allowScripts": { "node-pty@1.2.0-beta.18": true }` 加入使用方项目根目录的 `package.json`。没有可用的预编译原生模块时，还需安装平台的 C++ 构建工具。 |
+| 在项目中使用 npm 12+ | 安装前将 `"allowScripts": { "node-pty@1.2.0-beta.19": true }` 加入使用方项目根目录的 `package.json`。没有可用的预编译原生模块时，还需安装平台的 C++ 构建工具。 |
 | 需要截图、图片协议或视觉比较 | TuiLens 会查找本机的 Chrome、Edge 或 Chromium。用 `TUILENS_BROWSER_PATH` 指定可执行文件，或在缺少兼容浏览器时运行 `npx playwright-core install chromium`。 |
 | 检查运行环境 | `tuilens doctor` 检查 Node、原生模块加载、浏览器路径、存储和后台服务元数据。发现错误时退出码为 1。上面的 CLI 示例还会实际启动一个 PTY。 |
 | 检查字体 | `tuilens probe` 会渲染固定字形并给出字体与字符格指纹。用 `TUILENS_FONT_FILE` 固定字体，用 `TUILENS_FONT_FAMILY` 指定回退字体栈。修改字体后需要重启后台服务。[字体与基准图设置](VISUAL.md) |

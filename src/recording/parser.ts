@@ -122,7 +122,7 @@ export function parseRecordingJsonl(text: string, options: ParseRecordingOptions
   if (!first) {
     throw new TuiLensError("INCOMPLETE_RECORDING", allowMissingEnd ? "录制文件为空" : "录制未包含结尾");
   }
-  if (strict && cursor >= source.length) {
+  if (strict && !allowMissingEnd && cursor >= source.length) {
     throw new TuiLensError("INCOMPLETE_RECORDING", "录制未包含结尾");
   }
   const headerObj = asRecord(parseJson(first, "录制头部不是有效 JSON"));
@@ -211,15 +211,9 @@ export function parseRecordingJsonl(text: string, options: ParseRecordingOptions
         events.push({ type: "output", data: item.data, atMs });
         break;
       case "input": {
-        if (strict) {
-          assertOnlyKeys(item, INPUT_KEYS);
-          // 旧 Zod schema 的 z.unknown() 是必填字段；缺失 action 属于损坏录制，不能静默接受。
-          if (item.action === undefined) {
-            throw new TuiLensError("INVALID_RECORDING", "录制事件格式不合法");
-          }
-          events.push({ type: "input", action: item.action as InputAction, atMs });
-          break;
-        }
+        if (strict) assertOnlyKeys(item, INPUT_KEYS);
+        // 严格与宽松模式统一契约：action 必须是带字符串 type 的对象。
+        // 严格模式此前只校验“字段存在”，会让 replay 接受 export/report 拒绝的录制。
         const actionObj = asRecord(item.action);
         if (!actionObj || typeof actionObj.type !== "string") {
           throw new TuiLensError("INVALID_RECORDING", "录制事件格式不合法");

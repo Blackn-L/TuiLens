@@ -22,20 +22,12 @@ async function walk(dir, ext) {
   return out;
 }
 
+/**
+ * 分层规则。`core` 是最底层，改为白名单而不是黑名单：新增的 src 根目录文件
+ * （doctor.ts、index.ts 等）默认也不允许被 core 依赖。
+ */
+const CORE_ALLOWED = new Set(["core", "version.js"]);
 const LAYER_FORBIDDEN = {
-  core: new Set([
-    "engine",
-    "session",
-    "transport",
-    "interfaces",
-    "scenario",
-    "perf",
-    "reporting",
-    "recording",
-    "testing",
-    "visual",
-    "profiles",
-  ]),
   visual: new Set(["engine", "session", "interfaces", "transport", "scenario", "perf"]),
   scenario: new Set(["interfaces", "transport"]),
   recording: new Set(["interfaces", "transport", "scenario", "perf"]),
@@ -83,202 +75,208 @@ const REGEX_PRECEDING_WORDS = new Set([
 ]);
 
 /**
- * 去掉注释，清空模板/正则字面量内容，避免把示例文本当成真实依赖；普通字符串保留内容，
- * 因为模块路径就在其中。同时单独捕获 `import(` 后紧跟的静态模板字面量（内容会被清空）。
- * 正则字面量按“前一 token 是否允许表达式”判定，避免 /[`"']/ 之类的字符吞掉后续代码。
+ * 直接按语法上下文捕获模块 specifier，而不是对源码文本跑正则：
+ * - 只有 `from "..."`、`import "..."`、`import("...")`、`require("...")`、静态模板形式
+ *   才会被记录，普通字符串、注释、模板文本中的 import 示例不会误报。
+ * - 注释不重置前一 token，因此 `foo(/* c *\/ /[`"']/)` 这类正则仍能被识别并跳过；
+ *   正则/注释未闭合也不会吞掉后续真实 import。
+ * - 模板字面量的 `${...}` 表达式会回到代码模式继续扫描，内部的动态 import 不会漏检。
  */
-function stripCommentsAndLiterals(source) {
-  const templateSpecs = [];
-  let out = "";
-  let state = "code";
+function collectModuleSpecs(source) {
+  const specs = new Set();
+  /** 模板字面量 / `${...}` 表达式栈；栈空表示顶层代码。 */
+  const stack = [];
   let lastSignificant = "";
   let word = "";
   let lastWord = "";
-  let inClass = false;
-  let parenAfterImport = false;
-  let captureTemplate = false;
-  let templateBuffer = "";
+  let wordIsMember = false;
+  let lastWordIsMember = false;
+  let callName = "";
+  let callIsMember = false;
+
+  const finalizeWord = () => {
+    if (!word) return;
+    lastWord = word;
+    lastWordIsMember = wordIsMember;
+    word = "";
+  };
+  const resetWords = () => {
+    word = "";
+    lastWord = "";
+    wordIsMember = false;
+    lastWordIsMember = false;
+  };
+  const resetCall = () => {
+    callName = "";
+    callIsMember = false;
+  };
+
   for (let i = 0; i < source.length; i += 1) {
+    const top = stack[stack.length - 1];
     const ch = source[i];
     const next = source[i + 1];
-    if (state === "code") {
-      if (ch === "/" && next === "/") {
-        state = "line";
-        out += "  ";
+
+    if (top?.kind === "template") {
+      if (ch === "\\") {
+        top.invalid = true;
         i += 1;
-        lastSignificant = "";
-        word = "";
-        lastWord = "";
-        continue;
-      }
-      if (ch === "/" && next === "*") {
-        state = "block";
-        out += "  ";
-        i += 1;
-        lastSignificant = "";
-        word = "";
-        lastWord = "";
-        continue;
-      }
-      if (ch === "'" || ch === '"') {
-        state = ch === "'" ? "single" : "double";
-        out += ch;
-        lastSignificant = ch;
-        word = "";
-        lastWord = "";
-        parenAfterImport = false;
         continue;
       }
       if (ch === "`") {
-        state = "template";
-        captureTemplate = parenAfterImport;
-        templateBuffer = "";
-        parenAfterImport = false;
-        out += " ";
+        stack.pop();
+        if (top.capture && !top.invalid) specs.add(top.buffer);
         lastSignificant = "`";
-        word = "";
-        lastWord = "";
-        continue;
-      }
-      if (ch === "(") {
-        out += ch;
-        parenAfterImport = (word || lastWord) === "import";
-        lastSignificant = ch;
-        word = "";
-        lastWord = "";
-        continue;
-      }
-      if (ch === "/" && (REGEX_PRECEDING_PUNCT.has(lastSignificant) || REGEX_PRECEDING_WORDS.has(word || lastWord))) {
-        state = "regex";
-        inClass = false;
-        out += " ";
-        lastSignificant = "r";
-        word = "";
-        lastWord = "";
-        parenAfterImport = false;
-        continue;
-      }
-      out += ch;
-      if (/[A-Za-z0-9_$]/u.test(ch)) {
-        word += ch;
-      } else if (/\s/u.test(ch)) {
-        if (word) {
-          lastWord = word;
-          word = "";
-        }
-      } else {
-        word = "";
-        lastWord = "";
-        lastSignificant = ch;
-      }
-      if (!/\s/u.test(ch)) parenAfterImport = false;
-      continue;
-    }
-    if (state === "line") {
-      if (ch === "\n") {
-        state = "code";
-        out += ch;
-      } else {
-        out += " ";
-      }
-      continue;
-    }
-    if (state === "block") {
-      if (ch === "*" && next === "/") {
-        state = "code";
-        out += "  ";
-        i += 1;
-        continue;
-      }
-      out += ch === "\n" ? "\n" : " ";
-      continue;
-    }
-    if (state === "template") {
-      if (ch === "\\") {
-        if (captureTemplate) captureTemplate = false;
-        out += "  ";
-        i += 1;
+        resetWords();
+        resetCall();
         continue;
       }
       if (ch === "$" && next === "{") {
-        captureTemplate = false;
-      }
-      if (ch === "`") {
-        if (captureTemplate && /^[^`$\\]+$/u.test(templateBuffer)) templateSpecs.push(templateBuffer);
-        captureTemplate = false;
-        state = "code";
-        out += " ";
-        lastSignificant = "`";
-        continue;
-      }
-      if (captureTemplate) templateBuffer += ch;
-      out += ch === "\n" ? "\n" : " ";
-      continue;
-    }
-    if (state === "regex") {
-      if (ch === "\\") {
-        out += "  ";
+        top.invalid = true;
+        stack.push({ kind: "expr", depth: 0 });
+        lastSignificant = "{";
+        resetWords();
+        resetCall();
         i += 1;
         continue;
       }
-      if (ch === "\n") {
-        // 未闭合的正则不应吞掉后续文件；退回代码状态继续扫描。
-        state = "code";
-        out += "\n";
-        continue;
-      }
-      if (ch === "[") inClass = true;
-      else if (ch === "]") inClass = false;
-      else if (ch === "/" && !inClass) {
-        let end = i + 1;
-        while (end < source.length && /[a-z]/iu.test(source[end])) end += 1;
-        out += " ".repeat(end - i);
-        i = end - 1;
-        state = "code";
-        lastSignificant = "r";
-        word = "";
-        continue;
-      }
-      out += " ";
+      if (top.capture) top.buffer += ch;
       continue;
     }
-    // single / double quoted string: keep the contents (module specifiers live here).
-    out += ch;
-    if (ch === "\\") {
-      out += next ?? "";
+
+    // 顶层代码与 `${...}` 表达式共享词法上下文。
+    if (ch === "/" && next === "/") {
+      i += 2;
+      while (i < source.length && source[i] !== "\n") i += 1;
+      i -= 1; // 让循环继续处理换行（用于结束前一个标识符）
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < source.length && !(source[i] === "*" && source[i + 1] === "/")) i += 1;
+      i += 1; // 停在结尾 '/', 循环再前进一位
+      continue;
+    }
+
+    if (top?.kind === "expr") {
+      if (ch === "{") {
+        top.depth += 1;
+        resetWords();
+        resetCall();
+        lastSignificant = "{";
+        continue;
+      }
+      if (ch === "}") {
+        if (top.depth === 0) stack.pop();
+        else top.depth -= 1;
+        resetWords();
+        resetCall();
+        lastSignificant = "}";
+        continue;
+      }
+    }
+
+    if (ch === "'" || ch === '"') {
+      const start = i + 1;
       i += 1;
+      while (i < source.length && source[i] !== ch) {
+        if (source[i] === "\\") i += 1;
+        i += 1;
+      }
+      const value = source.slice(start, i);
+      const name = word || lastWord;
+      const member = word ? wordIsMember : lastWordIsMember;
+      if (lastSignificant === "(") {
+        if ((callName === "import" || callName === "require") && !callIsMember) specs.add(value);
+      } else if (!member && name === "from") {
+        specs.add(value);
+      } else if (!member && name === "import") {
+        specs.add(value);
+      }
+      lastSignificant = ch;
+      resetWords();
+      resetCall();
       continue;
     }
-    if ((state === "single" && ch === "'") || (state === "double" && ch === '"')) {
-      state = "code";
+
+    if (ch === "`") {
+      const capture = lastSignificant === "(" && (callName === "import" || callName === "require") && !callIsMember;
+      stack.push({ kind: "template", capture, buffer: "", invalid: false });
+      lastSignificant = "`";
+      resetWords();
+      resetCall();
+      continue;
+    }
+
+    if (ch === "/" && (REGEX_PRECEDING_PUNCT.has(lastSignificant) || REGEX_PRECEDING_WORDS.has(word || lastWord))) {
+      i += 1;
+      let inClass = false;
+      let closed = false;
+      while (i < source.length) {
+        const current = source[i];
+        if (current === "\\") {
+          i += 2;
+          continue;
+        }
+        if (current === "\n") break;
+        if (current === "[") inClass = true;
+        else if (current === "]") inClass = false;
+        else if (current === "/" && !inClass) {
+          closed = true;
+          break;
+        }
+        i += 1;
+      }
+      if (closed) {
+        i += 1;
+        while (i < source.length && /[A-Za-z]/u.test(source[i])) i += 1;
+        i -= 1;
+      }
+      lastSignificant = "r";
+      resetWords();
+      resetCall();
+      continue;
+    }
+
+    if (/[A-Za-z0-9_$]/u.test(ch)) {
+      if (!word) wordIsMember = lastSignificant === ".";
+      word += ch;
       lastSignificant = ch;
+      continue;
     }
-  }
-  return { code: out, templateSpecs };
-}
-
-// side-effect import 与 from 子句分开匹配：前者不会被后者的 from 吞掉，
-// 后者允许 `export { "a-b" as c } from "..."` 这类带字符串的名字，但不跨分号。
-const SIDE_EFFECT_IMPORT_RE = /\bimport\s+["']([^"']+)["']/gu;
-const FROM_IMPORT_RE = /\b(?:import|export)\b[^;]*?\bfrom\s*["']([^"']+)["']/gu;
-const DYNAMIC_IMPORT_RE = /\bimport\s*\(\s*["']([^"']+)["']/gu;
-const REQUIRE_RE = /\brequire\s*\(\s*["']([^"']+)["']/gu;
-
-function moduleSpecs(code, templateSpecs) {
-  const specs = new Set(templateSpecs);
-  for (const re of [SIDE_EFFECT_IMPORT_RE, FROM_IMPORT_RE, DYNAMIC_IMPORT_RE, REQUIRE_RE]) {
-    for (const match of code.matchAll(re)) {
-      if (match[1]) specs.add(match[1]);
+    if (/\s/u.test(ch)) {
+      finalizeWord();
+      continue;
     }
+    if (ch === "(") {
+      callName = word || lastWord;
+      callIsMember = word ? wordIsMember : lastWordIsMember;
+      resetWords();
+      lastSignificant = ch;
+      continue;
+    }
+    if (ch === ")") {
+      resetCall();
+      resetWords();
+      lastSignificant = ch;
+      continue;
+    }
+    if (ch === ".") {
+      resetWords();
+      lastSignificant = ch;
+      continue;
+    }
+    resetWords();
+    resetCall();
+    lastSignificant = ch;
   }
+
   return specs;
 }
 
 for (const file of await walk(srcRoot, ".ts")) {
   const rel = relative(srcRoot, file).replace(/\\/gu, "/");
   const layer = rel.includes("/") ? rel.split("/")[0] : rel;
-  const { code, templateSpecs } = stripCommentsAndLiterals(await readFile(file, "utf8"));
-  for (const spec of moduleSpecs(code, templateSpecs)) {
+  for (const spec of collectModuleSpecs(await readFile(file, "utf8"))) {
     if (spec === "playwright-core" || spec.startsWith("playwright-core/")) {
       if (!PLAYWRIGHT_ALLOWED.has(layer)) {
         failures.push(`Playwright boundary violation: src/${rel} imports "${spec}"`);
@@ -292,6 +290,12 @@ for (const file of await walk(srcRoot, ".ts")) {
       continue;
     }
     const targetLayer = resolved.includes("/") ? resolved.split("/")[0] : resolved;
+    if (layer === "core") {
+      if (!CORE_ALLOWED.has(targetLayer)) {
+        failures.push(`Layer violation: src/${rel} (core) must not import src/${resolved} (${targetLayer})`);
+      }
+      continue;
+    }
     const forbidden = LAYER_FORBIDDEN[layer];
     if (forbidden?.has(targetLayer)) {
       failures.push(`Layer violation: src/${rel} (${layer}) must not import src/${resolved} (${targetLayer})`);

@@ -29,6 +29,15 @@
   `code` are accepted by replay, export and recording reports (0.7.2).
 - Optional per-grapheme typing for `text` input (`delayMs`, CLI `--delay-ms`) and opt-in click landing markers in
   GIF export (`--show-clicks`) (0.7.3).
+- Shared bounded recording parser, faster snapshot/locator/grid/pixel paths, exact GIF `maxBytes` rollback, and an
+  import-boundary gate in `npm run check` (0.7.4).
+
+## 0.7.4
+
+0.7.4 is an internal performance pass: replay, export and reports share one bounded recording parser, and snapshot
+diffs, `findText`, region fingerprints, packed-grid decoding and pixel comparison gained allocation-free fast paths.
+GIF export now rolls back to the last complete frame so `maxBytes` is exact, and `npm run check` enforces layer
+boundaries, Playwright confinement and bilingual doc parity. There are no public API or file-format changes.
 
 ## 0.7.3
 

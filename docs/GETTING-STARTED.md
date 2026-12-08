@@ -149,7 +149,7 @@ If `EBUSY` persists, allow the daemon process to exit before retrying the instal
 | --- | --- |
 | One-off command | Use `npx -y tuilens doctor`. |
 | pnpm 10+ blocked `node-pty` | For a global install, use `pnpm add -g tuilens` and `pnpm approve-builds -g`, then select `node-pty`. In a local project, approve the build there. |
-| npm 12+ in a project | Add `"allowScripts": { "node-pty@1.2.0-beta.18": true }` to the consuming project's root `package.json` before installing. If no prebuilt native binary is available, install the platform C++ build tools. |
+| npm 12+ in a project | Add `"allowScripts": { "node-pty@1.2.0-beta.19": true }` to the consuming project's root `package.json` before installing. If no prebuilt native binary is available, install the platform C++ build tools. |
 | Need screenshots, image protocols or visual comparisons | TuiLens looks for Chrome, Edge or Chromium. Set `TUILENS_BROWSER_PATH` to select an executable, or use `npx playwright-core install chromium` if no compatible browser is installed. |
 | Check setup | `tuilens doctor` checks Node, native module loading, browser discovery, storage and daemon metadata. It exits with code 1 on an error. The CLI exercise above also tests a real PTY. |
 | Check fonts | `tuilens probe` renders fixed glyphs and reports the font/grid fingerprint. Use `TUILENS_FONT_FILE` to pin a font and `TUILENS_FONT_FAMILY` for fallbacks. Restart the daemon after changing capture fonts. [Font and baseline settings](VISUAL.md) |

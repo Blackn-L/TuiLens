@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+/** 编译后位于 dist/tests/，因此 ../src 指向 dist/src，不依赖进程 cwd。 */
+const CLI_PATH = fileURLToPath(new URL("../src/interfaces/cli.js", import.meta.url));
 
 /**
  * 将消融实验中反复出现的失败模式（命令专属 CLI 标志在其他命令下被静默忽略）
@@ -8,27 +12,18 @@ import test from "node:test";
  */
 test("CLI 命令专属标志在无关命令下必须以 INVALID_ARGUMENT 显式拒绝", () => {
   const cases: { args: string[]; flag: string }[] = [
-    { args: ["dist/src/interfaces/cli.js", "list", "--delay-ms", "50"], flag: "--delay-ms" },
+    { args: [CLI_PATH, "list", "--delay-ms", "50"], flag: "--delay-ms" },
     {
-      args: ["dist/src/interfaces/cli.js", "paste", "00000000-0000-0000-0000-000000000000", "hi", "--delay-ms", "50"],
+      args: [CLI_PATH, "paste", "00000000-0000-0000-0000-000000000000", "hi", "--delay-ms", "50"],
       flag: "--delay-ms",
     },
     {
-      args: [
-        "dist/src/interfaces/cli.js",
-        "export",
-        "dummy.jsonl",
-        "--format",
-        "cast",
-        "--out",
-        "out.cast",
-        "--show-clicks",
-      ],
+      args: [CLI_PATH, "export", "dummy.jsonl", "--format", "cast", "--out", "out.cast", "--show-clicks"],
       flag: "--show-clicks",
     },
     {
       args: [
-        "dist/src/interfaces/cli.js",
+        CLI_PATH,
         "export",
         "dummy.jsonl",
         "--format",

@@ -400,6 +400,11 @@ test("属性 2：findText 宽字符与慢路径永不越界，regionFingerprint 
       ],
     })
   );
+  // 代理项转义序列与同字面量的反斜杠文本也不得碰撞（反斜杠本身要再次转义）。
+  assert.notEqual(
+    regionFingerprint({ ...snapA, cells: [[baseCell(0, "\uD800\\ud801"), baseCell(1, "c")]] }),
+    regionFingerprint({ ...snapA, cells: [[baseCell(0, "\\ud800\uD801"), baseCell(1, "c")]] })
+  );
 });
 
 test("属性 3：OSC 8 超链接与 OSC 52 剪贴板在随机模糊输入下有界且无空 span（60 组）", async () => {
@@ -592,6 +597,22 @@ test("属性 4：.cast 永不泄露脱敏明文，高熵 GIF 真实触发 maxByt
         ),
       { code: "INVALID_RECORDING" }
     );
+    // 严格/宽松模式对非对象 action 必须给出一致结论，避免 replay 通过而 export/report 拒绝。
+    const strictHeader = JSON.stringify({ type: "header", version: 2, cols: 10, rows: 4, renderer: "headless" });
+    const strictEnd = JSON.stringify({ type: "end", truncated: false, atMs: 20 });
+    for (const action of [null, "text", 7, ["click"]]) {
+      for (const strict of [true, false]) {
+        assert.throws(
+          () =>
+            parseRecordingJsonl(
+              `${strictHeader}\n${JSON.stringify({ type: "input", action, atMs: 10 })}\n${strictEnd}\n`,
+              { strict }
+            ),
+          { code: "INVALID_RECORDING" },
+          `action ${JSON.stringify(action)} (strict=${strict}) must be rejected`
+        );
+      }
+    }
     const deepMarkerData = `${'{"a":'.repeat(60_000)}0${"}".repeat(60_000)}`;
     const deepMarkerLine = `{"type":"marker","name":"deep","data":${deepMarkerData},"atMs":10}`;
     assert.throws(
