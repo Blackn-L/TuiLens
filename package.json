@@ -1,6 +1,6 @@
 {
   "name": "tuilens",
-  "version": "0.7.3",
+  "version": "0.7.4",
   "description": "Terminal automation for AI agents with PTY sessions, image-aware capture, visual testing, performance regression baselines and MCP.",
   "license": "MIT",
   "homepage": "https://blackn-l.github.io/TuiLens/",
@@ -47,7 +47,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "check": "node scripts/sync-version.mjs --check && node scripts/check-dependency-policy.mjs && tsc --noEmit -p tsconfig.json",
+    "check": "node scripts/sync-version.mjs --check && node scripts/check-dependency-policy.mjs && node scripts/check-architecture.mjs && tsc --noEmit -p tsconfig.json",
     "lint": "biome lint src tests scripts --diagnostic-level=error",
     "format": "biome format --write src tests scripts package.json tsconfig.json biome.json",
     "format:check": "biome check --formatter-enabled=true --linter-enabled=false --assist-enabled=false src tests scripts package.json tsconfig.json biome.json",

@@ -17,12 +17,8 @@ import type {
 import { createBrowserEngine } from "../engine/browser-engine.js";
 import { createHeadlessEngine } from "../engine/headless-core.js";
 import { profileFileSchema } from "../profiles/resolver.js";
+import { MAX_RECORDING_EVENTS, MAX_RECORDING_MS, parseRecordingJsonl } from "./parser.js";
 
-const columns = z.number().int().min(2).max(500);
-const rows = z.number().int().min(2).max(250);
-const MAX_RECORDING_MS = 7 * 24 * 60 * 60 * 1000;
-const MAX_RECORDING_EVENTS = 100000;
-const time = z.number().finite().min(0).max(MAX_RECORDING_MS);
 export type RecordingTerminalProfile = Omit<ResolvedTerminalProfile, "env" | "source"> & {
   env?: Record<string, never>;
 };
@@ -34,39 +30,7 @@ const recordingProfile = profileFileSchema
     env: z.record(z.string(), z.never()).optional(),
   })
   .strict();
-const header = z
-  .object({
-    type: z.literal("header"),
-    version: z.literal(2),
-    cols: columns,
-    rows,
-    renderer: z.enum(["headless", "dom", "webgl"]),
-    profile: recordingProfile.optional(),
-    startedAt: z.string().max(64).optional(),
-  })
-  .strict();
-const event = z.discriminatedUnion("type", [
-  z.object({ type: z.literal("output"), data: z.string().max(1024 * 1024), atMs: time }).strict(),
-  z.object({ type: z.literal("resize"), cols: columns, rows, atMs: time }).strict(),
-  z.object({ type: z.literal("input"), action: z.unknown(), atMs: time }).strict(),
-  z
-    .object({
-      type: z.literal("marker"),
-      name: z.string().min(1).max(128),
-      label: z.string().max(256).optional(),
-      data: z
-        .record(z.string(), z.unknown())
-        .refine((value) => Buffer.byteLength(JSON.stringify(value)) <= 4 * 1024, {
-          message: "marker data exceeds 4 KiB",
-        })
-        .optional(),
-      atMs: time,
-    })
-    .strict(),
-  // 旧版录制在 PTY 未给出退出码时可能缺少 code；按未知退出码 -1 兼容读取。
-  z.object({ type: z.literal("exit"), code: z.number().int().default(-1), atMs: time }).strict(),
-  z.object({ type: z.literal("end"), truncated: z.boolean(), atMs: time }).strict(),
-]);
+
 export interface ReplayResult {
   snapshot: TerminalSnapshot;
   /** `screenshot:false` 时为 null；此时不生成 PNG，也不启动浏览器。 */
@@ -128,39 +92,33 @@ function cancellable<T>(operation: Promise<T>, signal?: AbortSignal): Promise<T>
 }
 
 function parseRecording(text: string, allowTruncated: boolean) {
-  const content = text.trim();
-  const first = content.indexOf("\n");
-  if (first < 0) throw new TuiLensError("INCOMPLETE_RECORDING", "录制未包含结尾");
-  let start: z.infer<typeof header>;
-  const events: z.infer<typeof event>[] = [];
-  let previous = 0;
-  let cursor = first + 1;
-  try {
-    start = header.parse(JSON.parse(content.slice(0, first)));
-    // 不先 split 整个文件；百万空行等输入不能越过事件数量上限分配对象。
-    while (cursor < content.length) {
-      if (events.length >= MAX_RECORDING_EVENTS)
-        throw new TuiLensError("RECORDING_EVENT_LIMIT", `录制事件超过 ${MAX_RECORDING_EVENTS} 条`);
-      const next = content.indexOf("\n", cursor);
-      const end = next < 0 ? content.length : next;
-      const item = event.parse(JSON.parse(content.slice(cursor, end)));
-      if (item.atMs < previous) throw new TuiLensError("INVALID_RECORDING", "录制时间戳未按序排列");
-      if (item.type === "end" && end !== content.length)
-        throw new TuiLensError("INVALID_RECORDING", "录制中存在提前结束标记");
-      previous = item.atMs;
-      events.push(item);
-      cursor = end + 1;
+  const parsed = parseRecordingJsonl(text, {
+    maxEvents: MAX_RECORDING_EVENTS,
+    allowMissingEnd: false,
+    allowLegacyExitCode: true,
+    strict: true,
+    includeEnd: true,
+  });
+  let validatedProfile: z.infer<typeof recordingProfile> | undefined;
+  if (parsed.header.profile !== undefined) {
+    try {
+      validatedProfile = recordingProfile.parse(parsed.header.profile);
+    } catch {
+      throw new TuiLensError("INVALID_RECORDING", "录制文件格式或版本不受支持");
     }
-  } catch (error) {
-    if (error instanceof TuiLensError) throw error;
-    throw new TuiLensError("INVALID_RECORDING", "录制文件格式或版本不受支持");
   }
-  const ending = events.at(-1);
-  if (ending?.type !== "end") throw new TuiLensError("INCOMPLETE_RECORDING", "录制未结束，不能作为完整回放");
-  if (ending.truncated && !allowTruncated) {
+  if (parsed.truncated && !allowTruncated) {
     throw new TuiLensError("TRUNCATED_RECORDING", "录制已截断，需显式允许部分回放");
   }
-  return { start, events, truncated: ending.truncated };
+  return {
+    start: {
+      ...parsed.header,
+      renderer: parsed.header.renderer as RendererKind,
+      ...(validatedProfile ? { profile: validatedProfile } : {}),
+    },
+    events: parsed.events,
+    truncated: parsed.truncated,
+  };
 }
 
 const ABORT_CLEANUP_TIMEOUT_MS = 5_000;

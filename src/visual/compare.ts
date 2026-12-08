@@ -75,8 +75,7 @@ function inspectPng(buffer: Buffer): { width: number; height: number } {
   return invalid("PNG 缺少 IEND");
 }
 
-function decodePng(buffer: Buffer) {
-  const size = inspectPng(buffer);
+function decodePng(buffer: Buffer, size: { width: number; height: number }) {
   try {
     const image = PNG.sync.read(buffer, { checkCRC: true });
     if (
@@ -118,8 +117,10 @@ function validateOptions(options: CompareOptions): { threshold: number; ratio: n
   return { threshold, ratio, masks };
 }
 
-function buildMask(masks: Region[], width: number, height: number): Uint8Array {
-  const result = new Uint8Array(width * height);
+function buildMask(masks: Region[], width: number, height: number): { mask: Uint8Array; totalPixels: number } {
+  const pixelCount = width * height;
+  const result = new Uint8Array(pixelCount);
+  if (masks.length === 0) return { mask: result, totalPixels: pixelCount };
   let work = 0;
   for (const region of masks) {
     if (
@@ -140,31 +141,46 @@ function buildMask(masks: Region[], width: number, height: number): Uint8Array {
       result.fill(1, y * width + region.x, y * width + region.x + region.width);
     }
   }
-  return result;
+  let totalPixels = 0;
+  for (let i = 0; i < pixelCount; i += 1) {
+    if (result[i] === 0) totalPixels += 1;
+  }
+  return { mask: result, totalPixels };
 }
 
 function composite(channel: number, alpha: number, matte: number): number {
   return Math.round((channel * alpha + matte * (255 - alpha)) / 255);
 }
 
+/** 单通道在黑/白底色上的最大合成差；标量参数，避免半透明像素逐像素分配数组。 */
+function channelDistance(lc: number, rc: number, la: number, ra: number): number {
+  const black = Math.abs(composite(lc, la, 0) - composite(rc, ra, 0));
+  const white = Math.abs(composite(lc, la, 255) - composite(rc, ra, 255));
+  return black > white ? black : white;
+}
+
 /**
  * 在黑、白两种底色上比较合成颜色：忽略全透明像素的隐藏 RGB，
  * 同时捕获会在不同终端底色上显现的透明度变化。
+ * 不透明像素（alpha === 255）走纯整数快路径，零浮点除法、零数组分配。
  */
 function pixelDistance(left: Buffer, right: Buffer, offset: number): number {
-  let distance = 0;
-  for (let channel = 0; channel < 3; channel += 1) {
-    for (const matte of [0, 255]) {
-      distance = Math.max(
-        distance,
-        Math.abs(
-          composite(left[offset + channel]!, left[offset + 3]!, matte) -
-            composite(right[offset + channel]!, right[offset + 3]!, matte)
-        )
-      );
-    }
+  const la = left[offset + 3]!;
+  const ra = right[offset + 3]!;
+  const lr = left[offset]!;
+  const lg = left[offset + 1]!;
+  const lb = left[offset + 2]!;
+  const rr = right[offset]!;
+  const rg = right[offset + 1]!;
+  const rb = right[offset + 2]!;
+  if (la === 255 && ra === 255) {
+    const dr = lr > rr ? lr - rr : rr - lr;
+    const dg = lg > rg ? lg - rg : rg - lg;
+    const db = lb > rb ? lb - rb : rb - lb;
+    return dr >= dg ? (dr >= db ? dr : db) : dg >= db ? dg : db;
   }
-  return distance;
+  // 展开黑(0)/白(255)双底色合成；标量参数不产生每像素数组分配。
+  return Math.max(channelDistance(lr, rr, la, ra), channelDistance(lg, rg, la, ra), channelDistance(lb, rb, la, ra));
 }
 
 /** 纯比较函数：不读取路径，不创建或覆盖基准图片。 */
@@ -179,37 +195,53 @@ export function compareImages(actual: Buffer, baseline: Buffer, options: Compare
     });
   }
   const { width, height } = actualSize;
-  const mask = buildMask(masks, width, height);
-  const totalPixels = mask.reduce((total, value) => total + (value === 0 ? 1 : 0), 0);
+  const { mask, totalPixels } = buildMask(masks, width, height);
   if (!totalPixels) throw new TuiLensError("EMPTY_COMPARISON", "遮罩不能覆盖全部像素");
-  const current = decodePng(actual);
-  const reference = decodePng(baseline);
+  // 复用 inspectPng 已校验尺寸，避免重复扫描 PNG chunk。
+  const current = decodePng(actual, actualSize);
+  const reference = decodePng(baseline, baselineSize);
   const diff = new PNG({ width, height });
+  const curData = current.data;
+  const refData = reference.data;
+  const diffData = diff.data;
+  const pixelCount = width * height;
+  const cur32 =
+    curData.byteOffset % 4 === 0 ? new Uint32Array(curData.buffer, curData.byteOffset, pixelCount) : undefined;
+  const ref32 =
+    refData.byteOffset % 4 === 0 ? new Uint32Array(refData.buffer, refData.byteOffset, pixelCount) : undefined;
+  const hasMasks = masks.length > 0;
   let differentPixels = 0;
-  for (let index = 0; index < width * height; index += 1) {
+  for (let index = 0; index < pixelCount; index += 1) {
     const offset = index * 4;
-    diff.data[offset + 3] = 255;
-    if (mask[index]) {
+    diffData[offset + 3] = 255;
+    if (hasMasks && mask[index]) {
       // 蓝色表示排除的区域，避免误把没有检查的像素当成匹配。
-      diff.data[offset] = 66;
-      diff.data[offset + 1] = 133;
-      diff.data[offset + 2] = 190;
-    } else if (pixelDistance(current.data, reference.data, offset) > threshold) {
+      diffData[offset] = 66;
+      diffData[offset + 1] = 133;
+      diffData[offset + 2] = 190;
+      continue;
+    }
+    const equal32 = cur32 !== undefined && ref32 !== undefined && cur32[index] === ref32[index];
+    if (!equal32 && pixelDistance(curData, refData, offset) > threshold) {
       differentPixels += 1;
-      diff.data[offset] = 255;
-      diff.data[offset + 1] = 32;
-      diff.data[offset + 2] = 64;
+      diffData[offset] = 255;
+      diffData[offset + 1] = 32;
+      diffData[offset + 2] = 64;
     } else {
-      const gray = Math.round(
-        (composite(current.data[offset]!, current.data[offset + 3]!, 255) +
-          composite(current.data[offset + 1]!, current.data[offset + 3]!, 255) +
-          composite(current.data[offset + 2]!, current.data[offset + 3]!, 255)) /
-          3
-      );
+      const ca = curData[offset + 3]!;
+      const gray =
+        ca === 255
+          ? Math.round((curData[offset]! + curData[offset + 1]! + curData[offset + 2]!) / 3)
+          : Math.round(
+              (composite(curData[offset]!, ca, 255) +
+                composite(curData[offset + 1]!, ca, 255) +
+                composite(curData[offset + 2]!, ca, 255)) /
+                3
+            );
       const dimmed = Math.round(128 + gray / 2);
-      diff.data[offset] = dimmed;
-      diff.data[offset + 1] = dimmed;
-      diff.data[offset + 2] = dimmed;
+      diffData[offset] = dimmed;
+      diffData[offset + 1] = dimmed;
+      diffData[offset + 2] = dimmed;
     }
   }
   const diffRatio = differentPixels / totalPixels;

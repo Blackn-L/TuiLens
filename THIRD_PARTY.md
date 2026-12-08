@@ -4,7 +4,7 @@ Direct runtime dependencies / 直接运行依赖：
 
 | 包 | 版本 | 用途 | 上游许可证 |
 | --- | --- | --- | --- |
-| node-pty | 1.2.0-beta.18 | PTY / ConPTY 进程通道 | MIT |
+| node-pty | 1.2.0-beta.19 | PTY / ConPTY 进程通道 | MIT |
 | @xterm/xterm | 6.0.0 | 终端状态与绘制 | MIT |
 | @xterm/headless | 6.0.0 | 零浏览器终端解析核心 | MIT |
 | @xterm/addon-unicode-graphemes | 0.4.0 | 字素与宽字符处理 | MIT |

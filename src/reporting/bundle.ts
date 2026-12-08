@@ -2,6 +2,7 @@ import { mkdir, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { readBoundedFile } from "../core/bounded-file.js";
 import { TuiLensError } from "../core/errors.js";
+import { parseRecordingJsonl } from "../recording/parser.js";
 import type { PerfMatrixResult, PerfResult } from "../perf/runner.js";
 import type { ScenarioMatrixResult, ScenarioResult, ScenarioRunResult } from "../scenario/runner.js";
 
@@ -317,144 +318,27 @@ function bundleFileName(role: EvidenceArtifactRole, path: string, index: number)
 export async function readRecordingReport(path: string): Promise<RecordingReport> {
   const source = resolve(path);
   const text = (await readBoundedFile(source, MAX_RECORDING_REPORT_BYTES)).toString("utf8");
-  // 用游标按行扫描，不先 split 整个文件；百万空行输入不能越过事件上限分配对象。
-  let cursor = 0;
-  const nextLine = (): string | undefined => {
-    while (cursor < text.length) {
-      const end = text.indexOf("\n", cursor);
-      const stop = end < 0 ? text.length : end;
-      const line = text.slice(cursor, stop).replace(/\r$/u, "");
-      cursor = stop + 1;
-      if (line.length) return line;
-    }
-    return undefined;
-  };
-  const firstLine = nextLine();
-  if (firstLine === undefined) throw new TuiLensError("INCOMPLETE_RECORDING", "录制文件为空");
-  const header = parseHeader(firstLine);
-  const events: RecordingReportEvent[] = [];
-  let previous = 0;
-  let complete = false;
-  let truncated = false;
-  let exitCode: number | undefined;
-  let record: string | undefined;
-  for (;;) {
-    record = nextLine();
-    if (record === undefined) break;
-    if (events.length >= MAX_RECORDING_REPORT_EVENTS) {
-      throw new TuiLensError("RECORDING_EVENT_LIMIT", "录制事件超过报告上限", {
-        maxEvents: MAX_RECORDING_REPORT_EVENTS,
-      });
-    }
-    const parsed = parseRecord(record);
-    if (parsed.atMs < previous) throw new TuiLensError("INVALID_RECORDING", "录制时间戳未按序排列");
-    previous = parsed.atMs;
-    if (parsed.type === "end") {
-      complete = true;
-      truncated = parsed.truncated;
-      // end 之后只允许空白；再出现任何记录即视为提前结束标记。
-      if (text.slice(cursor).trim()) throw new TuiLensError("INVALID_RECORDING", "录制中存在提前结束标记");
-      break;
-    }
-    if (parsed.type === "input") {
-      events.push({ type: "input", atMs: parsed.atMs, action: parsed.action });
-    } else if (parsed.type === "output") {
-      events.push({ type: "output", atMs: parsed.atMs, data: parsed.data });
-    } else if (parsed.type === "marker") {
-      events.push({
-        type: "marker",
-        atMs: parsed.atMs,
-        name: parsed.name,
-        ...(parsed.label === undefined ? {} : { label: parsed.label }),
-        ...(parsed.data === undefined ? {} : { data: parsed.data }),
-      });
-    } else if (parsed.type === "resize") {
-      events.push({ type: "resize", atMs: parsed.atMs, cols: parsed.cols, rows: parsed.rows });
-    } else {
-      exitCode = parsed.code;
-      events.push({ type: "exit", atMs: parsed.atMs, code: parsed.code });
-    }
-  }
-  if (!complete) truncated = true;
+  const parsed = parseRecordingJsonl(text, {
+    maxEvents: MAX_RECORDING_REPORT_EVENTS,
+    allowMissingEnd: true,
+    allowLegacyExitCode: true,
+  });
   return {
     path: source,
-    header,
-    events,
-    complete,
-    truncated,
-    durationMs: previous,
-    ...(exitCode === undefined ? {} : { exitCode }),
+    header: {
+      version: parsed.header.version,
+      cols: parsed.header.cols,
+      rows: parsed.header.rows,
+      renderer: parsed.header.renderer,
+      ...(parsed.header.terminalProfile !== undefined ? { terminalProfile: parsed.header.terminalProfile } : {}),
+      ...(parsed.header.startedAt !== undefined ? { startedAt: parsed.header.startedAt } : {}),
+    },
+    events: parsed.events as RecordingReportEvent[],
+    complete: parsed.complete,
+    truncated: parsed.truncated,
+    durationMs: parsed.durationMs,
+    ...(parsed.exitCode === undefined ? {} : { exitCode: parsed.exitCode }),
   };
-}
-
-function parseHeader(line: string): RecordingHeaderReport {
-  const value = parseJson(line);
-  const record = asRecord(value);
-  if (
-    !record ||
-    record.type !== "header" ||
-    record.version !== 2 ||
-    !validColumns(record.cols) ||
-    !validRows(record.rows) ||
-    typeof record.renderer !== "string"
-  ) {
-    throw new TuiLensError("INVALID_RECORDING", "录制头部格式或版本不受支持");
-  }
-  const profile = asRecord(record.profile);
-  return {
-    version: 2,
-    cols: record.cols,
-    rows: record.rows,
-    renderer: record.renderer,
-    ...(typeof profile?.name === "string" ? { terminalProfile: profile.name } : {}),
-    ...(typeof record.startedAt === "string" ? { startedAt: record.startedAt } : {}),
-  };
-}
-
-type ParsedRecord =
-  | { type: "output"; atMs: number; data: string }
-  | { type: "input"; atMs: number; action: unknown }
-  | { type: "resize"; atMs: number; cols: number; rows: number }
-  | { type: "marker"; atMs: number; name: string; label?: string; data?: unknown }
-  | { type: "exit"; atMs: number; code: number }
-  | { type: "end"; atMs: number; truncated: boolean };
-
-function parseRecord(line: string): ParsedRecord {
-  const record = asRecord(parseJson(line));
-  if (!record || typeof record.type !== "string" || !validTime(record.atMs)) {
-    throw new TuiLensError("INVALID_RECORDING", "录制事件格式不合法");
-  }
-  switch (record.type) {
-    case "output":
-      if (typeof record.data !== "string") throw invalidRecord();
-      return { type: "output", atMs: record.atMs, data: record.data };
-    case "input":
-      return { type: "input", atMs: record.atMs, action: record.action };
-    case "marker": {
-      if (typeof record.name !== "string" || !record.name) throw invalidRecord();
-      return {
-        type: "marker",
-        atMs: record.atMs,
-        name: record.name,
-        ...(typeof record.label === "string" ? { label: record.label } : {}),
-        ...(record.data === undefined ? {} : { data: record.data }),
-      };
-    }
-    case "resize":
-      if (!validColumns(record.cols) || !validRows(record.rows)) throw invalidRecord();
-      return { type: "resize", atMs: record.atMs, cols: record.cols, rows: record.rows };
-    case "exit": {
-      // 旧版录制可能缺少 code（PTY 未提供退出码）；缺省按 -1 生成报告，显式值仍须为整数。
-      if (record.code === undefined) return { type: "exit", atMs: record.atMs, code: -1 };
-      if (typeof record.code !== "number" || !Number.isInteger(record.code)) throw invalidRecord();
-      return { type: "exit", atMs: record.atMs, code: record.code };
-    }
-    case "end":
-      if (typeof record.truncated !== "boolean") throw invalidRecord();
-      return { type: "end", atMs: record.atMs, truncated: record.truncated };
-    default:
-      throw invalidRecord();
-  }
 }
 
 async function addScenarioArtifacts(artifacts: EvidenceArtifact[], run: ScenarioResult): Promise<void> {
@@ -559,28 +443,4 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : undefined;
-}
-
-function parseJson(value: string): unknown {
-  try {
-    return JSON.parse(value);
-  } catch {
-    throw new TuiLensError("INVALID_RECORDING", "录制文件不是有效 JSONL");
-  }
-}
-
-function validColumns(value: unknown): value is number {
-  return typeof value === "number" && Number.isInteger(value) && value >= 2 && value <= 500;
-}
-
-function validRows(value: unknown): value is number {
-  return typeof value === "number" && Number.isInteger(value) && value >= 2 && value <= 250;
-}
-
-function validTime(value: unknown): value is number {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 7 * 24 * 60 * 60 * 1000;
-}
-
-function invalidRecord(): TuiLensError {
-  return new TuiLensError("INVALID_RECORDING", "录制事件格式不合法");
 }

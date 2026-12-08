@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.7.4
+
+### Performance
+
+- Snapshot diffs compare cursor and terminal modes field-by-field instead of running a generic deep-equal over
+  every frame; the explicit field list covers every current mode field, including `synchronizedOutput` and the
+  Kitty keyboard flags.
+- `findText` uses a single-pass fast path for rows without wide characters and only builds the
+  code-unit-to-column map when a wide-character row actually matches; `regionFingerprint` streams cell fields into
+  SHA-256 instead of slicing the grid and serializing it as JSON.
+- `unpackGrid` restores packed frames in one pass with an on-demand style-run reader and fixed-shape cell literals,
+  removing `split()` temporaries and V8 hidden-class transitions.
+- Replay, GIF/cast/frames export and evidence/HTML recording reports share one cursor-based recording JSONL parser
+  (`src/recording/parser.ts`), dropping per-line Zod parsing and duplicate parsers while keeping the event, output,
+  marker and header bounds.
+- GIF export enforces `maxBytes` strictly by rolling back to the last complete frame and appending the GIF89a
+  trailer, fills the canvas background with one 32-bit fill, and wraps PNG buffers without copying.
+- Pixel comparison uses an integer fast path for opaque pixels, reuses the already-inspected PNG dimensions, and
+  skips the mask lookup when no masks are configured.
+
+### Added
+
+- `npm run check` now runs `scripts/check-architecture.mjs`, which fails on cross-layer imports (`src/core`
+  isolation and Playwright confinement) and missing bilingual doc counterparts. `AGENTS.md` documents the
+  automated gates and the judgment calls they cannot cover.
+- New property tests cover diff/locator/fingerprint invariants, OSC 8/OSC 52 fuzzing, cast redaction, GIF
+  byte-budget rollback, concurrent typing cancellation and HTML report escaping; CLI flag hygiene and
+  architecture-gate regression tests lock in command-specific flag rejection and import-boundary enforcement.
+
+### Compatibility
+
+- No public API, CLI or exported-file format changes. A crash or forced kill that leaves a recording without an
+  `end` line but with at least one event still exports, and frames/GIF results now report `sourceTruncated`; a file
+  with neither events nor `end` remains rejected as incomplete. Records after `end` are rejected consistently by
+  export, replay and reports. Input events now share one contract in export, replay and reports: `action` must be an
+  object with a string `type`, so a malformed action can no longer pass replay while failing export or reporting.
+- GIF output stays within `maxBytes` when at least one frame can be rolled back; a single first frame that alone
+  exceeds the budget is still written and marked truncated.
+
 ## 0.7.3
 
 ### Added
