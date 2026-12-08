@@ -17,24 +17,52 @@ export function findText(
   const area = region ?? { x: 0, y: 0, width: snapshot.cols, height: snapshot.rows };
   regionWithin(area, snapshot.cols, snapshot.rows);
   const matches: TextMatch[] = [];
+  const rightEdge = area.x + area.width;
   for (let y = area.y; y < area.y + area.height; y += 1) {
     const line = snapshot.cells[y] ?? [];
     let content = "";
-    const starts: number[] = [];
-    const ends: number[] = [];
-    for (let x = area.x; x < area.x + area.width; x += 1) {
+    let uniform = true;
+    for (let x = area.x; x < rightEdge; x += 1) {
       const cell = line[x];
-      if (!cell || cell.width === 0) continue;
+      if (!cell || cell.width === 0) {
+        uniform = false;
+        continue;
+      }
       const value = cell.text || " ";
       // 区域不得纳入被右边界截断的宽字符。
-      if (x + cell.width > area.x + area.width) continue;
-      for (let offset = 0; offset < value.length; offset += 1) {
-        starts.push(x);
-        ends.push(x + Math.max(1, cell.width));
+      if (x + cell.width > rightEdge) {
+        uniform = false;
+        continue;
       }
+      if (cell.width !== 1 || value.length !== 1) uniform = false;
       content += value;
     }
-    for (let offset = content.indexOf(text); offset >= 0; offset = content.indexOf(text, offset + 1)) {
+    let offset = content.indexOf(text);
+    if (offset < 0) continue;
+    if (uniform) {
+      for (; offset >= 0; offset = content.indexOf(text, offset + 1)) {
+        const start = area.x + offset;
+        const end = start + text.length;
+        if (matchesStyle(line, start, end, options.style)) {
+          matches.push({ text, region: { x: start, y, width: text.length, height: 1 } });
+        }
+      }
+      continue;
+    }
+    // 仅在命中且包含宽字符/多码元字素时构建字符到列坐标的映射，避免未命中行产生数组分配。
+    const starts: number[] = [];
+    const ends: number[] = [];
+    for (let x = area.x; x < rightEdge; x += 1) {
+      const cell = line[x];
+      if (!cell || cell.width === 0 || x + cell.width > rightEdge) continue;
+      const value = cell.text || " ";
+      const cellEnd = x + Math.max(1, cell.width);
+      for (let i = 0; i < value.length; i += 1) {
+        starts.push(x);
+        ends.push(cellEnd);
+      }
+    }
+    for (; offset >= 0; offset = content.indexOf(text, offset + 1)) {
       const start = starts[offset];
       const end = ends[offset + text.length - 1];
       if (start !== undefined && end !== undefined && matchesStyle(line, start, end, options.style)) {
@@ -84,14 +112,44 @@ function selectMatches(matches: TextMatch[], options: MatchOptions): TextMatch[]
   }
 }
 
+/** UTF-8 编码会把孤立代理项替换成 U+FFFD；先转义，避免不同代理项产生相同指纹。 */
+function fingerprintText(text: string): string {
+  return /[\uD800-\uDFFF]/u.test(text)
+    ? text.replace(/[\uD800-\uDFFF]/gu, (unit) => `\\u${unit.charCodeAt(0).toString(16)}`)
+    : text;
+}
+
+/**
+ * 区域指纹的字段集合必须覆盖 TerminalCell 的全部可见属性（x/y 由循环位置隐含）。
+ * 新增 TerminalCell 字段时必须同步本函数，否则该字段变化不会反映到指纹。
+ */
 export function regionFingerprint(snapshot: TerminalSnapshot, region?: Region): string {
   const area = region ?? { x: 0, y: 0, width: snapshot.cols, height: snapshot.rows };
   regionWithin(area, snapshot.cols, snapshot.rows);
-  // 不含时间戳、frameId 或光标闪烁；区域稳定只比较实际字符与样式。
-  const value = JSON.stringify({
-    cols: snapshot.cols,
-    rows: snapshot.rows,
-    cells: snapshot.cells.slice(area.y, area.y + area.height).map((row) => row.slice(area.x, area.x + area.width)),
-  });
-  return createHash("sha256").update(value).digest("hex");
+  // 不含时间戳、frameId 或光标闪烁；直接流式喂入哈希，避免二维数组切片与整块 JSON 序列化。
+  const hash = createHash("sha256");
+  hash.update(`${snapshot.cols}x${snapshot.rows}@${area.x},${area.y},${area.width},${area.height}\0`);
+  const endY = Math.min(snapshot.cells.length, area.y + area.height);
+  for (let y = area.y; y < endY; y += 1) {
+    const row = snapshot.cells[y];
+    if (!row) {
+      hash.update("\x1c");
+      continue;
+    }
+    const endX = Math.min(row.length, area.x + area.width);
+    let chunk = "";
+    for (let x = area.x; x < endX; x += 1) {
+      const cell = row[x];
+      if (!cell) {
+        chunk += "\x1f";
+        continue;
+      }
+      const flags = (cell.bold ? 1 : 0) | (cell.italic ? 2 : 0) | (cell.underline ? 4 : 0) | (cell.inverse ? 8 : 0);
+      // 文本与颜色都先转义孤立代理项；长度前缀用原始长度，避免与同字面量的普通文本碰撞。
+      chunk += `${cell.text.length}:${fingerprintText(cell.text)}\x1d${cell.width}\x1d${cell.fg.length}:${fingerprintText(cell.fg)}\x1d${cell.bg.length}:${fingerprintText(cell.bg)}\x1d${flags}\x1f`;
+    }
+    hash.update(chunk);
+    hash.update("\x1e");
+  }
+  return hash.digest("hex");
 }

@@ -47,6 +47,10 @@ test("压缩网格拒绝行数、列数与样式覆盖不一致的载荷", () =>
     code: "INVALID_SNAPSHOT",
   });
   assert.throws(() => unpackGrid({ text: "z", style: "1,000000,000000,0;" }, 1, 1), { code: "INVALID_SNAPSHOT" });
+  // 非法或超大尺寸必须在分配二维数组前以 INVALID_SNAPSHOT 拒绝，而不是 RangeError / 堆耗尽。
+  assert.throws(() => unpackGrid({ text: "", style: "" }, -1, 1), { code: "INVALID_SNAPSHOT" });
+  assert.throws(() => unpackGrid({ text: "", style: "" }, 1.5, 1), { code: "INVALID_SNAPSHOT" });
+  assert.throws(() => unpackGrid({ text: "", style: "" }, 65_536, 65_536), { code: "INVALID_SNAPSHOT" });
 });
 
 test("引擎快照与压缩载荷往返一致，且可跳过字符网格", { timeout: 30_000 }, async () => {

@@ -1,4 +1,5 @@
 import type {
+  CursorState,
   FrameAccessOptions,
   Region,
   SnapshotDiff,
@@ -45,27 +46,29 @@ function changedColumns(base: SnapshotFrame, target: SnapshotFrame, y: number): 
   return { start, end };
 }
 
-function equalValue(left: unknown, right: unknown): boolean {
-  if (Object.is(left, right)) return true;
-  if (Array.isArray(left) || Array.isArray(right)) {
-    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
-    return left.every((value, index) => equalValue(value, right[index]));
-  }
-  if (left === null || right === null || typeof left !== "object" || typeof right !== "object") return false;
-  const leftRecord = left as Record<string, unknown>;
-  const rightRecord = right as Record<string, unknown>;
-  const leftKeys = Object.keys(leftRecord).sort();
-  const rightKeys = Object.keys(rightRecord).sort();
-  if (leftKeys.length !== rightKeys.length) return false;
-  for (let index = 0; index < leftKeys.length; index += 1) {
-    const key = leftKeys[index]!;
-    if (key !== rightKeys[index] || !equalValue(leftRecord[key], rightRecord[key])) return false;
-  }
-  return true;
+// 显式字段比较，避免每帧递归深比较。新增 CursorState/TerminalModes 字段时必须同步扩展
+// 这两个函数与 tests/property.test.ts 的字段表，否则该字段的变化会被误判为 unchanged。
+function cursorEqual(left: CursorState, right: CursorState): boolean {
+  return (
+    left.x === right.x &&
+    left.y === right.y &&
+    left.visible === right.visible &&
+    left.style === right.style &&
+    left.blink === right.blink
+  );
 }
 
-function modesChanged(base: TerminalModes, target: TerminalModes): boolean {
-  return !equalValue(base, target);
+function modesEqual(left: TerminalModes, right: TerminalModes): boolean {
+  return (
+    left.alternateScreen === right.alternateScreen &&
+    left.bracketedPaste === right.bracketedPaste &&
+    left.applicationCursorKeys === right.applicationCursorKeys &&
+    left.mouseTracking === right.mouseTracking &&
+    left.mouseEncoding === right.mouseEncoding &&
+    left.synchronizedOutput === right.synchronizedOutput &&
+    left.keyboard?.kitty === right.keyboard?.kitty &&
+    left.keyboard?.modifyOtherKeys === right.keyboard?.modifyOtherKeys
+  );
 }
 
 /** Pure comparison over the bounded snapshot frames retained by ManagedSession. */
@@ -103,8 +106,8 @@ export function diffSnapshots(base: SnapshotFrame, target: SnapshotFrame): Snaps
   }
 
   const resized = base.cols !== target.cols || base.rows !== target.rows;
-  const cursorChanged = !equalValue(base.cursor, target.cursor);
-  const modesDiffer = modesChanged(base.modes, target.modes);
+  const cursorChanged = !cursorEqual(base.cursor, target.cursor);
+  const modesDiffer = !modesEqual(base.modes, target.modes);
   return {
     baseFrameId: base.frameId,
     targetFrameId: target.frameId,

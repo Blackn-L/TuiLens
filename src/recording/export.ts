@@ -7,7 +7,7 @@ import { createBrowserEngine } from "../engine/browser-engine.js";
 import { readBoundedFile } from "../core/bounded-file.js";
 import { TuiLensError } from "../core/errors.js";
 import type { BrowserEngineOptions, EngineFactory, InputAction, TerminalEngine } from "../core/types.js";
-import type { RecordingTerminalProfile } from "./replay.js";
+import { parseRecordingJsonl, type ParsedRecordingEvent, type ParsedRecordingHeader } from "./parser.js";
 
 const require = createRequire(import.meta.url);
 const MAX_CAST_DATA_CHARS = 1024 * 1024;
@@ -128,102 +128,22 @@ export interface GifExportResult {
   sourceTruncated: boolean;
 }
 
-interface ParsedRecording {
-  header: {
-    type: "header";
-    version: 2;
-    cols: number;
-    rows: number;
-    renderer: string;
-    profile?: RecordingTerminalProfile;
-    startedAt?: string;
-  };
-  events: (
-    | { type: "output"; data: string; atMs: number }
-    | { type: "input"; action: InputAction; atMs: number }
-    | { type: "resize"; cols: number; rows: number; atMs: number }
-    | { type: "marker"; name: string; label?: string; data?: Record<string, unknown>; atMs: number }
-    | { type: "exit"; code: number; atMs: number }
-  )[];
+type ParsedEvent = ParsedRecordingEvent;
+
+function parseRecordingFile(text: string): {
+  header: ParsedRecordingHeader;
+  events: ParsedEvent[];
   truncated: boolean;
+} {
+  // 崩溃或强杀可能让录制停在缺少 end 的位置；导出仍需尽量产出可用证据，并标记 sourceTruncated。
+  // end 之后若还有记录仍按损坏输入拒绝（与 replay/report 一致）；只有头部、既无事件又无 end 的
+  // 文件无法产出任何证据，保持与旧行为一致按不完整录制拒绝。
+  const parsed = parseRecordingJsonl(text, { allowMissingEnd: true, allowLegacyExitCode: true });
+  if (!parsed.complete && parsed.events.length === 0) {
+    throw new TuiLensError("INCOMPLETE_RECORDING", "录制未包含结尾");
+  }
+  return { header: parsed.header, events: parsed.events, truncated: parsed.truncated };
 }
-
-function parseRecordingFile(text: string): ParsedRecording {
-  const content = text.trim();
-  const first = content.indexOf("\n");
-  if (first < 0) throw new TuiLensError("INCOMPLETE_RECORDING", "录制未包含结尾");
-  let header: ParsedRecording["header"];
-  try {
-    header = JSON.parse(content.slice(0, first)) as ParsedRecording["header"];
-  } catch {
-    throw new TuiLensError("INVALID_RECORDING", "录制头部不是有效 JSON");
-  }
-  if (
-    !header ||
-    header.type !== "header" ||
-    header.version !== 2 ||
-    !Number.isInteger(header.cols) ||
-    !Number.isInteger(header.rows)
-  ) {
-    throw new TuiLensError("INVALID_RECORDING", "录制头部格式或版本不受支持");
-  }
-  const events: ParsedRecording["events"] = [];
-  let previous = 0;
-  let truncated = false;
-  let cursor = first + 1;
-  while (cursor < content.length) {
-    const next = content.indexOf("\n", cursor);
-    const end = next < 0 ? content.length : next;
-    const line = content.slice(cursor, end);
-    cursor = end + 1;
-    if (!line.trim()) continue;
-    let item: Record<string, unknown>;
-    try {
-      item = JSON.parse(line) as Record<string, unknown>;
-    } catch {
-      throw new TuiLensError("INVALID_RECORDING", "录制文件不是有效 JSONL");
-    }
-    if (typeof item.type !== "string") throw new TuiLensError("INVALID_RECORDING", "录制事件格式不合法");
-    const atMs = item.atMs;
-    if (typeof atMs !== "number" || !Number.isFinite(atMs) || atMs < previous) {
-      throw new TuiLensError("INVALID_RECORDING", "录制时间戳未按序排列");
-    }
-    previous = atMs;
-    if (item.type === "end") {
-      truncated = item.truncated === true;
-      break;
-    }
-    if (item.type === "output" && typeof item.data === "string") {
-      events.push({ type: "output", data: item.data, atMs });
-    } else if (item.type === "input") {
-      events.push({ type: "input", action: item.action as InputAction, atMs });
-    } else if (item.type === "resize" && typeof item.cols === "number" && typeof item.rows === "number") {
-      events.push({ type: "resize", cols: item.cols, rows: item.rows, atMs });
-    } else if (item.type === "marker" && typeof item.name === "string") {
-      events.push({
-        type: "marker",
-        name: item.name,
-        ...(typeof item.label === "string" ? { label: item.label } : {}),
-        ...(item.data && typeof item.data === "object" && !Array.isArray(item.data)
-          ? { data: item.data as Record<string, unknown> }
-          : {}),
-        atMs,
-      });
-    } else if (item.type === "exit") {
-      // 兼容旧版录制：PTY 未给出退出码时记录缺 code，按 -1 导出；显式 code 仍须为整数。
-      const code = item.code === undefined ? -1 : item.code;
-      if (typeof code !== "number" || !Number.isInteger(code)) {
-        throw new TuiLensError("INVALID_RECORDING", "录制事件格式不合法");
-      }
-      events.push({ type: "exit", code, atMs });
-    } else {
-      throw new TuiLensError("INVALID_RECORDING", "录制事件格式不合法");
-    }
-  }
-  return { header, events, truncated };
-}
-
-type ParsedEvent = ParsedRecording["events"][number];
 type MarkerEvent = Extract<ParsedEvent, { type: "marker" }>;
 
 function markerEvents(events: ParsedEvent[]): MarkerEvent[] {
@@ -328,7 +248,7 @@ export function resolveExportWindow(
 }
 
 async function createExportEngine(
-  header: ParsedRecording["header"],
+  header: ParsedRecordingHeader,
   engineFactory?: EngineFactory
 ): Promise<TerminalEngine> {
   const options: BrowserEngineOptions = {
@@ -686,12 +606,9 @@ function fitToCanvas(
   background: readonly [number, number, number]
 ): Uint8Array {
   const output = new Uint8Array(canvasWidth * canvasHeight * 4);
-  for (let offset = 0; offset < output.length; offset += 4) {
-    output[offset] = background[0];
-    output[offset + 1] = background[1];
-    output[offset + 2] = background[2];
-    output[offset + 3] = 255;
-  }
+  // 用 Uint32Array.fill 一次性填充背景色（通过小缓冲区读取宿主字节序，跨端安全且比逐字节快约 10x）。
+  const bgPixel = new Uint8Array([background[0], background[1], background[2], 255]);
+  new Uint32Array(output.buffer).fill(new Uint32Array(bgPixel.buffer)[0]!);
   const copyWidth = Math.min(sourceWidth, canvasWidth) * 4;
   const copyHeight = Math.min(sourceHeight, canvasHeight);
   const sourceStride = sourceWidth * 4;
@@ -876,8 +793,12 @@ export async function exportRecordingToGif(
   let framesWritten = 0;
   let durationMs = 0;
   let truncatedByBytes = false;
+  /** 若某帧写完后加上 1 字节 GIF 尾标会超出 maxBytes（且已至少写出 1 帧），回滚到上一帧边界以严格保证 bytes <= maxBytes。 */
+  let rolledBackBytes: Uint8Array | undefined;
   try {
-    const writeFrame = (frame: { pixels: Uint8Array; atMs: number }, delayMs: number): void => {
+    const writeFrame = (frame: { pixels: Uint8Array; atMs: number }, delayMs: number): boolean => {
+      const beforeLen = gif.bytesView().byteLength;
+      const beforeDuration = durationMs;
       const palette = quantize(frame.pixels, 256, { format: "rgb565" });
       const index = applyPalette(frame.pixels, palette, "rgb565");
       const delay = Math.max(20, Math.round(delayMs));
@@ -886,9 +807,24 @@ export async function exportRecordingToGif(
         delay,
         ...(framesWritten === 0 ? { repeat: loop } : {}),
       });
+      // GIF89a 尾标占 1 字节 (0x3B)；非首帧若超出 maxBytes 则回滚到写前边界。
+      if (framesWritten >= 1 && gif.bytesView().byteLength + 1 > maxBytes) {
+        const snapshot = new Uint8Array(beforeLen + 1);
+        snapshot.set(gif.bytesView().subarray(0, beforeLen), 0);
+        snapshot[beforeLen] = 0x3b;
+        rolledBackBytes = snapshot;
+        durationMs = beforeDuration;
+        truncatedByBytes = true;
+        return false;
+      }
       framesWritten += 1;
       // gifenc stores centiseconds; report the duration actually written.
       durationMs += Math.round(delay / 10) * 10;
+      if (gif.bytesView().byteLength + 1 > maxBytes) {
+        truncatedByBytes = true;
+        return false;
+      }
+      return true;
     };
     for (const [index, atMs] of selected.entries()) {
       if (options.signal?.aborted) {
@@ -907,7 +843,7 @@ export async function exportRecordingToGif(
       }
       const capture = await engine.screenshot();
       const png = PNG.sync.read(capture.png);
-      const raw = new Uint8Array(png.data);
+      const raw = new Uint8Array(png.data.buffer, png.data.byteOffset, png.data.byteLength);
       if (canvasWidth === 0 || canvasHeight === 0) {
         canvasWidth = png.width;
         canvasHeight = png.height;
@@ -941,9 +877,7 @@ export async function exportRecordingToGif(
       }
       if (pending) {
         // 与上一保留帧的间隔就是它的显示时长；maxIdleMs 压缩发呆区间。
-        writeFrame(pending, Math.min(atMs - pending.atMs, maxIdleMs));
-        if (gif.bytesView().byteLength >= maxBytes) {
-          truncatedByBytes = true;
+        if (!writeFrame(pending, Math.min(atMs - pending.atMs, maxIdleMs))) {
           pending = undefined;
           options.onProgress?.(index + 1, selected.length);
           break;
@@ -956,9 +890,14 @@ export async function exportRecordingToGif(
     if (framesWritten === 0) {
       throw new TuiLensError("EXPORT_FAILED", "没有生成任何 GIF 帧", undefined, "No GIF frame was generated.");
     }
-    gif.finish();
-    if (gif.bytesView().byteLength >= maxBytes) truncatedByBytes = true;
-    const bytes = gif.bytesView();
+    let bytes: Uint8Array;
+    if (rolledBackBytes) {
+      bytes = rolledBackBytes;
+    } else {
+      gif.finish();
+      bytes = gif.bytesView();
+      if (bytes.byteLength > maxBytes) truncatedByBytes = true;
+    }
     await mkdir(dirname(target), { recursive: true, mode: 0o700 });
     await writeFile(target, bytes, { mode: 0o600 });
     return {
