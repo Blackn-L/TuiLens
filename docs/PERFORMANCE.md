@@ -22,7 +22,7 @@ node dist/src/interfaces/cli.js perf --file examples/perf.json --baseline artifa
 
 | Field | Meaning |
 | --- | --- |
-| `elapsedMs.p50/p95/p99` | Input sent → target condition satisfied, measured with no screenshots and no full-grid reads |
+| `elapsedMs.p50/p95/p99` | Input sent → target condition satisfied, measured without screenshots |
 | `stability` | `max ÷ p50`; < 1.25 stable, < 2 noisy, otherwise unstable |
 | `processTree.peakRssBytes` | Peak RSS of the **application's** process tree, sampled once per second |
 | `processTree.peakRootRssBytes` | Peak RSS of the root process only |
@@ -37,7 +37,9 @@ Measurement discipline enforced by the runner:
 - `setup` steps rebuild state per round, so "long history" is genuinely re-created rather than accumulated.
 - `{{seq}}` expands to the running input counter. A fixed evidence string would match text that already exists,
   turning the measurement into a near-zero sample; every sample must wait for its own new evidence.
-- Measurement uses `cells:false`, so the tool never reads an 8000-cell grid per sample.
+- A single text condition uses an engine probe and confirms the same frame with a compact observation. Combined text conditions and `stable` read the cell grid.
+- A sample's `region` supplies the default for its `text` and `stable` conditions. A condition's own `region` takes precedence. Without conditions, the sample waits for a new frame.
+- Set `measure.startup: false` to omit `startupMs` on every round. `warmupStartupMs` stays `null` and the HTML card shows `n/a`. The runner still waits for `ready`.
 - `ready` is required in practice: input sent before the application enters raw mode is swallowed and
   produces a false timeout.
 - A sample that times out fails its round; it is never recorded as a large but passing number.
@@ -45,11 +47,19 @@ Measurement discipline enforced by the runner:
 `processTree.peakRssBytes` is a **lower bound**: sampling costs roughly hundreds of milliseconds on Windows,
 so the default interval is one second and `approximate:true` is always reported.
 
-Baselines are optional measurement snapshots tied to a workload and environment. They store `platform`, `node`,
-`arch`, `cols` and `rows`. A mismatched environment is refused unless
-`allowEnvironmentMismatch`/`--allow-env-mismatch` is set, because absolute latencies are not comparable across
-different runners. The TuiLens repository does not ship a baseline; CI runs the example as a report-only smoke
-test instead of requiring a repository baseline.
+### Baseline checks
+
+`--write-baseline` creates missing parent directories before sampling. Use explicit, stable sample names.
+An unnamed sample uses the action type and its one-based position within the phase, such as `text-2`. Regenerate older baselines that used input text in names.
+
+Version 1 baselines must contain the same nonempty set of unique `(phase, name)` pairs as the workload.
+Each entry needs finite positive values in the order `p50 <= p95 <= p99`. Missing or extra metrics cause `INVALID_BASELINE` with `missing` and `extra` lists.
+Regression checks compare the relative p50 increase against `--max-regression` (default 0.15).
+
+The platform and grid (`cols`, `rows`) must match. TuiLens also checks CPU architecture, Node.js major version,
+terminal profile and renderer when the baseline contains them. Older baselines may omit these four fields.
+`--allow-env-mismatch` (`allowEnvironmentMismatch`) bypasses only environment checks.
+The repository CI runs the example without a baseline.
 
 ## Tool overhead (`benchmark:overhead`)
 

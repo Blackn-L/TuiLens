@@ -11,7 +11,7 @@ let dragging = false;
 process.stdin.on("data", (chunk) => {
   const text = chunk.toString();
   if (text.includes("\x11")) {
-    write("\x1b[?2004l\x1b[?1003l\x1b[?1006l\x1b[10;1HEXIT_OK\r\n\x1b[?25h");
+    write("\x1b[?2004l\x1b[?1003l\x1b[?1006l\x1b[10;1HEXIT_OK\x1b[K\r\n\x1b[?25h");
     process.stdin.setRawMode(false);
     process.exit(0);
   }

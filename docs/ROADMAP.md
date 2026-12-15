@@ -2,6 +2,8 @@
 
 [English](ROADMAP.md) · [简体中文](zh-CN/ROADMAP.md)
 
+Current package version **<!-- package-version -->0.7.5**.
+
 ## Implemented
 
 - SIXEL and bounded Kitty inline/virtual placement subset.
@@ -29,14 +31,18 @@
   `code` are accepted by replay, export and recording reports (0.7.2).
 - Optional per-grapheme typing for `text` input (`delayMs`, CLI `--delay-ms`) and opt-in click landing markers in
   GIF export (`--show-clicks`) (0.7.3).
-- Shared bounded recording parser, faster snapshot/locator/grid/pixel paths, exact GIF `maxBytes` rollback, and an
+- Shared bounded recording parser, faster snapshot/locator/grid/pixel paths, GIF byte-budget rollback, and an
   import-boundary gate in `npm run check` (0.7.4).
+
+## 0.7.5
+
+Text waits confirm a committed frame. Reports redact input payloads by default. Recording exports protect the source file and discard cancelled work. Performance comparisons require a complete set of valid metrics.
 
 ## 0.7.4
 
 0.7.4 is an internal performance pass: replay, export and reports share one bounded recording parser, and snapshot
 diffs, `findText`, region fingerprints, packed-grid decoding and pixel comparison gained allocation-free fast paths.
-GIF export now rolls back to the last complete frame so `maxBytes` is exact, and `npm run check` enforces layer
+GIF export rolls back frames over `maxBytes` after keeping the first frame, and `npm run check` enforces layer
 boundaries, Playwright confinement and bilingual doc parity. There are no public API or file-format changes.
 
 ## 0.7.3
@@ -69,8 +75,7 @@ See [Testing fixtures](TESTING.md), [Images](IMAGES.md), [Recording](RECORDING.m
 ## 0.5.x plan
 
 0.5.1–0.5.5 are landed. Version 0.6.0 completed the architecture and reporting work, 0.6.1 added MCP
-session ownership and explicit handoff, and the current release, 0.7.3, adds opt-in per-grapheme typing and
-GIF click markers on top of 0.7.2.
+session ownership and explicit handoff. Version 0.7.3 added per-grapheme typing and GIF click markers.
 
 ### 0.5.0 Delivery foundation (landed)
 

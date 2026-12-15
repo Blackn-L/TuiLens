@@ -269,3 +269,135 @@ test("性能场景拒绝不合法规格与环境不匹配的基线", { timeout: 
     await rm(directory, { recursive: true, force: true, maxRetries: 5 });
   }
 });
+
+const headlessSpec = { ...singleRound, launch: { ...singleRound.launch, renderer: "headless" }, repeats: 1 };
+const validMetric = { phase: "add", name: "add-turn", p50: 10, p95: 20, p99: 30 };
+for (const [name, metrics, environment, code] of [
+  ["empty", [], {}, "INVALID_BASELINE"],
+  ["no common metrics", [{ ...validMetric, name: "other" }], {}, "INVALID_BASELINE"],
+  ["missing p50", [{ ...validMetric, p50: undefined }], {}, "INVALID_BASELINE"],
+  ["zero p50", [{ ...validMetric, p50: 0 }], {}, "INVALID_BASELINE"],
+  ["duplicate", [validMetric, validMetric], {}, "INVALID_BASELINE"],
+  ["partial", [validMetric, { ...validMetric, name: "deleted" }], {}, "INVALID_BASELINE"],
+  ["arch", [validMetric], { arch: "other" }, "PERF_ENVIRONMENT_MISMATCH"],
+  ["Node major", [validMetric], { node: "v12.1.0" }, "PERF_ENVIRONMENT_MISMATCH"],
+] as const) {
+  test("perf rejects invalid or incompatible baselines: " + name, async (t) => {
+    const directory = await mkdtemp(join(tmpdir(), "tuilens-gate-"));
+    const manager = new SessionManager({ artifactDir: directory });
+    t.after(async () => {
+      await manager.closeAll();
+      await rm(directory, { recursive: true, force: true });
+    });
+    const baseline = join(directory, "baseline.json");
+    await writeFile(
+      baseline,
+      JSON.stringify({
+        version: 1,
+        environment: { platform: process.platform, cols: 40, rows: 8, ...environment },
+        metrics,
+      })
+    );
+    await assert.rejects(manager.perf({ spec: headlessSpec, baseline }), { code });
+  });
+}
+
+test("perf respects startup opt-out and never uses input contents as a sample name", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-measure-"));
+  const manager = new SessionManager({ artifactDir: directory });
+  t.after(async () => {
+    await manager.closeAll();
+    await rm(directory, { recursive: true, force: true });
+  });
+  const writeBaseline = join(directory, "nested", "data.json");
+  const result = await manager.perf({
+    spec: {
+      ...headlessSpec,
+      warmupRounds: 1,
+      measure: { startup: false, processTree: false },
+      phases: [
+        {
+          name: "add",
+          samples: [{ input: { type: "text", text: "xPRIVATE" }, observe: [{ kind: "text", text: "TURN_1" }] }],
+        },
+      ],
+    },
+    writeBaseline,
+  });
+  assert.ok(!("matrix" in result));
+  assert.equal(result.rounds[0]?.startupMs, undefined);
+  assert.equal(result.warmupStartupMs, null);
+  assert.equal(result.metrics[0]?.name, "text-1");
+  const { renderPerfHtmlReport } = await import("../src/reporting/html-report.js");
+  assert.doesNotMatch((await renderPerfHtmlReport(result)).html, /PRIVATE/);
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE/);
+  assert.doesNotMatch(await readFile(writeBaseline, "utf8"), /PRIVATE/);
+});
+test("perf applies sample.region to text conditions without their own region", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-region-"));
+  const manager = new SessionManager({ artifactDir: directory });
+  t.after(async () => {
+    await manager.closeAll();
+    await rm(directory, { recursive: true, force: true });
+  });
+  const sample = { ...singleRound.phases[0]!.samples[0], timeoutMs: 200, region: { x: 0, y: 7, width: 10, height: 1 } };
+  await assert.rejects(manager.perf({ spec: { ...headlessSpec, phases: [{ name: "add", samples: [sample] }] } }), {
+    code: "PERF_NO_DATA",
+  });
+});
+
+test("perf rejects ambiguous phase/sample pairs and incomplete comparisons even with an environment override", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-metrics-"));
+  const manager = new SessionManager({ artifactDir: directory });
+  t.after(async () => {
+    await manager.closeAll();
+    await rm(directory, { recursive: true, force: true });
+  });
+  const phase = headlessSpec.phases[0]!;
+  await assert.rejects(manager.perf({ spec: { ...headlessSpec, phases: [phase, phase] } }), {
+    code: "INVALID_PERF_SPEC",
+  });
+  const baseline = join(directory, "baseline.json");
+  await writeFile(
+    baseline,
+    JSON.stringify({ version: 1, environment: { platform: "old", cols: 40, rows: 8 }, metrics: [validMetric] })
+  );
+  const spec = {
+    ...headlessSpec,
+    phases: [{ ...phase, samples: [...phase.samples, { ...phase.samples[0], name: "new" }] }],
+  };
+  await assert.rejects(manager.perf({ spec, baseline, allowEnvironmentMismatch: true }), { code: "INVALID_BASELINE" });
+});
+
+test("perf rejects invalid baseline destinations before starting the program", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-invalid-destination-"));
+  const manager = new SessionManager({ artifactDir: directory });
+  t.after(async () => {
+    await manager.closeAll();
+    await rm(directory, { recursive: true, force: true, maxRetries: 5 });
+  });
+  const spy = t.mock.method(manager, "launchWorkflow");
+  await assert.rejects(manager.perf({ spec: headlessSpec, writeBaseline: directory }), { code: "INVALID_ARGUMENT" });
+  assert.equal(spy.mock.callCount(), 0);
+});
+
+test("perf keeps phase and name distinct even when they contain separators", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-keys-"));
+  const manager = new SessionManager({ artifactDir: directory });
+  t.after(async () => {
+    await manager.closeAll();
+    await rm(directory, { recursive: true, force: true, maxRetries: 5 });
+  });
+  const sample = headlessSpec.phases[0]!.samples[0]!;
+  const result = await manager.perf({
+    spec: {
+      ...headlessSpec,
+      phases: [
+        { name: "a", samples: [{ ...sample, name: "b\0c" }] },
+        { name: "a\0b", samples: [{ ...sample, name: "c" }] },
+      ],
+    },
+  });
+  assert.ok(!("matrix" in result));
+  assert.equal(result.metrics.length, 2);
+});

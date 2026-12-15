@@ -20,4 +20,6 @@ for (const locale of ['', 'zh-CN/']) {
 
 const sample = await readFile(new URL(report, output), 'utf8')
 assert.match(sample, /<title>TuiLens scenario evidence<\/title>/)
+assert.match(sample, /class="step-detail">input text \(\d+ chars?\)<\/div>/)
+assert.doesNotMatch(sample, /class="step-detail">input (?:text|paste|raw) (?:&quot;|")/)
 console.log('Verified both landing pages, their guide sections and the sample report.')

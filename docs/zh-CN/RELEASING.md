@@ -2,8 +2,8 @@
 
 [English](../RELEASING.md) · [简体中文](RELEASING.md)
 
-`package.json` 是唯一版本源。`src/version.ts` 由 `scripts/sync-version.mjs` 生成，不要手工编辑；
-两者不一致时 `npm run check` 会失败。
+`package.json` 是版本源。`npm run version:sync` 会生成 `src/version.ts`，并更新中英文 README 和路线图中的当前版本号。
+每份文档都应在当前版本号前保留一个 `<!-- package-version -->` 标记。`npm run check` 会检查标记和版本一致性。历史条目需单独维护。
 
 ## 发布前检查
 

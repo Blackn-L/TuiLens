@@ -1,3 +1,4 @@
+import { recordedInput } from "../recording/input.js";
 import { mkdir, stat, writeFile } from "node:fs/promises";
 import { dirname, extname, relative, resolve, sep } from "node:path";
 import { realpath } from "node:fs/promises";
@@ -440,9 +441,10 @@ function perfRunSection(run: PerfMatrixRun, index: number): string {
     return `<section class="card run-section"><div class="row-between"><h2>${escapeHtml(run.profile)}</h2><span class="badge bad">failed</span></div><pre class="error">${escapeHtml(boundedJson(run.error, 6000))}</pre></section>`;
   }
   const first = run.metrics[0];
-  const startup = run.rounds.length
-    ? run.rounds.reduce((sum, round) => sum + safeNumber(round.startupMs), 0) / run.rounds.length
-    : 0;
+  const startup =
+    run.rounds.length && run.rounds[0]?.startupMs !== undefined
+      ? run.rounds.reduce((sum, round) => sum + safeNumber(round.startupMs), 0) / run.rounds.length
+      : undefined;
   return `<section class="card run-section">
     <div class="row-between"><h2>${escapeHtml(run.environment.terminalProfile ?? `Run ${index + 1}`)}</h2><span class="badge ${run.pass ? "good" : "bad"}">${run.pass ? "passed" : "failed"}</span></div>
     ${keyValue([
@@ -456,7 +458,7 @@ function perfRunSection(run: PerfMatrixRun, index: number): string {
       ["p95", first ? `${numberText(first.elapsedMs.p95)} ms` : "n/a", "neutral"],
       ["p99", first ? `${numberText(first.elapsedMs.p99)} ms` : "n/a", "neutral"],
       ["Stability", first?.stability.verdict ?? "n/a", first?.stability.verdict === "stable" ? "good" : "warn"],
-      ["Startup", `${numberText(startup, 1)} ms`, "neutral"],
+      ["Startup", startup === undefined ? "n/a" : `${numberText(startup, 1)} ms`, "neutral"],
       ["Peak RSS", formatBytes(run.processTree.peakRssBytes), "neutral"],
       ["Peak root RSS", formatBytes(run.processTree.peakRootRssBytes), "neutral"],
     ])}
@@ -728,7 +730,7 @@ function recordingEventsTable(events: RecordingReportEvent[], replayEvents: numb
         event.type === "output"
           ? `${Buffer.byteLength(event.data)} bytes`
           : event.type === "input"
-            ? truncate(boundedJson(event.action, 240), 160)
+            ? truncate(boundedJson(recordedInput(event.action) ?? "input", 240), 160)
             : event.type === "resize"
               ? `${event.cols} x ${event.rows}`
               : event.type === "marker"

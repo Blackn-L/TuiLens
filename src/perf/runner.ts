@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, stat, writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { readBoundedFile } from "../core/bounded-file.js";
+import { sameFile } from "../core/file-identity.js";
+import { readBaseline, matchBaseline, metricKey, prepareBaselineOutput } from "./baseline.js";
 import { errorRecord, TuiLensError, type ErrorRecord } from "../core/errors.js";
 import { pick } from "../core/i18n.js";
 import type {
@@ -36,7 +37,7 @@ export interface Stability {
 
 export interface PerfRound {
   round: number;
-  startupMs: number;
+  startupMs?: number;
   metrics: MetricSummary[];
   session: { receivedBytes: number; appliedBytes: number; writeBatches: number };
   /** 原始采样值，仅用于跨轮次合并；写入报告前剥离。 */
@@ -196,12 +197,8 @@ function describeError(error: unknown): PerfError["error"] {
   return errorRecord(error);
 }
 
-function describeSample(sample: PerfSample): string {
-  const action = sample.input as { type: string; text?: string; key?: string; x?: number; y?: number };
-  const target = action.text ?? action.key ?? "";
-  if (target) return `${action.type}:${target.slice(0, 24)}`;
-  if (action.x !== undefined && action.y !== undefined) return `${action.type}:${action.x},${action.y}`;
-  return action.type;
+function sampleName(sample: PerfSample, index: number): string {
+  return sample.name ?? sample.input.type + "-" + (index + 1);
 }
 
 /**
@@ -209,7 +206,7 @@ function describeSample(sample: PerfSample): string {
  *
  * 每个轮次都会重新启动被测程序，因此进程内状态（缓存、历史积累）不会跨轮次泄漏；
  * 阶段内的 `setup` 用来按需重建历史，让「长对话后变慢」是真实增长而非噪声。
- * 测量期间不做截图，也不读取整屏字符格，避免工具自身开销主导结果。
+ * 采样期间不主动截图。组合文本条件与稳定条件需要读取字符格。
  */
 export async function runPerf(manager: SessionManager, options: PerfRunOptions): Promise<PerfRunResult> {
   const parsed = perfSpecSchema.safeParse(options.spec);
@@ -217,6 +214,14 @@ export async function runPerf(manager: SessionManager, options: PerfRunOptions):
     throw new TuiLensError("INVALID_PERF_SPEC", "性能场景格式不合法", parsed.error.issues);
   }
   const spec = parsed.data;
+  const keys = new Set<string>();
+  for (const phase of spec.phases) {
+    for (const [i, sample] of phase.samples.entries()) {
+      const key = metricKey({ phase: phase.name, name: sampleName(sample, i) });
+      if (keys.has(key)) throw new TuiLensError("INVALID_PERF_SPEC", "同一阶段内样本名称不能重复", { key });
+      keys.add(key);
+    }
+  }
   if (spec.profiles) return runPerfMatrix(manager, spec, options);
   return runPerfSingle(manager, spec, options);
 }
@@ -275,7 +280,7 @@ async function runPerfMatrix(
     if (!isMatrixRunSuccess(run)) continue;
     const profile = run.environment.terminalProfile ?? "unknown";
     for (const metric of run.metrics) {
-      const key = `${metric.phase}\u0000${metric.name}`;
+      const key = metricKey(metric);
       let row = rows.get(key);
       if (!row) {
         row = { phase: metric.phase, name: metric.name, values: [] };
@@ -316,6 +321,8 @@ async function runPerfSingle(manager: SessionManager, spec: PerfSpec, options: P
   }
   await mkdir(options.directory, { recursive: true, mode: 0o700 });
 
+  const baseline = options.baseline ? await readBaseline(options.baseline) : undefined;
+  if (options.writeBaseline !== undefined) await prepareBaselineOutput(options.writeBaseline);
   const collected: PerfRound[] = [];
   const errors: PerfError[] = [];
   let peakRss = 0;
@@ -350,9 +357,9 @@ async function runPerfSingle(manager: SessionManager, spec: PerfSpec, options: P
           ...(options.signal ? { signal: options.signal } : {}),
         });
       }
-      const startupMs = rounded(performance.now() - started);
+      const startupMs = spec.measure?.startup === false ? undefined : rounded(performance.now() - started);
       if (warmup) {
-        warmupStartupMs = startupMs;
+        warmupStartupMs ??= startupMs ?? null;
         continue;
       }
       // paint 可按需启动浏览器。先确定本轮的实际渲染器，再执行 setup 与计时输入。
@@ -373,7 +380,7 @@ async function runPerfSingle(manager: SessionManager, spec: PerfSpec, options: P
       const sequence = { value: 0 };
       for (const phase of spec.phases) {
         await runSetup(manager, session.id, phase.setup ?? [], sequence, options.signal);
-        for (const sample of phase.samples) {
+        for (const [index, sample] of phase.samples.entries()) {
           const elapsed: number[] = [];
           const paint: number[] = [];
           for (let repeat = 0; repeat < repeats; repeat += 1) {
@@ -389,7 +396,7 @@ async function runPerfSingle(manager: SessionManager, spec: PerfSpec, options: P
             elapsed.push(measured.elapsed);
             if (measured.paintMs !== undefined) paint.push(measured.paintMs);
           }
-          const name = sample.name ?? describeSample(sample);
+          const name = sampleName(sample, index);
           metrics.push({
             phase: phase.name,
             name,
@@ -404,7 +411,7 @@ async function runPerfSingle(manager: SessionManager, spec: PerfSpec, options: P
       renderer = sampleSession.renderer;
       collected.push({
         round: roundNumber,
-        startupMs,
+        ...(startupMs === undefined ? {} : { startupMs }),
         metrics,
         raw,
         session: {
@@ -464,31 +471,14 @@ async function runPerfSingle(manager: SessionManager, spec: PerfSpec, options: P
     terminalProfile,
     ...(renderer ? { renderer } : {}),
   };
-  const baseline = options.baseline ? await readBaseline(options.baseline) : undefined;
   const comparisons: MetricComparison[] = [];
   const regressions: string[] = [];
   if (baseline) {
-    const matches =
-      baseline.environment.platform === environment.platform &&
-      baseline.environment.cols === environment.cols &&
-      baseline.environment.rows === environment.rows &&
-      (baseline.environment.terminalProfile === undefined ||
-        baseline.environment.terminalProfile === environment.terminalProfile) &&
-      (baseline.environment.renderer === undefined || baseline.environment.renderer === environment.renderer);
-    if (!matches && options.allowEnvironmentMismatch !== true) {
-      throw new TuiLensError("PERF_ENVIRONMENT_MISMATCH", "基线环境与当前运行不一致，不能直接比较", {
-        baseline: baseline.environment,
-        current: environment,
-        hint: pick(
-          "Use the same platform and grid, or explicitly allow cross-environment comparison.",
-          "确认平台与网格一致，或在选项中显式允许跨环境比较"
-        ),
-      });
-    }
+    const index = matchBaseline(baseline, environment, merged, options.allowEnvironmentMismatch);
     for (const metric of merged) {
-      const previous = baseline.metrics.find((item) => item.phase === metric.phase && item.name === metric.name);
-      if (!previous) continue;
-      const change = previous.p50 > 0 ? (metric.elapsedMs.p50 - previous.p50) / previous.p50 : 0;
+      const previous = index.get(metricKey(metric))!;
+      const change = (metric.elapsedMs.p50 - previous.p50) / previous.p50;
+      if (!Number.isFinite(rounded(change))) throw new TuiLensError("INVALID_BASELINE", "性能基线无法计算有限变化率");
       const regression = change > maxRegression;
       comparisons.push({
         phase: metric.phase,
@@ -566,33 +556,6 @@ async function runPerfSingle(manager: SessionManager, spec: PerfSpec, options: P
   return result;
 }
 
-async function sameFile(source: string, destination: string): Promise<boolean> {
-  if (source === destination) return true;
-  try {
-    const [left, right] = await Promise.all([stat(source, { bigint: true }), stat(destination, { bigint: true })]);
-    return left.dev === right.dev && left.ino === right.ino;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
-    throw error;
-  }
-}
-
-async function readBaseline(path: string): Promise<BaselineFile> {
-  const text = (await readBoundedFile(path, 4 * 1024 * 1024)).toString("utf8");
-  let value: BaselineFile;
-  try {
-    value = JSON.parse(text) as BaselineFile;
-  } catch (error) {
-    throw new TuiLensError("INVALID_BASELINE", "性能基线文件不是有效 JSON", {
-      reason: error instanceof Error ? error.message : String(error),
-    });
-  }
-  if (value?.version !== 1 || !Array.isArray(value.metrics) || typeof value.environment !== "object") {
-    throw new TuiLensError("INVALID_BASELINE", "性能基线文件缺少必需字段或版本不受支持");
-  }
-  return value;
-}
-
 /** 跨轮次合并同名指标的分布；轮次已隔离进程，合并可抵消机器抖动。 */
 function mergeRounds(rounds: PerfRound[]): MetricSummary[] {
   const order: string[] = [];
@@ -608,7 +571,7 @@ function mergeRounds(rounds: PerfRound[]): MetricSummary[] {
         ...(metric.paintMs ? { paint: [metric.paintMs.p50] } : {}),
       }));
     for (const item of source) {
-      const key = `${item.phase}\u0000${item.name}`;
+      const key = metricKey(item);
       let bucket = buckets.get(key);
       if (!bucket) {
         bucket = { phase: item.phase, name: item.name, elapsed: [], paint: [] };
@@ -692,12 +655,19 @@ async function measureSample(
   signal?: AbortSignal
 ): Promise<{ elapsed: number; paintMs?: number }> {
   sequence.value += 1;
+  const conditions =
+    sample.observe &&
+    substituteSequence(sample.observe as WaitCondition[], sequence.value).map((condition) =>
+      sample.region && (condition.kind === "text" || condition.kind === "stable") && !condition.region
+        ? { ...condition, region: sample.region }
+        : condition
+    );
   const result = await manager.inputAndWait(
     session.id,
     sample.input as InputAction,
     undefined,
     {
-      ...(sample.observe ? { conditions: substituteSequence(sample.observe as WaitCondition[], sequence.value) } : {}),
+      ...(conditions ? { conditions } : {}),
       timeoutMs: sample.timeoutMs ?? 30_000,
     },
     signal ? { signal } : {}

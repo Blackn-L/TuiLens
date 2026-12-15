@@ -71,47 +71,8 @@ export async function dispatch(
         emit("progress", progress)
       );
     case "exportRecording": {
-      const args = result.data as Params<"exportRecording">;
-      const { exportRecordingFrames, exportRecordingToCast, exportRecordingToGif } = await import(
-        "../recording/export.js"
-      );
-      if (args.format === "cast") {
-        const cast = await exportRecordingToCast(args.path, args.out, {
-          includeInputMarkers: !args.noInputMarkers,
-          includeInputText: args.includeInputText === true,
-        });
-        return { format: "cast", ...cast };
-      }
-      const range = {
-        ...(args.fromMs === undefined ? {} : { fromMs: args.fromMs }),
-        ...(args.toMs === undefined ? {} : { toMs: args.toMs }),
-        ...(args.fromMarker === undefined ? {} : { fromMarker: args.fromMarker }),
-        ...(args.toMarker === undefined ? {} : { toMarker: args.toMarker }),
-      };
-      if (args.format === "gif") {
-        const gif = await exportRecordingToGif(args.path, args.out, {
-          ...range,
-          signal,
-          ...(args.everyMs === undefined ? {} : { everyMs: args.everyMs }),
-          atMarkers: args.atMarkers === true,
-          ...(args.minFrameMs === undefined ? {} : { minFrameMs: args.minFrameMs }),
-          ...(args.maxIdleMs === undefined ? {} : { maxIdleMs: args.maxIdleMs }),
-          ...(args.endHoldMs === undefined ? {} : { endHoldMs: args.endHoldMs }),
-          ...(args.maxFrames === undefined ? {} : { maxFrames: args.maxFrames }),
-          ...(args.maxBytes === undefined ? {} : { maxBytes: args.maxBytes }),
-          ...(args.loop === undefined ? {} : { loop: args.loop }),
-          showClicks: args.showClicks === true,
-        });
-        return { format: "gif", ...gif };
-      }
-      const frames = await exportRecordingFrames(args.path, args.out, {
-        ...range,
-        signal,
-        ...(args.everyMs === undefined ? {} : { everyMs: args.everyMs }),
-        atMarkers: args.atMarkers === true,
-        ...(args.maxFrames === undefined ? {} : { maxFrames: args.maxFrames }),
-      });
-      return { format: "frames", ...frames };
+      const { exportRecording } = await import("../recording/export.js");
+      return exportRecording(result.data as Params<"exportRecording">, signal);
     }
     case "perf": {
       const args = result.data as Params<"perf">;

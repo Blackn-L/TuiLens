@@ -77,7 +77,9 @@ Invalid values fail before any engine is created.
 ## Export
 
 `tuilens export <recording> --format cast|frames|gif --out <path>` converts a recording for external tooling.
-It is a local file operation; it never starts the daemon or a browser for `.cast`.
+The CLI works locally. Exporting `.cast` requires neither a daemon nor a browser.
+Each output, including every PNG and `frames.json`, must be distinct from the recording. This check follows symbolic links and detects hard links.
+The exporter stages files on the destination filesystem. Cancelling before completion discards staged files and preserves existing outputs.
 
 ### Range slicing
 
@@ -102,7 +104,7 @@ tuilens export artifacts/session.recording.jsonl --format cast --out session.cas
 The header carries `width`, `height`, an optional `timestamp` derived from `startedAt`, and a `theme` with the
 shared 16-color palette (`fg`, `bg` and a colon-separated `palette`). Events map to `[t, "o", data]`,
 `[t, "r", "<cols>x<rows>"]` and `[t, "m", label ?? name]`; times are seconds with microsecond precision.
-Input becomes an `"m"` marker such as `key Enter` or `click (42,18)`. `text` and `paste` are redacted to length
+Input becomes an `"m"` marker such as `key Enter` or `click (42,18)`. `text`, `paste` and `raw` are redacted to length
 summaries by default; `--include-input-text` opts into a single-line preview with control sequences stripped and
 capped at 80 characters. `--no-input-markers` omits input markers entirely.
 
@@ -150,6 +152,7 @@ export fails with `INVALID_ARGUMENT`.
 | `endHoldMs`   | `1000`             | Final-frame hold (0–30000 ms); values below 20 ms use the GIF minimum of 20 ms.     |
 | `maxFrames`   | `200`              | Hard cap 300; exceeding it sets `truncated`.                                         |
 | `maxBytes`    | `16777216` (16 MiB) | 4096 bytes–16 MiB; exceeding it stops appending frames and sets `truncated`.        |
+| `strictMaxBytes` | `false` | With `--strict-max-bytes`, an oversized first frame fails with `EXPORT_FAILED` and leaves the destination untouched. |
 | `loop`        | `0`                | `0` loops forever, `-1` omits the loop extension, a positive value is the repeat count. |
 | `showClicks`  | `false`            | Overlay a click landing marker on frames at `click`/`mouseDown` times; GIF only.      |
 
@@ -171,7 +174,8 @@ reject it with `INVALID_ARGUMENT`.
 
 The first frame fixes the logical canvas. If a later `resize` changes dimensions, the new frame is aligned to the
 top-left, cropped safely and the remaining area is filled with the default terminal background. `truncated` reports
-the `maxFrames` sample cap or a `maxBytes` hit, including when the final frame brings the encoded file to the cap;
+the `maxFrames` sample cap or a `maxBytes` overrun. The exporter rolls back the last frame that exceeds the budget.
+By default it keeps the first frame even if that frame alone exceeds the budget and sets `truncated: true`. For a hard upload limit use `--max-bytes <bytes> --strict-max-bytes`.
 `sourceTruncated` independently reports a truncated source recording. `durationMs` is the encoded playback duration
 after centisecond rounding, frame merging and idle compression.
 
@@ -186,8 +190,12 @@ an optional `engineFactory` for tests or custom renderers; the default starts th
 A scenario has `version:1`, `launch`, and up to 500 `steps`.
 Supported step types: `input`, `wait`, `resize`, `observe`, `clickText`, `compare`.
 See [the runnable example](https://github.com/Blackn-L/TuiLens/blob/main/examples/scenario.json).
-Set `evidenceOnFailure: true` to capture before/after screenshots and a target-box annotation for
-`clickText` steps when the scenario fails. It is off by default and never starts Chromium on a passing run.
+A passing text-only scenario stays headless with the default renderer and no image protocols or visual evidence.
+`observe` steps save screenshots. `compare` steps, image protocols and evidence capture can all start Chromium on a passing run.
+
+`evidenceOnFailure` defaults to `false`. When enabled, the runner captures before and after `input` and `clickText` steps and annotates click targets.
+On failure the report retains available evidence. On success the runner removes temporary PNGs and their JSON sidecars, keeping explicit `observe` captures and screenshots requested through `clickText.options.evidence`.
+When recording is enabled, each started step gets `step:N:start` and a `step:N:pass` or `step:N:fail` marker, including a final wait for exit, as long as the recording has room. The `end` record comes last.
 
 The runner launches one real process. Steps use the same session APIs as CLI/MCP.
 On failure, it attempts a bounded screenshot and writes a structured report.

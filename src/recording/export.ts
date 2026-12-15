@@ -1,6 +1,10 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import type { z } from "zod";
+import type { methodSchemas } from "../core/protocol.js";
+import { recordedInput } from "./input.js";
+import { checkExport, stageExport } from "./output.js";
+import { assertDistinctFiles } from "../core/file-identity.js";
 import { createRequire } from "node:module";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { PNG } from "pngjs";
 import { DEFAULT_TERMINAL_THEME } from "../engine/theme.js";
 import { createBrowserEngine } from "../engine/browser-engine.js";
@@ -13,7 +17,7 @@ const require = createRequire(import.meta.url);
 const MAX_CAST_DATA_CHARS = 1024 * 1024;
 /** 默认帧数上限，防止磁盘打满。 */
 export const MAX_EXPORT_FRAMES = 300;
-/** GIF 输出字节硬上限；与协议层校验保持一致。 */
+/** GIF 字节预算最大值；与协议层校验保持一致。 */
 export const MAX_GIF_BYTES = 16 * 1024 * 1024;
 /** 与录制/回放时间轴一致，避免超大 toMs 让固定间隔采样退化为死循环。 */
 const MAX_EXPORT_RANGE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -46,10 +50,11 @@ export interface ExportRangeOptions {
 export interface CastExportOptions {
   /** 默认 true；将 input 事件映射为 "m" 标记。 */
   includeInputMarkers?: boolean;
-  /** 默认 false；显式开启后才输出 text/paste 的单行预览。 */
+  /** 默认 false；显式开启后才输出 text/paste/raw 的单行预览。 */
   includeInputText?: boolean;
   /** 自定义标题；默认使用录制文件名。 */
   title?: string;
+  signal?: AbortSignal;
 }
 
 export interface FramesExportOptions extends ExportRangeOptions {
@@ -80,6 +85,8 @@ export interface GifExportOptions extends ExportRangeOptions {
   maxFrames?: number;
   /** 默认 16 MiB，范围 4096 字节–16 MiB。 */
   maxBytes?: number;
+  /** 默认保留超预算的首帧并标记 truncated。开启后直接报错，不写出超限文件。 */
+  strictMaxBytes?: boolean;
   /** 0 无限循环（默认）；-1 不写入循环扩展；正整数表示重复次数。 */
   loop?: number;
   /** 默认 false；开启后在每次点击时刻的帧上叠加点击落点标记。 */
@@ -272,16 +279,16 @@ export function previewText(text: string, max = 80): string {
   return single.length <= max ? single : `${single.slice(0, max - 1)}…`;
 }
 
-function inputMarkerLabel(action: InputAction, includeInputText: boolean): string {
+function inputMarkerLabel(value: InputAction, includeInputText: boolean): string {
+  const action = recordedInput(value, includeInputText);
+  if (!action) return "input";
   switch (action.type) {
     case "text":
-      return includeInputText
-        ? `text ${JSON.stringify(previewText(action.text))}`
-        : `text (${action.text.length} chars)`;
     case "paste":
-      return includeInputText
-        ? `paste ${JSON.stringify(previewText(action.text))}`
-        : `paste (${action.text.length} chars)`;
+    case "raw": {
+      const content = action.type === "raw" ? action.data : action.text;
+      return action.type + " " + (includeInputText ? JSON.stringify(previewText(content)) : content);
+    }
     case "key":
       return `key ${action.key}`;
     case "click":
@@ -297,13 +304,11 @@ function inputMarkerLabel(action: InputAction, includeInputText: boolean): strin
       return "to" in action
         ? `scroll (${action.x},${action.y}) to ${action.to}`
         : `scroll (${action.x},${action.y}) ${action.direction} ${action.amount ?? 1}`;
-    case "raw":
-      return includeInputText ? `raw ${JSON.stringify(previewText(action.data))}` : `raw (${action.data.length} chars)`;
   }
 }
 
 /**
- * 导出 asciicast v2 (.cast)。默认对 text/paste 只输出长度摘要；
+ * 导出 asciicast v2 (.cast)。默认对 text/paste/raw 只输出长度摘要；
  * 仅在 includeInputText 显式开启时输出剥离控制字符、截断至 80 字符的单行预览。
  */
 export async function exportRecordingToCast(
@@ -313,6 +318,8 @@ export async function exportRecordingToCast(
 ): Promise<CastExportResult> {
   const source = resolve(recordingPath);
   const target = resolve(outputPath);
+  checkExport(options.signal);
+  await assertDistinctFiles(source, target);
   const text = (await readBoundedFile(source, 64 * 1024 * 1024)).toString("utf8");
   const { header, events, truncated } = parseRecordingFile(text);
   const includeInputMarkers = options.includeInputMarkers ?? true;
@@ -358,12 +365,11 @@ export async function exportRecordingToCast(
       );
     }
   }
-  await mkdir(dirname(target), { recursive: true, mode: 0o700 });
-  await writeFile(target, `${lines.join("\n")}\n`, { mode: 0o600 });
+  await stageExport(dirname(target), options.signal, (save) => save(basename(target), lines.join("\n") + "\n"));
   return { path: target, events: lines.length - 1, markers, redacted };
 }
 
-/** 单引擎、单遍顺序重放并按时间点截帧；截图直接写入目标文件，不产生临时副本。 */
+/** 单引擎、单遍顺序重放并按时间点截帧；完成全部截图后再发布帧与清单。 */
 export async function exportRecordingFrames(
   recordingPath: string,
   outputDir: string,
@@ -371,6 +377,8 @@ export async function exportRecordingFrames(
 ): Promise<FramesExportResult> {
   const source = resolve(recordingPath);
   const target = resolve(outputDir);
+  checkExport(options.signal);
+  await assertDistinctFiles(source, target);
   const text = (await readBoundedFile(source, 64 * 1024 * 1024)).toString("utf8");
   const { header, events, truncated } = parseRecordingFile(text);
   const maxFrames = options.maxFrames ?? MAX_EXPORT_FRAMES;
@@ -406,67 +414,76 @@ export async function exportRecordingFrames(
     }
   }
   const selected = [...times.entries()].sort((left, right) => left[0] - right[0]).slice(0, maxFrames);
-  await mkdir(target, { recursive: true, mode: 0o700 });
-  const frames: FramesExportResult["frames"] = [];
-  const engine = await createExportEngine(header, options.engineFactory);
-  try {
-    let cursor = 0;
-    for (const [index, [atMs, markers]] of selected.entries()) {
-      if (options.signal?.aborted) throw new TuiLensError("ABORTED", "导出已取消");
-      // 先把 atMs 之前的全部事件顺序喂入引擎，再截当前帧；事件只被消费一次。
-      while (cursor < events.length && events[cursor]!.atMs <= atMs) {
-        const event = events[cursor]!;
-        if (event.type === "output") await engine.write(event.data);
-        else if (event.type === "resize") await engine.resize(event.cols, event.rows);
-        cursor += 1;
-      }
-      const capture = await engine.screenshot();
-      const file = `frame-${String(index + 1).padStart(4, "0")}.png`;
-      await writeFile(join(target, file), capture.png, { mode: 0o600 });
-      frames.push({
-        index,
-        atMs,
-        file,
-        ...(markers.length ? { marker: markers[0], markers } : {}),
-      });
-      options.onProgress?.(index + 1, selected.length);
-    }
-  } finally {
-    await engine.close();
-  }
+  const fileName = (index: number) => "frame-" + String(index + 1).padStart(4, "0") + ".png";
   const manifestPath = join(target, "frames.json");
-  const truncatedByLimit = selected.length < times.size;
-  await writeFile(
-    manifestPath,
-    JSON.stringify(
-      {
-        version: 1,
-        source: source,
-        cols: header.cols,
-        rows: header.rows,
-        startedAt: header.startedAt,
-        everyMs: everyMs ?? null,
-        atMarkers: options.atMarkers === true,
-        startMs,
-        endMs,
-        truncated: truncatedByLimit,
-        sourceTruncated: truncated,
-        frames,
-      },
-      null,
-      2
-    ),
-    { mode: 0o600 }
-  );
-  return {
-    outputDir: target,
-    frames,
-    manifestPath,
-    startMs,
-    endMs,
-    truncated: truncatedByLimit,
-    sourceTruncated: truncated,
-  };
+  await assertDistinctFiles(source, manifestPath);
+  for (const index of selected.keys()) {
+    checkExport(options.signal);
+    await assertDistinctFiles(source, join(target, fileName(index)));
+  }
+  return stageExport(target, options.signal, async (save) => {
+    const frames: FramesExportResult["frames"] = [];
+    const engine = await createExportEngine(header, options.engineFactory);
+    try {
+      let cursor = 0;
+      for (const [index, [atMs, markers]] of selected.entries()) {
+        checkExport(options.signal);
+        // 先把 atMs 之前的全部事件顺序喂入引擎，再截当前帧；事件只被消费一次。
+        while (cursor < events.length && events[cursor]!.atMs <= atMs) {
+          const event = events[cursor]!;
+          if (event.type === "output") await engine.write(event.data);
+          else if (event.type === "resize") await engine.resize(event.cols, event.rows);
+          checkExport(options.signal);
+          cursor += 1;
+        }
+        const capture = await engine.screenshot();
+        checkExport(options.signal);
+        const file = fileName(index);
+        await save(file, capture.png);
+        frames.push({
+          index,
+          atMs,
+          file,
+          ...(markers.length ? { marker: markers[0], markers } : {}),
+        });
+        options.onProgress?.(index + 1, selected.length);
+        checkExport(options.signal);
+      }
+    } finally {
+      await engine.close();
+    }
+    const truncatedByLimit = selected.length < times.size;
+    await save(
+      "frames.json",
+      JSON.stringify(
+        {
+          version: 1,
+          source: source,
+          cols: header.cols,
+          rows: header.rows,
+          startedAt: header.startedAt,
+          everyMs: everyMs ?? null,
+          atMarkers: options.atMarkers === true,
+          startMs,
+          endMs,
+          truncated: truncatedByLimit,
+          sourceTruncated: truncated,
+          frames,
+        },
+        null,
+        2
+      )
+    );
+    return {
+      outputDir: target,
+      frames,
+      manifestPath,
+      startMs,
+      endMs,
+      truncated: truncatedByLimit,
+      sourceTruncated: truncated,
+    };
+  });
 }
 
 type GifencModule = typeof import("gifenc");
@@ -712,6 +729,8 @@ export async function exportRecordingToGif(
 ): Promise<GifExportResult> {
   const source = resolve(recordingPath);
   const target = resolve(outputPath);
+  checkExport(options.signal);
+  await assertDistinctFiles(source, target);
   const everyMs = options.everyMs;
   if (
     everyMs !== undefined &&
@@ -748,9 +767,6 @@ export async function exportRecordingToGif(
   const maxFrames = integerOption(options.maxFrames, DEFAULT_GIF_MAX_FRAMES, 1, MAX_EXPORT_FRAMES, "maxFrames");
   const maxBytes = integerOption(options.maxBytes, MAX_GIF_BYTES, MIN_GIF_MAX_BYTES, MAX_GIF_BYTES, "maxBytes");
   const loop = integerOption(options.loop, 0, -1, MAX_GIF_LOOP, "loop");
-  if (options.signal?.aborted) {
-    throw new TuiLensError("ABORTED", "导出已取消", undefined, "Export cancelled.");
-  }
   const text = (await readBoundedFile(source, 64 * 1024 * 1024)).toString("utf8");
   const { header, events, truncated } = parseRecordingFile(text);
   const { startMs, endMs } = resolveExportWindow(events, options);
@@ -779,140 +795,195 @@ export async function exportRecordingToGif(
   }
   const truncatedByFrames = sampleTimes.length > maxFrames;
   const selected = sampleTimes.slice(0, maxFrames);
-  const { GIFEncoder, quantize, applyPalette } = loadGifenc();
-  const gif = GIFEncoder();
-  const engine = await createExportEngine(header, options.engineFactory);
-  const background = themeBackgroundRgb();
-  let cursor = 0;
-  let clickCursor = 0;
-  let currentCols = header.cols;
-  let currentRows = header.rows;
-  let canvasWidth = 0;
-  let canvasHeight = 0;
-  let pending: { pixels: Uint8Array; atMs: number } | undefined;
-  let framesWritten = 0;
-  let durationMs = 0;
-  let truncatedByBytes = false;
-  /** 若某帧写完后加上 1 字节 GIF 尾标会超出 maxBytes（且已至少写出 1 帧），回滚到上一帧边界以严格保证 bytes <= maxBytes。 */
-  let rolledBackBytes: Uint8Array | undefined;
-  try {
-    const writeFrame = (frame: { pixels: Uint8Array; atMs: number }, delayMs: number): boolean => {
-      const beforeLen = gif.bytesView().byteLength;
-      const beforeDuration = durationMs;
-      const palette = quantize(frame.pixels, 256, { format: "rgb565" });
-      const index = applyPalette(frame.pixels, palette, "rgb565");
-      const delay = Math.max(20, Math.round(delayMs));
-      gif.writeFrame(index, canvasWidth, canvasHeight, {
-        palette,
-        delay,
-        ...(framesWritten === 0 ? { repeat: loop } : {}),
-      });
-      // GIF89a 尾标占 1 字节 (0x3B)；非首帧若超出 maxBytes 则回滚到写前边界。
-      if (framesWritten >= 1 && gif.bytesView().byteLength + 1 > maxBytes) {
-        const snapshot = new Uint8Array(beforeLen + 1);
-        snapshot.set(gif.bytesView().subarray(0, beforeLen), 0);
-        snapshot[beforeLen] = 0x3b;
-        rolledBackBytes = snapshot;
-        durationMs = beforeDuration;
-        truncatedByBytes = true;
-        return false;
-      }
-      framesWritten += 1;
-      // gifenc stores centiseconds; report the duration actually written.
-      durationMs += Math.round(delay / 10) * 10;
-      if (gif.bytesView().byteLength + 1 > maxBytes) {
-        truncatedByBytes = true;
-        return false;
-      }
-      return true;
-    };
-    for (const [index, atMs] of selected.entries()) {
-      if (options.signal?.aborted) {
-        throw new TuiLensError("ABORTED", "导出已取消", undefined, "Export cancelled.");
-      }
-      // 无论起点在哪，都从 0 顺序消费事件；事件只被喂入一次，保证图片与屏幕状态连续。
-      while (cursor < events.length && events[cursor]!.atMs <= atMs) {
-        const event = events[cursor]!;
-        if (event.type === "output") await engine.write(event.data);
-        else if (event.type === "resize") {
-          await engine.resize(event.cols, event.rows);
-          currentCols = event.cols;
-          currentRows = event.rows;
+  return stageExport(dirname(target), options.signal, async (save) => {
+    const { GIFEncoder, quantize, applyPalette } = loadGifenc();
+    const gif = GIFEncoder();
+    const engine = await createExportEngine(header, options.engineFactory);
+    const background = themeBackgroundRgb();
+    let cursor = 0;
+    let clickCursor = 0;
+    let currentCols = header.cols;
+    let currentRows = header.rows;
+    let canvasWidth = 0;
+    let canvasHeight = 0;
+    let pending: { pixels: Uint8Array; atMs: number } | undefined;
+    let framesWritten = 0;
+    let durationMs = 0;
+    let truncatedByBytes = false;
+    /** 若某帧写完后加上 1 字节 GIF 尾标会超出 maxBytes（且已至少写出 1 帧），回滚到上一帧边界以严格保证 bytes <= maxBytes。 */
+    let rolledBackBytes: Uint8Array | undefined;
+    try {
+      const writeFrame = (frame: { pixels: Uint8Array; atMs: number }, delayMs: number): boolean => {
+        const beforeLen = gif.bytesView().byteLength;
+        const beforeDuration = durationMs;
+        const palette = quantize(frame.pixels, 256, { format: "rgb565" });
+        const index = applyPalette(frame.pixels, palette, "rgb565");
+        const delay = Math.max(20, Math.round(delayMs));
+        gif.writeFrame(index, canvasWidth, canvasHeight, {
+          palette,
+          delay,
+          ...(framesWritten === 0 ? { repeat: loop } : {}),
+        });
+        // GIF89a 尾标占 1 字节 (0x3B)；非首帧若超出 maxBytes 则回滚到写前边界。
+        if (framesWritten >= 1 && gif.bytesView().byteLength + 1 > maxBytes) {
+          const snapshot = new Uint8Array(beforeLen + 1);
+          snapshot.set(gif.bytesView().subarray(0, beforeLen), 0);
+          snapshot[beforeLen] = 0x3b;
+          rolledBackBytes = snapshot;
+          durationMs = beforeDuration;
+          truncatedByBytes = true;
+          return false;
         }
-        cursor += 1;
-      }
-      const capture = await engine.screenshot();
-      const png = PNG.sync.read(capture.png);
-      const raw = new Uint8Array(png.data.buffer, png.data.byteOffset, png.data.byteLength);
-      if (canvasWidth === 0 || canvasHeight === 0) {
-        canvasWidth = png.width;
-        canvasHeight = png.height;
-      }
-      // 叠画在 fitToCanvas 之前完成：按本帧截图与实时终端尺寸换算落点，resize 后仍精准对齐。
-      // 带标记的帧不参与 samePixels 去重：每次点击都独立成帧，同坐标的连续点击也不会被合并掉。
-      let marked = false;
-      while (clickCursor < clicks.length && clicks[clickCursor]!.atMs <= atMs) {
-        const action = clicks[clickCursor]!.action;
-        const visible = drawClickMarker(
-          raw,
-          png.width,
-          png.height,
-          currentCols,
-          currentRows,
-          action.x,
-          action.y,
-          canvasWidth,
-          canvasHeight
-        );
-        if (visible) marked = true;
-        clickCursor += 1;
-      }
-      const pixels =
-        png.width === canvasWidth && png.height === canvasHeight
-          ? raw
-          : fitToCanvas(raw, png.width, png.height, canvasWidth, canvasHeight, background);
-      if (pending && !marked && samePixels(pending.pixels, pixels)) {
-        options.onProgress?.(index + 1, selected.length);
-        continue;
-      }
-      if (pending) {
-        // 与上一保留帧的间隔就是它的显示时长；maxIdleMs 压缩发呆区间。
-        if (!writeFrame(pending, Math.min(atMs - pending.atMs, maxIdleMs))) {
-          pending = undefined;
+        framesWritten += 1;
+        // gifenc stores centiseconds; report the duration actually written.
+        durationMs += Math.round(delay / 10) * 10;
+        if (gif.bytesView().byteLength + 1 > maxBytes) {
+          truncatedByBytes = true;
+          return false;
+        }
+        return true;
+      };
+      for (const [index, atMs] of selected.entries()) {
+        checkExport(options.signal);
+        // 无论起点在哪，都从 0 顺序消费事件；事件只被喂入一次，保证图片与屏幕状态连续。
+        while (cursor < events.length && events[cursor]!.atMs <= atMs) {
+          const event = events[cursor]!;
+          if (event.type === "output") await engine.write(event.data);
+          else if (event.type === "resize") {
+            await engine.resize(event.cols, event.rows);
+            currentCols = event.cols;
+            currentRows = event.rows;
+          }
+          checkExport(options.signal);
+          cursor += 1;
+        }
+        const capture = await engine.screenshot();
+        checkExport(options.signal);
+        const png = PNG.sync.read(capture.png);
+        const raw = new Uint8Array(png.data.buffer, png.data.byteOffset, png.data.byteLength);
+        if (canvasWidth === 0 || canvasHeight === 0) {
+          canvasWidth = png.width;
+          canvasHeight = png.height;
+        }
+        // 叠画在 fitToCanvas 之前完成：按本帧截图与实时终端尺寸换算落点，resize 后仍精准对齐。
+        // 带标记的帧不参与 samePixels 去重：每次点击都独立成帧，同坐标的连续点击也不会被合并掉。
+        let marked = false;
+        while (clickCursor < clicks.length && clicks[clickCursor]!.atMs <= atMs) {
+          const action = clicks[clickCursor]!.action;
+          const visible = drawClickMarker(
+            raw,
+            png.width,
+            png.height,
+            currentCols,
+            currentRows,
+            action.x,
+            action.y,
+            canvasWidth,
+            canvasHeight
+          );
+          if (visible) marked = true;
+          clickCursor += 1;
+        }
+        const pixels =
+          png.width === canvasWidth && png.height === canvasHeight
+            ? raw
+            : fitToCanvas(raw, png.width, png.height, canvasWidth, canvasHeight, background);
+        if (pending && !marked && samePixels(pending.pixels, pixels)) {
           options.onProgress?.(index + 1, selected.length);
-          break;
+          checkExport(options.signal);
+          continue;
         }
+        if (pending) {
+          // 与上一保留帧的间隔就是它的显示时长；maxIdleMs 压缩发呆区间。
+          if (!writeFrame(pending, Math.min(atMs - pending.atMs, maxIdleMs))) {
+            pending = undefined;
+            options.onProgress?.(index + 1, selected.length);
+            checkExport(options.signal);
+            break;
+          }
+        }
+        pending = { pixels, atMs };
+        options.onProgress?.(index + 1, selected.length);
+        checkExport(options.signal);
       }
-      pending = { pixels, atMs };
-      options.onProgress?.(index + 1, selected.length);
+      if (pending) writeFrame(pending, endHoldMs);
+      if (framesWritten === 0) {
+        throw new TuiLensError("EXPORT_FAILED", "没有生成任何 GIF 帧", undefined, "No GIF frame was generated.");
+      }
+      let bytes: Uint8Array;
+      if (rolledBackBytes) {
+        bytes = rolledBackBytes;
+      } else {
+        gif.finish();
+        bytes = gif.bytesView();
+        if (bytes.byteLength > maxBytes) truncatedByBytes = true;
+      }
+      if (options.strictMaxBytes && bytes.byteLength > maxBytes) {
+        throw new TuiLensError(
+          "EXPORT_FAILED",
+          "首帧超出 GIF 字节预算",
+          { bytes: bytes.byteLength, maxBytes },
+          "First frame exceeds the GIF byte budget."
+        );
+      }
+      await save(basename(target), bytes);
+      return {
+        path: target,
+        width: canvasWidth,
+        height: canvasHeight,
+        frames: framesWritten,
+        durationMs,
+        bytes: bytes.byteLength,
+        startMs,
+        endMs,
+        truncated: truncatedByFrames || truncatedByBytes,
+        sourceTruncated: truncated,
+      };
+    } finally {
+      await engine.close();
     }
-    if (pending) writeFrame(pending, endHoldMs);
-    if (framesWritten === 0) {
-      throw new TuiLensError("EXPORT_FAILED", "没有生成任何 GIF 帧", undefined, "No GIF frame was generated.");
-    }
-    let bytes: Uint8Array;
-    if (rolledBackBytes) {
-      bytes = rolledBackBytes;
-    } else {
-      gif.finish();
-      bytes = gif.bytesView();
-      if (bytes.byteLength > maxBytes) truncatedByBytes = true;
-    }
-    await mkdir(dirname(target), { recursive: true, mode: 0o700 });
-    await writeFile(target, bytes, { mode: 0o600 });
-    return {
-      path: target,
-      width: canvasWidth,
-      height: canvasHeight,
-      frames: framesWritten,
-      durationMs,
-      bytes: bytes.byteLength,
-      startMs,
-      endMs,
-      truncated: truncatedByFrames || truncatedByBytes,
-      sourceTruncated: truncated,
-    };
-  } finally {
-    await engine.close();
+  });
+}
+
+/** CLI and daemon share the same validated options and defaults. */
+export async function exportRecording(args: z.infer<typeof methodSchemas.exportRecording>, signal?: AbortSignal) {
+  if (args.format === "cast") {
+    const cast = await exportRecordingToCast(args.path, args.out, {
+      ...(signal ? { signal } : {}),
+      includeInputMarkers: !args.noInputMarkers,
+      includeInputText: args.includeInputText === true,
+    });
+    return { format: "cast" as const, ...cast };
   }
+  const range = {
+    ...(args.fromMs === undefined ? {} : { fromMs: args.fromMs }),
+    ...(args.toMs === undefined ? {} : { toMs: args.toMs }),
+    ...(args.fromMarker === undefined ? {} : { fromMarker: args.fromMarker }),
+    ...(args.toMarker === undefined ? {} : { toMarker: args.toMarker }),
+  };
+  if (args.format === "gif") {
+    const gif = await exportRecordingToGif(args.path, args.out, {
+      ...range,
+      ...(signal ? { signal } : {}),
+      ...(args.everyMs === undefined ? {} : { everyMs: args.everyMs }),
+      atMarkers: args.atMarkers === true,
+      ...(args.minFrameMs === undefined ? {} : { minFrameMs: args.minFrameMs }),
+      ...(args.maxIdleMs === undefined ? {} : { maxIdleMs: args.maxIdleMs }),
+      ...(args.endHoldMs === undefined ? {} : { endHoldMs: args.endHoldMs }),
+      ...(args.maxFrames === undefined ? {} : { maxFrames: args.maxFrames }),
+      ...(args.maxBytes === undefined ? {} : { maxBytes: args.maxBytes }),
+      ...(args.loop === undefined ? {} : { loop: args.loop }),
+      strictMaxBytes: args.strictMaxBytes === true,
+      showClicks: args.showClicks === true,
+    });
+    return { format: "gif" as const, ...gif };
+  }
+  const frames = await exportRecordingFrames(args.path, args.out, {
+    ...range,
+    ...(signal ? { signal } : {}),
+    ...(args.everyMs === undefined ? {} : { everyMs: args.everyMs }),
+    atMarkers: args.atMarkers === true,
+    ...(args.maxFrames === undefined ? {} : { maxFrames: args.maxFrames }),
+  });
+  return { format: "frames" as const, ...frames };
 }

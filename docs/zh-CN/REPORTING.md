@@ -56,7 +56,9 @@ tuilens perf --file examples/perf.json --baseline baseline.json \
   --html artifacts/perf-with-baseline.html
 ```
 
-原有 JSON/JUnit 输出和退出码保持不变。成功和失败运行都会生成 HTML，CI 可以归档失败报告。
+两个命令都支持用 `--junit <路径>` 同时生成 XML。成功和失败运行均可生成报告。
+CLI 先写报告，再向标准输出打印一条 JSON 结果。写入失败时返回 `ok: false` 和非零退出码。
+离线 `report` 命令拒绝覆盖源文件，也会识别符号链接和硬链接。
 
 已有结果或录制可离线生成：
 
@@ -119,4 +121,7 @@ interface StepDiff {
   体积提示，不会让整份报告失败。
 - 录制回放文本最多嵌入 2 MiB；事件清单最多 200 行；RSS 时间线最多 512 点。
 
-报告是本地 artifact。若终端输出包含敏感信息，发布前请先审查内容。
+录制 HTML、实时事件流和 cast 标记默认只展示 `text`、`paste`、`raw` 输入的长度。
+场景步骤摘要省略输入正文，性能指标自动命名只使用动作类型和序号。
+录制证据包包含原始录制。分享前请检查原始录制、终端输出（含应用回显）、截图、差异、marker 数据和自定义名称。
+从旧场景或性能 JSON 再生成 HTML 时，会保留其中已有的描述和名称。若旧标签包含输入内容，请重新运行负载生成报告。

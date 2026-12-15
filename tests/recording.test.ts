@@ -1,3 +1,4 @@
+import { privateInputs } from "./private-inputs.js";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
@@ -1916,3 +1917,176 @@ test("CLI --show-clicks 端到端导出带点击标记的 GIF", { timeout: 12000
     await rm(directory, { recursive: true, force: true, maxRetries: 5 });
   }
 });
+
+test("recording HTML and cast omit text, paste and raw input by default", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "tuilens-private-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const source = await recording(dir, [
+    ...privateInputs.map((action) => ({ type: "input", action, atMs: 1 })),
+    { type: "input", action: { type: "paste", other: "PRIVATE" }, atMs: 1 },
+    { type: "end", truncated: false, atMs: 2 },
+  ]);
+  const { renderRecordingHtmlReport } = await import("../src/reporting/html-report.js");
+  const cast = join(dir, "result.cast");
+  await exportRecordingToCast(source, cast);
+  assert.doesNotMatch(await readFile(cast, "utf8"), /PRIVATE/);
+  assert.doesNotMatch((await renderRecordingHtmlReport(source)).html, /PRIVATE/);
+});
+
+for (const format of ["cast", "gif", "frames", "report"] as const) {
+  test("same-file protection keeps original bytes for " + format, async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "tuilens-target-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const source = await recording(dir, [
+      { type: "output", data: "HELLO", atMs: 0 },
+      { type: "end", truncated: false, atMs: 1 },
+    ]);
+    const original = await readFile(source);
+    const target = join(dir, format === "frames" ? "frame-0001.png" : "alias");
+    const { link } = await import("node:fs/promises");
+    await link(source, target);
+    const engineFactory = async () =>
+      fake({
+        screenshot: async () => ({
+          png: PNG.sync.write(new PNG({ width: 8, height: 8, fill: true })),
+          width: 8,
+          height: 8,
+        }),
+      }).engine;
+    if (format === "report") {
+      await assert.rejects(
+        run(process.execPath, [cli, "report", source, "--out", source]),
+        (e: { stdout: string }) => JSON.parse(e.stdout).error.code === "INVALID_ARGUMENT"
+      );
+    } else {
+      const result =
+        format === "cast"
+          ? exportRecordingToCast(source, target)
+          : format === "gif"
+            ? exportRecordingToGif(source, target, { engineFactory })
+            : exportRecordingFrames(source, dir, { engineFactory, everyMs: 100 });
+      await assert.rejects(result, { code: "INVALID_ARGUMENT" });
+    }
+    assert.deepEqual(await readFile(source), original);
+  });
+}
+for (const format of ["frames", "gif"] as const) {
+  test("abort during final capture leaves no partial files: " + format, async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "tuilens-cancel-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const source = await recording(dir, [
+      { type: "output", data: "HELLO", atMs: 0 },
+      { type: "output", data: "WORLD", atMs: 100 },
+      { type: "end", truncated: false, atMs: 101 },
+    ]);
+    const controller = new AbortController();
+    let captures = 0;
+    const { engine, calls } = fake({
+      screenshot: async () => {
+        if (++captures === 2) controller.abort();
+        return { png: PNG.sync.write(new PNG({ width: 10, height: 2, fill: true })), width: 10, height: 2 };
+      },
+    });
+    const options = { engineFactory: async () => engine, everyMs: 100, signal: controller.signal };
+    const result =
+      format === "gif"
+        ? exportRecordingToGif(source, join(dir, "result.gif"), options)
+        : exportRecordingFrames(source, dir, options);
+    await assert.rejects(result, { code: "ABORTED" });
+    assert.equal(calls.close, 1);
+    assert.deepEqual(await readdir(dir), ["input.jsonl"]);
+  });
+}
+
+test("strict GIF budgets refuse an oversized first frame and preserve the destination", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "tuilens-budget-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const source = await recordingNamed(dir, "input.jsonl", { ...header, cols: 80, rows: 24 }, [
+    { type: "output", data: "HELLO", atMs: 0 },
+    { type: "end", truncated: false, atMs: 1 },
+  ]);
+  const out = join(dir, "existing.gif");
+  await writeFile(out, "existing");
+  const options = { strictMaxBytes: true, maxBytes: 4096, engineFactory: stubExportEngineFactory() };
+  await assert.rejects(exportRecordingToGif(source, out, options), { code: "EXPORT_FAILED" });
+  assert.equal(await readFile(out, "utf8"), "existing");
+});
+test("recording format options are validated by the shared schema", () => {
+  const base = { path: "recording", out: "output" };
+  for (const format of ["cast", "frames", "gif"]) {
+    for (const [flag, value, formats] of [
+      ["strictMaxBytes", true, ["gif"]],
+      ["showClicks", true, ["gif"]],
+      ["everyMs", 200, ["frames", "gif"]],
+      ["maxFrames", 3, ["frames", "gif"]],
+      ["includeInputText", true, ["cast"]],
+      ["noInputMarkers", true, ["cast"]],
+    ] as [string, unknown, string[]][]) {
+      const params = { ...base, format, ...(format === "frames" ? { atMarkers: true } : {}), [flag]: value };
+      assert.equal(
+        methodSchemas.exportRecording.safeParse(params).success,
+        formats.includes(format),
+        format + " " + flag
+      );
+    }
+  }
+});
+
+test("export rejects a relative path, symlink or manifest alias of the recording", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "tuilens-alias-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const source = await recording(dir, [
+    { type: "output", data: "HELLO", atMs: 0 },
+    { type: "end", truncated: false, atMs: 10 },
+  ]);
+  const original = await readFile(source);
+  const { relative } = await import("node:path");
+  const { link, symlink } = await import("node:fs/promises");
+  await assert.rejects(exportRecordingToCast(source, relative(process.cwd(), source)), { code: "INVALID_ARGUMENT" });
+  await link(source, join(dir, "frames.json"));
+  await assert.rejects(exportRecordingFrames(source, dir, { everyMs: 100 }), { code: "INVALID_ARGUMENT" });
+  if (process.platform !== "win32") {
+    const target = join(dir, "alias");
+    await symlink(source, target);
+    await assert.rejects(exportRecordingToCast(source, target), { code: "INVALID_ARGUMENT" });
+  }
+  assert.deepEqual(await readFile(source), original);
+});
+
+for (const format of ["gif", "frames"] as const) {
+  test("cancel during final event or progress preserves existing " + format, async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "tuilens-interrupt-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const source = await recording(dir, [
+      { type: "output", data: "HELLO", atMs: 0 },
+      { type: "end", truncated: false, atMs: 0 },
+    ]);
+    const out = join(dir, format === "gif" ? "existing.gif" : "frame-0001.png");
+    await writeFile(out, "old");
+    for (const where of ["write", "progress"]) {
+      const controller = new AbortController();
+      const { engine, calls } = fake({
+        async write() {
+          if (where === "write") controller.abort();
+        },
+        async screenshot() {
+          assert.equal(where, "progress");
+          return { png: PNG.sync.write(new PNG({ width: 8, height: 2, fill: true })), width: 8, height: 2 };
+        },
+      });
+      const options = {
+        engineFactory: async () => engine,
+        everyMs: 100,
+        signal: controller.signal,
+        onProgress: () => controller.abort(),
+      };
+      await assert.rejects(
+        format === "frames" ? exportRecordingFrames(source, dir, options) : exportRecordingToGif(source, out, options),
+        { code: "ABORTED" }
+      );
+      assert.equal(calls.close, 1);
+      assert.equal(await readFile(out, "utf8"), "old");
+      assert.equal((await readdir(dir)).length, 2);
+    }
+  });
+}
