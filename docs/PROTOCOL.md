@@ -52,17 +52,24 @@ switches the same stream to raw events:
 }
 ```
 
-Each event arrives on the `exit` channel with a discriminated `type`: `output` (raw ANSI chunk plus `atMs`),
-`input` (the action plus `atMs`), `resize` (`cols`, `rows`, `atMs`), `marker` (`name`, `label?`, `data?`, `atMs`),
-`dropped` (`droppedEvents`, `droppedBytes`, `atMs`) and `exit` (`code`, `atMs`). A termination without a numeric
-PTY status is reported as `code: -1` (unknown). `includeFrames: true` also
-emits compact `frame` events. `text` and `paste` input is redacted to a length summary unless
-`includeInputText: true`. Every subscriber keeps an independent bounded queue (256 events or 2 MiB); when it
+Each raw event uses its own channel, named after its `type`. The CLI adds `data.event` and writes one JSON object per line.
+These three lines come from `watch <id> --mode events` with a four-character input and no application echo.
+
+```jsonl
+{"ok":true,"data":{"event":"output","type":"output","data":"\u001b[32mREADY\u001b[0m","atMs":724}}
+{"ok":true,"data":{"event":"input","type":"input","action":{"type":"text","text":"(4 chars)"},"atMs":806}}
+{"ok":true,"data":{"event":"exit","type":"exit","code":0,"atMs":808}}
+```
+
+The `resize` event carries `cols` and `rows`, `marker` carries `name` and optional `label` and `data`, and `dropped` reports `droppedEvents` and `droppedBytes`.
+An unknown exit code is `-1`. Set `includeFrames: true` to receive compact `frame` events as well.
+Input events for `text`, `paste` and `raw` show lengths unless `includeInputText: true` is set.
+Every subscriber keeps an independent bounded queue (256 events or 2 MiB); when it
 fills, the oldest `output` block is dropped and a `dropped` event is emitted. Resize and exit are retained
 preferentially, and the PTY write path never waits for a consumer.
 
 `mark` is an ID-based method: `{ id, name, label?, data? }` returns `{ atMs }`. It writes a bounded marker
-into an active recording and is a no-op returning the current relative time when recording is off.
+into an active recording. Live event subscribers receive the marker even when recording is off.
 
 ## Recording export
 
@@ -88,6 +95,9 @@ first match at or after the start. GIF-only fields are `minFrameMs` (20–5000),
 (0–30000), `maxBytes` (4096–16777216), `loop` (-1 or 0–65535) and `showClicks` (boolean, default false; overlays
 click landing markers on frames at click times). `everyMs` has a minimum of 50 for GIF and 100 for
 frames. The start must not be later than the end; otherwise the method fails with `INVALID_ARGUMENT`.
+
+Only `cast` accepts `noInputMarkers` and `includeInputText`. Use `everyMs`, `atMarkers` and `maxFrames` only with `frames` or `gif`.
+For `frames`, specify an interval, `atMarkers: true` or both. For GIF, `strictMaxBytes: true` rejects an oversized first frame with `EXPORT_FAILED`. Otherwise the exporter keeps it and sets `truncated`.
 
 The response mirrors the SDK result and adds `format`. `truncated` reports frame/byte limits; `sourceTruncated`
 reports the source recording independently. GIF export replays once from t=0 internally when the window starts later,
@@ -231,6 +241,8 @@ dimensions can change; re-record visual baselines when switching renderers.
 A stale frame fails with `STALE_FRAME`. Alternatively use
 `guard.region = { bounds: match.region, fingerprint: match.fingerprint }` from a prior find result.
 The region guard fails with `STALE_REGION` only when the target region changes.
+For `input` and `input-wait` the CLI merges `--frame` into a JSON guard without replacing `guard.region`.
+A conflicting `guard.frameId` causes `INVALID_ARGUMENT` before any input is sent.
 
 ## Per-grapheme typing
 

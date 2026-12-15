@@ -85,7 +85,8 @@ See [performance](PERFORMANCE.md), [images](IMAGES.md) and [roadmap](ROADMAP.md)
   DA1/DA2/XTVERSION/Kitty replies; Windows uses the bundled ConPTY DLL plus a final pre-PTY reply rewrite.
 - Resize delivery and application layout completion are separate. Callers wait for visible layout conditions.
 - Input reads lightweight dimensions/modes. Guards are checked immediately before input, and cancelled queued actions are dropped.
-- Simple text waits probe the engine without transferring the full grid until a match; captures still wait for rendering.
+- A single text condition probes the committed buffer. A compact observation confirms the same frame ID before returning. A frame change triggers another probe. Combined text conditions and `stable` use the cell grid.
+- A headless wait returns `WAIT_TIMEOUT` without starting Chromium. Sessions already using DOM or WebGL may attach a bounded timeout screenshot.
 - Automatic terminal replies can be forwarded or dropped by latency policy; suppress drops recognized replies rather than all input. Screenshots hide the cursor by default while snapshots retain visibility, style and blink metadata.
 - Capture forces a repaint and validates the grid and PNG dimensions; resize waits for stable canvas geometry.
 - inputAndWait sends one action and waits for observable evidence without automatic retry; timeouts retain accepted-input evidence.

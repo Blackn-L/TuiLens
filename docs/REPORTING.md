@@ -59,8 +59,9 @@ tuilens perf --file examples/perf.json --baseline baseline.json \
   --html artifacts/perf-with-baseline.html
 ```
 
-Existing JSON/JUnit output and exit codes are unchanged. HTML generation works for passing and
-failing runs, so CI can archive the failure report.
+Use `--junit <path>` with either command to add XML. Passing and failing runs can both produce reports.
+The CLI writes reports before printing one JSON result to stdout. A write failure returns `ok: false` and a nonzero exit code.
+The offline `report` command refuses to overwrite its source, including through a symbolic link or hard link.
 
 Render an existing result or recording offline:
 
@@ -132,4 +133,7 @@ Diff capture failures never fail the step.
 - Recording output embedded for replay is capped at 2 MiB. The event inventory is capped at 200 rows;
   the RSS timeline is capped at 512 points.
 
-Reports are local artifacts. Review them before publishing if the terminal output contains secrets.
+Recording HTML, live event streams and cast markers show lengths for `text`, `paste` and `raw` by default.
+Scenario step summaries omit input payloads. Generated performance metric names use the action type and position.
+Recording evidence bundles contain the original recording. Review raw recordings, terminal output (including application echo), screenshots, diffs, marker data and names you supplied before sharing.
+Re-rendering an older scenario or performance JSON file preserves its existing descriptions and names. Regenerate these reports from the workload to remove old input-derived labels.

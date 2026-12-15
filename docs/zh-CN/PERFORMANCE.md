@@ -19,7 +19,7 @@ node dist/src/interfaces/cli.js perf --file examples/perf.json --baseline artifa
 
 | 字段 | 含义 |
 | --- | --- |
-| `elapsedMs.p50/p95/p99` | 输入发出 → 目标条件成立；测量期间不截图、不读整屏字符格 |
+| `elapsedMs.p50/p95/p99` | 输入发出 → 目标条件成立；测量期间不截图 |
 | `stability` | `max ÷ p50`；小于 1.25 稳定，小于 2 有抖动，否则不稳定 |
 | `processTree.peakRssBytes` | **被测程序**进程树的 RSS 峰值，每秒采样一次 |
 | `processTree.peakRootRssBytes` | 仅根进程的 RSS 峰值 |
@@ -34,17 +34,27 @@ node dist/src/interfaces/cli.js perf --file examples/perf.json --baseline artifa
 - `setup` 在每个轮次重建状态，因此「长历史」是真的重新构造，而不是累积出来的。
 - `{{seq}}` 会替换为本次运行内的输入序号。固定证据文本会在第二次采样时立刻命中，
   把测量退化成接近 0 的假样本；每次采样必须等待**自己这一次**产生的新证据。
-- 测量使用 `cells:false`，每次采样都不会读取 8000 个字符格。
+- 单一文本条件先在引擎内探测，再用同帧的紧凑快照确认。组合文本条件和 `stable` 会读取字符格。
+- 样本的 `region` 为 `text`、`stable` 条件指定默认区域。条件自带的 `region` 优先。未指定条件时等待新帧。
+- 设置 `measure.startup: false` 后，每轮省略 `startupMs`，`warmupStartupMs` 为 `null`，HTML 显示 `n/a`。运行器仍会等待 `ready`。
 - 实践中必须声明 `ready`：程序进入 raw mode 之前发送的输入会被吞掉，产生假超时。
 - 采样超时会让整轮失败，绝不会被记录成一个偏大但「通过」的数字。
 
 `processTree.peakRssBytes` 是**下界**：Windows 上单次采样约需数百毫秒，
 因此默认间隔为 1 秒，报告始终标注 `approximate:true`。
 
-基线是绑定工作负载与环境的可选测量快照。它记录 `platform`、`node`、`arch`、`cols` 与 `rows`。
-环境不一致时默认拒绝比较，因为绝对耗时在不同 runner 之间没有可比性；确需比较时显式使用
-`allowEnvironmentMismatch` / `--allow-env-mismatch`。TuiLens 仓库不提交基线；CI 只把示例作为
-冒烟运行并上传报告，不做基线比较。
+### 基线校验
+
+`--write-baseline` 会在采样前创建缺失的父目录。建议显式为样本指定稳定的名称。
+未命名样本使用动作类型和阶段内从 1 开始的序号，例如 `text-2`。旧基线若使用输入正文命名，请重新生成。
+
+版本 1 基线必须包含与当前负载完全一致、非空且无重复的 `(phase, name)` 组合。
+每项的分位数都必须是有限正数，满足 `p50 <= p95 <= p99`。缺项或多项会返回 `INVALID_BASELINE`，并列出 `missing` 和 `extra`。
+回归判断使用 p50 的相对增幅，`--max-regression` 默认值为 0.15。
+
+平台和网格尺寸（`cols`、`rows`）必须一致。基线中若记录了 CPU 架构、Node.js 主版本、终端 profile 和 renderer，也会逐项检查。
+旧基线可以缺少这四个字段。`--allow-env-mismatch`（`allowEnvironmentMismatch`）只跳过环境检查。
+仓库 CI 在无基线模式下运行示例。
 
 ## 工具开销对照
 

@@ -71,7 +71,9 @@ SDK：在 `SessionManager` 上调用 `await manager.replay(path, { untilMs, unti
 ## 导出
 
 `tuilens export <录制文件> --format cast|frames|gif --out <路径>` 把录制转换为外部工具可用的格式。
-这是本地文件操作；`.cast` 导出不启动 daemon 或浏览器。
+CLI 在本地导出文件。导出 `.cast` 不启动 daemon 或浏览器。
+每个输出文件（包括各帧 PNG 和 `frames.json`）都必须与源录制不同，检查会识别符号链接和硬链接。
+导出器先在目标文件系统暂存文件，完成前取消会清理临时产物并保留原有输出。
 
 ### 区间裁剪
 
@@ -94,7 +96,7 @@ tuilens export artifacts/session.recording.jsonl --format cast --out session.cas
 头部包含 `width`、`height`、由 `startedAt` 推导的可选 `timestamp`，以及共享 16 色的 `theme`
 （`fg`、`bg` 与冒号分隔的 `palette`）。事件映射为 `[t, "o", data]`、`[t, "r", "<cols>x<rows>"]`
 与 `[t, "m", label ?? name]`；时间单位为秒，保留 6 位小数。
-输入映射为 `"m"` 标记，例如 `key Enter` 或 `click (42,18)`。`text` 与 `paste` 默认脱敏为长度摘要；
+输入映射为 `"m"` 标记，例如 `key Enter` 或 `click (42,18)`。`text`、`paste`、`raw` 默认脱敏为长度摘要；
 `--include-input-text` 显式开启后输出剥离控制字符、最多 80 字符的单行预览。`--no-input-markers` 完全省略输入标记。
 
 SDK：`exportRecordingToCast(recordingPath, outputPath, { includeInputMarkers, includeInputText, title })`。
@@ -137,6 +139,7 @@ GIF 导出在单个浏览器引擎中顺序重放一次，并使用内置的纯 
 | `endHoldMs`   | `1000`              | 最后一帧停留时长（0–30000 ms）；低于 20 ms 时按 GIF 最小延迟 20 ms 输出。 |
 | `maxFrames`   | `200`               | 硬上限 300；超过时 `truncated` 为 true。                             |
 | `maxBytes`    | `16777216`（16 MiB） | 4096 字节–16 MiB；超过时停止追加后续帧并设置 `truncated`。          |
+| `strictMaxBytes` | `false` | 启用 `--strict-max-bytes` 后，首帧超限返回 `EXPORT_FAILED`，保留原有目标文件。 |
 | `loop`        | `0`                 | `0` 无限循环，`-1` 不写循环扩展，正整数表示重复次数。               |
 | `showClicks`  | `false`             | 在 `click`/`mouseDown` 时刻的帧上叠加点击落点标记，仅适用于 gif。   |
 
@@ -155,7 +158,9 @@ GIF 导出在单个浏览器引擎中顺序重放一次，并使用内置的纯 
 
 首帧尺寸固定为 GIF 逻辑画布。后续 `resize` 改变尺寸时，新帧左上角对齐、超出部分安全裁剪，
 其余区域用默认终端背景填充。`truncated` 反映 `maxFrames` 采样上限或 `maxBytes` 字节上限，
-包括最终帧使文件达到字节上限的情况；`sourceTruncated` 独立反映源录制是否截断。
+`sourceTruncated` 独立反映源录制是否截断。
+编码后超出预算的帧会回滚。首帧单独超限时，默认保留首帧并设置 `truncated: true`。
+如需严格遵守上传限制，使用 `--max-bytes <字节> --strict-max-bytes`。
 `durationMs` 为按厘秒取整、合并与停顿压缩后的实际编码播放时长。
 
 SDK：`exportRecordingToGif(recordingPath, outputPath, { fromMs, toMs, fromMarker, toMarker, everyMs, atMarkers, minFrameMs, maxIdleMs, endHoldMs, maxFrames, maxBytes, loop, showClicks, signal, onProgress })`
@@ -168,8 +173,13 @@ CLI 成功输出为 `{ "ok": true, "data": { "format": "gif", ... } }`。
 
 场景包含 version:1、launch 和最多 500 个 steps。
 支持 input、wait、resize、observe、clickText、compare，见[可运行示例](https://github.com/Blackn-L/TuiLens/blob/main/examples/scenario.json)。
-设置 `evidenceOnFailure: true` 后，场景失败时会为 `clickText` 步骤保留前后截图与目标框高亮图。
-默认关闭，通过的场景不会启动 Chromium。
+使用默认渲染器、没有图片协议和视觉取证的纯文本场景，通过时无需启动 Chromium。
+`observe` 步骤会保存截图。即使场景通过，`compare`、图片协议和证据采集也可能启动 Chromium。
+
+`evidenceOnFailure` 默认关闭。开启后，执行器会在 `input` 和 `clickText` 步骤前后截图，并标注点击目标。
+失败时报告保留已采集的证据。通过时删除临时截图及配套 JSON，保留 `observe` 步骤及 `clickText.options.evidence` 显式请求的截图。
+启用录制且未达到容量上限时，每个已开始的步骤都会写入 `step:N:start` 以及 `step:N:pass` 或 `step:N:fail`，包括最后等待进程退出的步骤。`end` 位于文件末尾。
+
 执行器启动一个真实程序，各步骤复用会话接口。失败时尝试有界截图并生成报告；
 成功、失败、取消都会关闭本次会话，清理异常单列记录。
 

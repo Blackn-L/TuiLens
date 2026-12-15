@@ -49,16 +49,23 @@ MCP 实例在鉴权帧的 `ownerId` 字段中附带私有 UUID，并要求 `auth
 }
 ```
 
-每个事件通过 `exit` 通道到达，并用 `type` 区分：`output`（原始 ANSI 块 + `atMs`）、`input`
-（动作 + `atMs`）、`resize`（`cols`、`rows`、`atMs`）、`marker`（`name`、`label?`、`data?`、`atMs`）、
-`dropped`（`droppedEvents`、`droppedBytes`、`atMs`）和 `exit`（`code`、`atMs`）。
-PTY 未提供数字退出码时记为 `code: -1`（未知）。
-`includeFrames: true` 会额外推送 compact `frame`。`text`/`paste` 输入默认脱敏为长度摘要，
-`includeInputText: true` 才携带明文。每个订阅者维护独立有界队列（256 条或 2 MiB）；队列满时丢弃最旧的
+原始事件按 `type` 在同名通道分发。CLI 在 `data.event` 标明通道，每行输出一个 JSON 对象。
+以下三行采自 `watch <id> --mode events`，应用没有回显输入的四个字符。
+
+```jsonl
+{"ok":true,"data":{"event":"output","type":"output","data":"\u001b[32mREADY\u001b[0m","atMs":724}}
+{"ok":true,"data":{"event":"input","type":"input","action":{"type":"text","text":"(4 chars)"},"atMs":806}}
+{"ok":true,"data":{"event":"exit","type":"exit","code":0,"atMs":808}}
+```
+
+`resize` 携带 `cols` 和 `rows`，`marker` 携带 `name` 及可选的 `label`、`data`，`dropped` 报告 `droppedEvents` 和 `droppedBytes`。
+退出码未知时为 `-1`。设置 `includeFrames: true` 还会收到 compact `frame`。
+`text`、`paste`、`raw` 输入默认只显示长度，显式启用 `includeInputText: true` 才发送明文。
+每个订阅者维护独立有界队列（256 条或 2 MiB）；队列满时丢弃最旧的
 `output` 块并发出 `dropped` 事件。resize 与 exit 优先保留，PTY 写入路径绝不等待消费端。
 
 `mark` 是基于 ID 的方法：`{ id, name, label?, data? }` 返回 `{ atMs }`。它向正在进行的录制写入有界
-marker；未开启录制时 no-op 并返回当前相对时间。
+marker。即使未开启录制，实时事件订阅者也会收到 marker。
 
 ## 录制导出
 
@@ -84,6 +91,9 @@ GIF 专用字段为 `minFrameMs`（20–5000）、`maxIdleMs`（50–30000）、
 `maxBytes`（4096–16777216）、`loop`（-1 或 0–65535）与 `showClicks`（布尔值，默认 false；在点击时刻的帧上叠加点击落点标记）。
 `everyMs` 在 GIF 下最小 50，在 frames 下最小 100。
 起点不能晚于终点，否则返回 `INVALID_ARGUMENT`。
+
+`noInputMarkers` 和 `includeInputText` 仅用于 `cast`。`everyMs`、`atMarkers` 和 `maxFrames` 仅用于 `frames` 和 `gif`。
+导出 `frames` 至少要指定采样间隔或 `atMarkers: true`。GIF 首帧超出预算时，默认保留该帧并设置 `truncated`，启用 `strictMaxBytes: true` 后改为返回 `EXPORT_FAILED`。
 
 响应与 SDK 结果一致并附带 `format`。`truncated` 反映帧数/字节限制，`sourceTruncated` 独立反映源录制截断。
 窗口起点大于 0 时，GIF 导出会在内部从 t=0 预热重放，保留之前的文字与内联图片状态。
@@ -221,6 +231,8 @@ CLI 的 `--cwd` 可覆盖规格文件中的 `launch.cwd`。
 过期帧返回 STALE_FRAME。也可把 find 返回的区域与指纹传给
 `guard.region = { bounds: match.region, fingerprint: match.fingerprint }`。
 仅目标区域改变时返回 STALE_REGION，其他区域动画可继续。
+`input` 和 `input-wait` 的 `--frame` 会与 JSON 中的 `guard.region` 同时生效。
+如果与已有 `guard.frameId` 冲突，CLI 在发送输入前返回 `INVALID_ARGUMENT`。
 
 ```json
 {

@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.7.5
+
+### Fixed
+
+- Text waits verify committed frames, region bounds and cell styles. A headless timeout no longer starts Chromium. Pixel masks use PNG bounds.
+- Recording HTML and scenario summaries redact input payloads. Unnamed performance samples use the action type and one-based position. Regenerate baselines that used input-derived names.
+- Baseline comparisons reject missing, extra, duplicate or invalid metrics and check architecture and Node.js major version when present. Performance runs respect sample regions and `measure.startup` and create output directories.
+- The CLI validates flags before dispatch, preserves region guards with `--frame` and prints one final JSON result after writing reports.
+- Exports and offline reports protect their source file. Cancelled exports remove staged files. GIF export accepts `--strict-max-bytes` to reject an oversized first frame.
+- Recorded scenarios finish step markers before `end`. Temporary evidence includes after-click screenshots and is removed with its JSON sidecars on success.
+
+### Maintenance
+
+- Shared text matching, input redaction and export validation across interfaces. Added bilingual version checks and regression coverage.
+
 ## 0.7.4
 
 ### Performance
@@ -15,7 +30,7 @@
 - Replay, GIF/cast/frames export and evidence/HTML recording reports share one cursor-based recording JSONL parser
   (`src/recording/parser.ts`), dropping per-line Zod parsing and duplicate parsers while keeping the event, output,
   marker and header bounds.
-- GIF export enforces `maxBytes` strictly by rolling back to the last complete frame and appending the GIF89a
+- After the first frame, GIF export honors `maxBytes` by rolling back to the last complete frame and appending the GIF89a
   trailer, fills the canvas background with one 32-bit fill, and wraps PNG buffers without copying.
 - Pixel comparison uses an integer fast path for opaque pixels, reuses the already-inspected PNG dimensions, and
   skips the mask lookup when no masks are configured.
