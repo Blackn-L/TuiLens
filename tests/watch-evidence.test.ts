@@ -1,3 +1,4 @@
+import { privateInputs } from "./private-inputs.js";
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -5,6 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { PNG } from "pngjs";
 import type { IPty } from "node-pty";
+import { SessionWatch } from "../src/session/watch.js";
 import { ManagedSession, type WatchEventName } from "../src/session/session.js";
 import { SessionManager } from "../src/session/manager.js";
 import type { TerminalEngine, TerminalSnapshot } from "../src/core/types.js";
@@ -22,7 +24,7 @@ function snapshot(text: string, frameId: number): TerminalSnapshot {
     cursor: { x: 0, y: 0, visible: true, style: "block", blink: false },
     modes: {
       alternateScreen: false,
-      bracketedPaste: false,
+      bracketedPaste: true,
       applicationCursorKeys: false,
       mouseTracking: "any",
       mouseEncoding: "sgr",
@@ -233,15 +235,24 @@ test("watch events 多订阅者脱敏互不污染，includeInputText 各自独�
   );
   try {
     await new Promise<void>((resolve) => setTimeout(resolve, 60));
-    await session.input({ type: "text", text: "plaintext-payload" });
+    for (const action of privateInputs) await session.input(action);
     await new Promise<void>((resolve) => setTimeout(resolve, 120));
     stopA.abort();
     stopB.abort();
     await Promise.allSettled([watchA, watchB]);
-    assert.equal(redacted.length, 1);
-    assert.equal(explicit.length, 1);
-    assert.equal((redacted[0] as { action: { text: string } }).action.text, "(17 chars)");
-    assert.equal((explicit[0] as { action: { text: string } }).action.text, "plaintext-payload");
+    assert.deepEqual(
+      explicit.map((item) => (item as { action: unknown }).action),
+      privateInputs
+    );
+    assert.doesNotMatch(JSON.stringify(redacted), /PRIVATE/);
+    assert.deepEqual(
+      redacted.map((item) => (item as { action: unknown }).action),
+      [
+        { type: "text", text: "(11 chars)" },
+        { type: "paste", text: "(12 chars)" },
+        { type: "raw", data: "(10 chars)" },
+      ]
+    );
   } finally {
     await session.close();
     await rm(directory, { recursive: true, force: true });
@@ -294,44 +305,32 @@ test("watch events 慢消费端触发有界丢弃并收到 dropped", { timeout: 
     f.pty,
     directory
   );
+  const stop = new AbortController();
+  const stream = new SessionWatch(session, stop.signal, () => 0);
   let dropped = 0;
-  const droppedSeen = new Promise<void>((resolve) => {
-    const timer = setInterval(() => {
-      if (dropped > 0) {
-        clearInterval(timer);
-        resolve();
-      }
-    }, 10);
-  });
-  const watching = session.watch(
+  const watching = stream.watch(
     50,
     {},
-    (_event, data) => {
-      const record = data as { type?: string };
-      if (record.type === "dropped") {
-        dropped += 1;
-      }
+    (event, data) => {
+      if (event === "dropped") dropped += (data as { droppedEvents: number }).droppedEvents;
     },
     5000,
     { mode: "events" }
   );
-  await new Promise<void>((resolve) => setTimeout(resolve, 50));
-  // 直接向有界队列注入超过上限的事件，验证丢弃与 dropped 通知。
-  const push = (
-    session as unknown as {
-      pushWatchEvent: (event: { type: "output"; data: string; atMs: number }) => void;
+  try {
+    // Fill the queue in one event-loop turn before the subscriber can drain it.
+    for (let index = 0; index < 300; index++) {
+      stream.push({ type: "output", data: "CHUNK-" + index, atMs: index });
     }
-  ).pushWatchEvent.bind(session);
-  for (let index = 0; index < 300; index += 1) {
-    push({ type: "output", data: `CHUNK-${index}-${"x".repeat(100)}`, atMs: index });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(dropped, 44);
+    await session.resize(20, 5);
+  } finally {
+    stop.abort();
+    await watching.catch(() => undefined);
+    await session.close();
+    await rm(directory, { recursive: true, force: true });
   }
-  await Promise.race([droppedSeen, new Promise<void>((resolve) => setTimeout(resolve, 2000))]);
-  assert.ok(dropped >= 1, "expected a dropped notification");
-  // PTY 会话不卡死：仍可继续 resize。
-  await session.resize(20, 5);
-  await session.close();
-  await watching.catch(() => undefined);
-  await rm(directory, { recursive: true, force: true });
 });
 
 test("clickText 默认返回 target 且不截图；evidence 开启后产出三张图并高亮", { timeout: 20000 }, async () => {

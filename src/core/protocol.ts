@@ -161,7 +161,7 @@ export const visualOptionsSchema = z
             x: z.number().int().min(0),
             y: z.number().int().min(0),
             width: z.number().int().min(1),
-            height: z.number().int().min(1).max(250),
+            height: z.number().int().min(1),
           })
           .strict()
       )
@@ -392,6 +392,7 @@ export const methodSchemas = {
       endHoldMs: z.number().int().min(0).max(30_000).optional(),
       loop: z.number().int().min(-1).max(65_535).optional(),
       showClicks: z.boolean().optional(),
+      strictMaxBytes: z.boolean().optional(),
       maxBytes: z
         .number()
         .int()
@@ -415,19 +416,52 @@ export const methodSchemas = {
           path: ["toMarker"],
         });
       }
+      if (value.format === "frames" && (value.everyMs === undefined ? !value.atMarkers : value.everyMs < 100)) {
+        context.addIssue({
+          code: "custom",
+          message: pick("Frames require everyMs >= 100 or atMarkers.", "frames 需要 everyMs >= 100 或 atMarkers"),
+          path: ["everyMs"],
+        });
+      }
+      if (value.format !== "cast") {
+        for (const field of ["noInputMarkers", "includeInputText"] as const) {
+          if (value[field] !== undefined)
+            context.addIssue({
+              code: "custom",
+              message: pick("This option requires format cast.", "该参数仅适用于 cast"),
+              path: [field],
+            });
+        }
+      }
       if (value.format === "cast") {
-        for (const field of ["fromMs", "toMs", "fromMarker", "toMarker"] as const) {
+        for (const field of [
+          "fromMs",
+          "toMs",
+          "fromMarker",
+          "toMarker",
+          "everyMs",
+          "atMarkers",
+          "maxFrames",
+        ] as const) {
           if (value[field] !== undefined) {
             context.addIssue({
               code: "custom",
-              message: pick("Range options require format frames or gif.", "区间参数仅适用于 frames 或 gif"),
+              message: pick("This option requires format frames or gif.", "该参数仅适用于 frames 或 gif"),
               path: [field],
             });
           }
         }
       }
       if (value.format !== "gif") {
-        for (const field of ["minFrameMs", "maxIdleMs", "endHoldMs", "maxBytes", "loop", "showClicks"] as const) {
+        for (const field of [
+          "minFrameMs",
+          "maxIdleMs",
+          "endHoldMs",
+          "maxBytes",
+          "loop",
+          "showClicks",
+          "strictMaxBytes",
+        ] as const) {
           if (value[field] !== undefined) {
             context.addIssue({
               code: "custom",

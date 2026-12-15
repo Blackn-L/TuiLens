@@ -1,3 +1,4 @@
+import { redactInput } from "../core/redaction.js";
 import { randomUUID } from "node:crypto";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -166,13 +167,10 @@ async function runScenarioSingle(
             const evidenceOn = spec.evidenceOnFailure === true;
             // input 步骤保持“只送达、不等待”的语义；证据用前后各一次截图，不引入额外等待条件。
             const before = evidenceOn ? await captureEvidenceScreenshot(manager, id, signal) : undefined;
+            if (before) record.evidence = { beforeScreenshot: before };
             await manager.input(id, step.action as InputAction, undefined, signal ? { signal } : {});
             const after = evidenceOn ? await captureEvidenceScreenshot(manager, id, signal) : undefined;
-            if (before || after)
-              record.evidence = {
-                ...(before ? { beforeScreenshot: before } : {}),
-                ...(after ? { afterScreenshot: after } : {}),
-              };
+            if (after) record.evidence = { ...record.evidence, afterScreenshot: after };
             break;
           }
           case "resize":
@@ -210,7 +208,7 @@ async function runScenarioSingle(
               step.region,
               {
                 ...(step.options as ClickTextOptions | undefined),
-                ...(spec.evidenceOnFailure ? { evidence: { before: true, annotateTarget: true } } : {}),
+                ...(spec.evidenceOnFailure ? { evidence: { before: true, after: true, annotateTarget: true } } : {}),
               },
               signal ? { signal } : {}
             );
@@ -280,7 +278,14 @@ async function runScenarioSingle(
       }
     }
     // 成功场景不留孤儿截图；失败场景保留 evidence 供报告与排障使用。
-    if (result.pass) await discardScenarioEvidence(result.steps);
+    if (result.pass && spec.evidenceOnFailure) {
+      try {
+        await discardScenarioEvidence(result.steps, spec);
+      } catch (error) {
+        result.pass = false;
+        result.cleanupError = errorRecord(error);
+      }
+    }
     await writeFile(result.reportPath, JSON.stringify(result, null, 2), { mode: 0o600 });
   }
   return result;
@@ -313,14 +318,28 @@ async function captureEvidenceScreenshot(
   }
 }
 
-async function discardScenarioEvidence(steps: ScenarioResult["steps"]): Promise<void> {
+async function discardScenarioEvidence(steps: ScenarioResult["steps"], spec: ScenarioSpec): Promise<void> {
   for (const step of steps) {
     const evidence = step.evidence;
     if (!evidence) continue;
-    for (const shot of [evidence.beforeScreenshot, evidence.afterScreenshot, evidence.annotatedScreenshot]) {
-      if (shot) await rm(shot.path, { force: true }).catch(() => undefined);
+    const original = spec.steps[step.index];
+    const requested = original?.type === "clickText" ? original.options?.evidence : undefined;
+    // Keep exactly what a direct clickText call with the step's own options would return.
+    const keep = {
+      beforeScreenshot: requested?.before || requested?.annotateTarget,
+      afterScreenshot: requested?.after,
+      annotatedScreenshot: requested?.annotateTarget,
+    };
+    for (const key of ["beforeScreenshot", "afterScreenshot", "annotatedScreenshot"] as const) {
+      const shot = evidence[key];
+      if (!shot || keep[key]) continue;
+      await rm(shot.path, { force: true });
+      if (key !== "annotatedScreenshot" && shot.path.endsWith(".png")) {
+        await rm(shot.path.slice(0, -4) + ".json", { force: true });
+      }
+      delete evidence[key];
     }
-    delete step.evidence;
+    if (!Object.keys(evidence).length) delete step.evidence;
   }
 }
 
@@ -400,9 +419,16 @@ function describeStep(step: ScenarioSpec["steps"][number]): string {
   const value = (() => {
     switch (step.type) {
       case "input": {
-        const action = step.action as InputAction & { text?: string; key?: string; x?: number; y?: number };
-        const target = action.text ?? action.key ?? "";
-        return `input ${action.type}${target ? ` ${JSON.stringify(target.slice(0, 80))}` : ""}`;
+        const action = redactInput(step.action as InputAction);
+        const summary =
+          action.type === "key"
+            ? JSON.stringify(action.key.slice(0, 80))
+            : "text" in action
+              ? action.text
+              : action.type === "raw"
+                ? action.data
+                : undefined;
+        return ["input", action.type, summary].filter(Boolean).join(" ");
       }
       case "resize":
         return `resize ${step.cols}x${step.rows}`;

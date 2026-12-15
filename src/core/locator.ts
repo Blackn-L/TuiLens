@@ -17,76 +17,81 @@ export function findText(
   const area = region ?? { x: 0, y: 0, width: snapshot.cols, height: snapshot.rows };
   regionWithin(area, snapshot.cols, snapshot.rows);
   const matches: TextMatch[] = [];
-  const rightEdge = area.x + area.width;
   for (let y = area.y; y < area.y + area.height; y += 1) {
-    const line = snapshot.cells[y] ?? [];
-    let content = "";
-    let uniform = true;
-    for (let x = area.x; x < rightEdge; x += 1) {
-      const cell = line[x];
-      if (!cell || cell.width === 0) {
-        uniform = false;
-        continue;
-      }
-      const value = cell.text || " ";
-      // 区域不得纳入被右边界截断的宽字符。
-      if (x + cell.width > rightEdge) {
-        uniform = false;
-        continue;
-      }
-      if (cell.width !== 1 || value.length !== 1) uniform = false;
-      content += value;
-    }
-    let offset = content.indexOf(text);
-    if (offset < 0) continue;
-    if (uniform) {
-      for (; offset >= 0; offset = content.indexOf(text, offset + 1)) {
-        const start = area.x + offset;
-        const end = start + text.length;
-        if (matchesStyle(line, start, end, options.style)) {
-          matches.push({ text, region: { x: start, y, width: text.length, height: 1 } });
+    const line = snapshot.cells[y];
+    if (!line) continue;
+    scanTextLine(
+      text,
+      area,
+      (x) => line[x],
+      (start, end) => {
+        if (options.style) {
+          for (let x = start; x < end; x++) {
+            const cell = line[x];
+            if (!cell || !matchesCellStyle(cell, options.style)) return;
+          }
         }
-      }
-      continue;
-    }
-    // 仅在命中且包含宽字符/多码元字素时构建字符到列坐标的映射，避免未命中行产生数组分配。
-    const starts: number[] = [];
-    const ends: number[] = [];
-    for (let x = area.x; x < rightEdge; x += 1) {
-      const cell = line[x];
-      if (!cell || cell.width === 0 || x + cell.width > rightEdge) continue;
-      const value = cell.text || " ";
-      const cellEnd = x + Math.max(1, cell.width);
-      for (let i = 0; i < value.length; i += 1) {
-        starts.push(x);
-        ends.push(cellEnd);
-      }
-    }
-    for (; offset >= 0; offset = content.indexOf(text, offset + 1)) {
-      const start = starts[offset];
-      const end = ends[offset + text.length - 1];
-      if (start !== undefined && end !== undefined && matchesStyle(line, start, end, options.style)) {
         matches.push({ text, region: { x: start, y, width: end - start, height: 1 } });
       }
-    }
+    );
   }
   return selectMatches(matches, options);
 }
 
-function matchesStyle(row: TerminalCell[], start: number, end: number, style?: MatchStyle): boolean {
-  if (!style) return true;
-  // 覆盖匹配范围的每个字符格，包括宽字符续格；反色时匹配用户实际看到的前景背景。
-  for (let x = start; x < end; x += 1) {
-    const cell = row[x];
-    if (!cell) return false;
-    const fg = cell.inverse ? cell.bg : cell.fg;
-    const bg = cell.inverse ? cell.fg : cell.bg;
-    if (style.fg !== undefined && fg.toLowerCase() !== style.fg.toLowerCase()) return false;
-    if (style.bg !== undefined && bg.toLowerCase() !== style.bg.toLowerCase()) return false;
-    if (style.bold !== undefined && cell.bold !== style.bold) return false;
-    if (style.italic !== undefined && cell.italic !== style.italic) return false;
-    if (style.underline !== undefined && cell.underline !== style.underline) return false;
+/** A live buffer can reuse one cell. Read it before requesting another column.
+ * Only build UTF-16 offset maps for non-uniform rows containing the target. */
+export function scanTextLine(
+  text: string,
+  area: Region,
+  at: (x: number) => Pick<TerminalCell, "text" | "width"> | undefined,
+  visit: (start: number, end: number) => void
+): void {
+  if (!text) return;
+  const right = area.x + area.width;
+  let content = "";
+  let uniform = true;
+  for (let x = area.x; x < right; x++) {
+    const cell = at(x);
+    if (!cell || cell.width === 0 || x + cell.width > right) {
+      uniform = false;
+      continue;
+    }
+    const value = cell.text || " ";
+    if (cell.width !== 1 || value.length !== 1) uniform = false;
+    content += value;
   }
+  let offset = content.indexOf(text);
+  if (offset < 0) return;
+  if (uniform) {
+    for (; offset >= 0; offset = content.indexOf(text, offset + 1)) {
+      visit(area.x + offset, area.x + offset + text.length);
+    }
+    return;
+  }
+  const starts: number[] = [];
+  const ends: number[] = [];
+  for (let x = area.x; x < right; x++) {
+    const cell = at(x);
+    if (!cell || cell.width === 0 || x + cell.width > right) continue;
+    const value = cell.text || " ";
+    for (let i = 0; i < value.length; i++) {
+      starts.push(x);
+      ends.push(x + cell.width);
+    }
+  }
+  for (; offset >= 0; offset = content.indexOf(text, offset + 1)) {
+    visit(starts[offset]!, ends[offset + text.length - 1]!);
+  }
+}
+
+export function matchesCellStyle(cell: Omit<TerminalCell, "x" | "y" | "text" | "width">, style: MatchStyle): boolean {
+  const fg = cell.inverse ? cell.bg : cell.fg;
+  const bg = cell.inverse ? cell.fg : cell.bg;
+  if (style.fg !== undefined && fg.toLowerCase() !== style.fg.toLowerCase()) return false;
+  if (style.bg !== undefined && bg.toLowerCase() !== style.bg.toLowerCase()) return false;
+  if (style.bold !== undefined && cell.bold !== style.bold) return false;
+  if (style.italic !== undefined && cell.italic !== style.italic) return false;
+  if (style.underline !== undefined && cell.underline !== style.underline) return false;
   return true;
 }
 

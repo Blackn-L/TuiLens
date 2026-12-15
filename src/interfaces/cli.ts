@@ -1,175 +1,17 @@
 #!/usr/bin/env node
 import { parseArgs } from "node:util";
-import { resolve } from "node:path";
+import { assertDistinctFiles } from "../core/file-identity.js";
+import { helpText } from "./cli-help.js";
+import { writeJunit, writeHtml, runReport } from "./cli-reports.js";
+import { parseCommandOptions, readOptionalInteger, runExport, normalizeMethod } from "./cli-options.js";
 import { errorRecord, TuiLensError } from "../core/errors.js";
 import { isDaemonUnavailable, request } from "../transport/client.js";
 import { methodSchemas, type Method } from "./schemas.js";
 import { readBoundedFile } from "../core/bounded-file.js";
 import { VERSION } from "../version.js";
-import { pick, resolveLocale } from "../core/i18n.js";
 import { isSupportedNode, unsupportedNodeMessage } from "../core/node-version.js";
 import { buildMcpConfig, buildMcpSetupPrompt } from "./mcp-config.js";
 import { anchorRequestPaths } from "./request-paths.js";
-import type { PerfRunResult } from "../perf/runner.js";
-import type { ScenarioRunResult } from "../scenario/runner.js";
-
-const HELP_EN = `TuiLens ${VERSION} - terminal observation and control for agents
-
-Usage: tuilens <command> [session-id] [options]
-All results are JSON; coordinates are zero-based character cells.
-
-launch --cwd <path> [--terminal-profile kitty|wezterm|...|<JSON>]
-       [--renderer headless|dom|webgl] [--record]
-       [--clipboard off|write-only|read-write]
-       [--protocol-replies auto|forward|suppress] [--protocol-reply-latency 250] -- <program> [args...]
-                                     headless is the default; dom/webgl activate Chromium on demand
-launch --json <JSON>                 also accepts --file <path> or --stdin
-list [--all]                         list CLI sessions or inventory the shared daemon
-handoff <id>                         issue a one-time token for a CLI-owned session
-adopt --stdin                         read a JSON object with id and token to transfer a session to the CLI
-observe <id> [--view compact|diff|full|cells] [--from-frame <id>] [--screenshot] [--show-cursor] [--region x,y,w,h]
-type <id> <text> [--delay-ms 0]      send text without submitting; --delay-ms types one grapheme at a time
-paste <id> <text>                    use negotiated bracketed paste
-key <id> Enter                       send a key or chord such as Ctrl+a
-click <id> <x> <y>                   click a character cell
-click-text <id> <text> [--nth 0]     require a unique match by default; JSON supports hitbox/point/offset
-drag <id> <x1> <y1> <x2> <y2>        drag between cells; supports --shift/--ctrl/--alt
-mouse-down / mouse-up <id> <x> <y>   press or release a mouse button
-scroll <id> <x> <y> <up|down> [count] [--page]  scroll by line or page at a cell
-scroll <id> <x> <y> --top / --bottom            jump to the start/end of scrollback
-resize <id> <cols> <rows>            resize; wait separately for application layout
-find <id> <text> [--region x,y,w,h]  locate wide-character text
-wait <id> --text <text> [--region x,y,w,h] [--timeout 10000]
-wait <id> --stable 250               wait for text and style stability
-wait --json '{"id":"…","conditions":[…]}'  combine conditions with AND
-input --json '{"id":"…","action":{…}}'    full low-level input interface
-input-wait <id> <text> [--text expected] [--timeout 10000] [--screenshot] [--delay-ms 0]
-                                        send one input and wait for a visible result; no automatic retry
-metrics <id>                         counters without screenshots or full-screen reads
-compare <id> --baseline <PNG> [--region x,y,w,h] [--show-cursor]  generate a visual diff and report
-replay <recording> [--speed 0] [--at-ms <ms>] [--at-event <n>] [--no-screenshot]
-                                      replay output offline; does not execute input or programs
-                                      --at-ms/--at-event stop at a timeline point; --no-screenshot skips Chromium
-doctor                               diagnose runtime, browser, PTY, storage and daemon state
-probe [--font-file <path>] [--font-family <css>] [--strict-font]
-                                     render fixed glyph samples and report font/grid fingerprints
-watch <id> [--interval 250] [--timeout 0] [--control]  daemon-pushed JSONL screen stream; --control forwards terminal input
-watch <id> --mode events [--no-output] [--no-input] [--include-input-text]
-                                      stream raw ANSI output, redacted input, resize, marker and exit events
-mark <id> <name> [--label <text>] [--data <JSON>]  add a bounded marker to an active recording
-export <recording> --format cast|frames|gif --out <path> [--every-ms <ms>] [--at-markers]
-                                      [--from-ms <ms>|--from-marker <name>] [--to-ms <ms>|--to-marker <name>]
-                                      [--min-frame-ms 80] [--max-idle-ms 1500] [--end-hold-ms 1000]
-                                      [--max-frames 200] [--max-bytes <bytes>] [--loop 0] [--show-clicks]
-                                      [--no-input-markers] [--include-input-text]
-                                      export asciicast v2 (.cast), bounded PNG frames or an animated GIF
-                                      range flags apply to frames and gif; --loop=-1 disables looping
-                                      --show-clicks marks click landing points; gif only
-scenario --file <JSON> [--html <path>] [--junit <path>]
-                                     run a declarative scenario, retain failure evidence and release the session
-                                     the spec may include profiles:[...] to run a terminal matrix
-perf --file <JSON> [--baseline <JSON>] [--write-baseline <JSON>] [--html <path>]
-       [--max-regression 0.15] [--allow-env-mismatch]
-                                     performance scenario: multi-round sampling, process-tree memory,
-                                     baseline comparison and regression gating
-                                     the spec may include profiles:[...] for a comparison table
-close <id>                           release one session
-shutdown                             close all sessions and stop the local service (run before a Windows global upgrade)
-mcp                                  start the MCP stdio interface
-mcp-config [--client json|codex|claude-code|cursor|gemini] [--mode global|npx|absolute]
-               [--prompt]
-                                     print copy-paste MCP client configuration;
-                                     --prompt prints a setup prompt to paste into an agent
-report <result.json|recording.jsonl> --out <report.html>
-                                     render a zero-dependency offline evidence report
-
-Environment: TUILENS_HOME sets runtime data; TUILENS_BROWSER_PATH selects Chrome/Chromium;
-TUILENS_FONT_FILE pins a screenshot font file; TUILENS_FONT_FAMILY overrides the fallback stack;
-TUILENS_LANG selects en or zh-CN (default: en); TUILENS_PTY_WORKER=1 isolates node-pty;
-TUILENS_IPC_TIMEOUT_MS optionally bounds IPC waits (default: no fixed cap).
-The local IPC service starts automatically on first use. Observation has overhead and is not a zero-cost performance probe.
-`;
-
-const HELP_ZH = `TuiLens ${VERSION} — 面向 Agent 的终端观察与操作
-
-用法：tuilens <命令> [会话 ID] [参数]
-所有结果为 JSON；坐标从 0 起算、以字符格计量。
-
-launch --cwd <路径> [--terminal-profile kitty|wezterm|...|<JSON>]
-       [--renderer headless|dom|webgl] [--record]
-       [--clipboard off|write-only|read-write]
-       [--protocol-replies auto|forward|suppress] [--protocol-reply-latency 250] -- <程序> [参数...]
-                                     默认 headless；dom/webgl 按需激活 Chromium
-launch --json <JSON>                 也可使用 --file <文件> 或 --stdin
-list [--all]                        列出 CLI 会话，或查看共享 daemon 的会话概况
-handoff <id>                        为 CLI 持有的会话签发一次性交接令牌
-adopt --stdin                       从标准输入读取含 id 和 token 的 JSON 对象，将会话交给 CLI
-observe <id> [--view compact|diff|full|cells] [--from-frame <id>] [--screenshot] [--show-cursor] [--region x,y,w,h]
-type <id> <文本> [--delay-ms 0]      输入文本，不自动提交；--delay-ms 按完整字素逐字输入
-paste <id> <文本>                    使用已协商的括号粘贴
-key <id> Enter                      按键或 Ctrl+a 等组合键
-click <id> <x> <y>                   点击字符格
-click-text <id> <文本> [--nth 0]      默认要求唯一匹配，防止重名误点；JSON 支持 hitbox/point/offset
-drag <id> <x1> <y1> <x2> <y2>        带坐标拖拽；支持 --shift/--ctrl/--alt
-mouse-down / mouse-up <id> <x> <y>   独立按住/松开
-scroll <id> <x> <y> <up|down> [数量] [--page]  在指定位置按行或按页滚动
-scroll <id> <x> <y> --top / --bottom         一次定位到回滚区首/尾
-resize <id> <列数> <行数>            变更尺寸，应用重排另行等待
-find <id> <文本> [--region x,y,w,h]   定位宽字符文本
-wait <id> --text <文本> [--region x,y,w,h] [--timeout 10000]
-wait <id> --stable 250               等待区域文字与样式稳定
-wait --json '{"id":"…","conditions":[…]}'  组合 AND 条件
-input --json '{"id":"…","action":{…}}'    完整低层操作接口
-input-wait <id> <文本> [--text 确认文本] [--timeout 10000] [--screenshot] [--delay-ms 0]
-                                        发送一次输入并等待可见结果，不自动重发
-metrics <id>                        无截图、无全屏读取的计数
-compare <id> --baseline <PNG> [--region x,y,w,h] [--show-cursor]  生成视觉差异和报告
-replay <录制文件> [--speed 0] [--at-ms <毫秒>] [--at-event <序号>] [--no-screenshot]
-                                      离线回放输出，不执行输入或程序
-                                      --at-ms/--at-event 停在时间轴中间点；--no-screenshot 不启动 Chromium
-doctor                               诊断运行时、浏览器、PTY、存储和 daemon 状态
-probe [--font-file <路径>] [--font-family <CSS>] [--strict-font]
-                                     渲染固定字形样本并报告字体/网格指纹
-watch <id> [--interval 250] [--timeout 0] [--control]  服务端推送的 JSONL 实时画面流；--control 转发终端输入
-watch <id> --mode events [--no-output] [--no-input] [--include-input-text]
-                                      推送原始 ANSI 输出、脱敏输入、resize、marker 与 exit 事件
-mark <id> <名称> [--label <文本>] [--data <JSON>]  向正在进行的录制写入有界业务标记
-export <录制文件> --format cast|frames|gif --out <路径> [--every-ms <毫秒>] [--at-markers]
-                                      [--from-ms <毫秒>|--from-marker <名称>] [--to-ms <毫秒>|--to-marker <名称>]
-                                      [--min-frame-ms 80] [--max-idle-ms 1500] [--end-hold-ms 1000]
-                                      [--max-frames 200] [--max-bytes <字节>] [--loop 0] [--show-clicks]
-                                      [--no-input-markers] [--include-input-text]
-                                      导出 asciicast v2（.cast）、有上限的 PNG 序列帧或动图 GIF
-                                      区间参数适用于 frames 与 gif；--loop=-1 表示不循环
-                                      --show-clicks 叠加点击落点标记，仅适用于 gif
-scenario --file <JSON> [--html <路径>] [--junit <路径>]
-                                     执行声明式场景，失败留证并释放会话
-                                    规格可含 profiles:[...]，按终端 profile 运行矩阵
-perf --file <JSON> [--baseline <JSON>] [--write-baseline <JSON>] [--html <路径>]
-       [--max-regression 0.15] [--allow-env-mismatch]
-                                     性能场景：多轮采样、进程树内存、基线比较与劣化判定
-                                    规格可含 profiles:[...]，输出按 profile 的对比表
-close <id>                          释放一个会话
-shutdown                            关闭所有会话并停止本机服务（Windows 全局升级前运行）
-mcp                                 启动 MCP stdio 接口
-mcp-config [--client json|codex|claude-code|cursor|gemini] [--mode global|npx|absolute]
-               [--prompt]
-                                     输出可直接复制的 MCP 客户端配置；
-                                     --prompt 输出一段可粘贴给 Agent 的接入提示词
-report <结果.json|录制.jsonl> --out <报告.html>
-                                     离线生成零外部依赖的证据报告
-
-环境：TUILENS_HOME 指定运行数据；TUILENS_BROWSER_PATH 指定 Chrome/Chromium；
-TUILENS_FONT_FILE 固定截图字体文件；TUILENS_FONT_FAMILY 覆盖回退字体栈；
-TUILENS_LANG 选择 en 或 zh-CN（默认 en）；TUILENS_PTY_WORKER=1 隔离 node-pty；
-TUILENS_IPC_TIMEOUT_MS 可限制 IPC 等待（默认不设固定上限）。
-首次使用自动启动本机 IPC 服务。功能观察有开销，不能当作零开销性能探针。
-`;
-
-function helpText(): string {
-  return resolveLocale() === "zh-CN" ? HELP_ZH : HELP_EN;
-}
-
 async function main(): Promise<void> {
   if (!isSupportedNode()) {
     process.stderr.write(`${unsupportedNodeMessage()}\n`);
@@ -213,6 +55,7 @@ async function main(): Promise<void> {
     return;
   }
   if (command === "doctor") {
+    parseArgs({ args: rest, options: {} });
     const { runDoctor } = await import("../doctor.js");
     const data = await runDoctor();
     process.stdout.write(JSON.stringify({ ok: true, data }) + "\n");
@@ -249,94 +92,14 @@ async function main(): Promise<void> {
   }
   const separator = rest.indexOf("--");
   const program = separator >= 0 ? rest.slice(separator + 1) : [];
-  const { values, positionals } = parseArgs({
-    args: separator >= 0 ? rest.slice(0, separator) : rest,
-    allowPositionals: true,
-    options: {
-      json: { type: "string" },
-      file: { type: "string" },
-      stdin: { type: "boolean" },
-      cwd: { type: "string" },
-      cols: { type: "string" },
-      rows: { type: "string" },
-      env: { type: "string", multiple: true },
-      "color-mode": { type: "string" },
-      "terminal-profile": { type: "string" },
-      view: { type: "string" },
-      "from-frame": { type: "string" },
-      text: { type: "string" },
-      region: { type: "string" },
-      stable: { type: "string" },
-      timeout: { type: "string" },
-      interval: { type: "string" },
-      control: { type: "boolean" },
-      all: { type: "boolean" },
-      absent: { type: "boolean" },
-      exited: { type: "boolean" },
-      renderer: { type: "string" },
-      record: { type: "boolean" },
-      baseline: { type: "string" },
-      threshold: { type: "string" },
-      "max-diff": { type: "string" },
-      speed: { type: "string" },
-      "allow-truncated": { type: "boolean" },
-      "at-ms": { type: "string" },
-      "at-event": { type: "string" },
-      "no-screenshot": { type: "boolean" },
-      nth: { type: "string" },
-      unique: { type: "boolean" },
-      shift: { type: "boolean" },
-      ctrl: { type: "boolean" },
-      alt: { type: "boolean" },
-      page: { type: "boolean" },
-      top: { type: "boolean" },
-      bottom: { type: "boolean" },
-      frame: { type: "string" },
-      "after-frame": { type: "string" },
-      "protocol-replies": { type: "string" },
-      "protocol-reply-latency": { type: "string" },
-      clipboard: { type: "string" },
-      "show-cursor": { type: "boolean" },
-      screenshot: { type: "boolean" },
-      "write-baseline": { type: "string" },
-      "max-regression": { type: "string" },
-      junit: { type: "string" },
-      "allow-env-mismatch": { type: "boolean" },
-      html: { type: "string" },
-      mode: { type: "string" },
-      "no-output": { type: "boolean" },
-      "no-input": { type: "boolean" },
-      "include-input-text": { type: "boolean" },
-      label: { type: "string" },
-      data: { type: "string" },
-      format: { type: "string" },
-      out: { type: "string" },
-      "every-ms": { type: "string" },
-      "at-markers": { type: "boolean" },
-      "no-input-markers": { type: "boolean" },
-      "from-ms": { type: "string" },
-      "to-ms": { type: "string" },
-      "from-marker": { type: "string" },
-      "to-marker": { type: "string" },
-      "min-frame-ms": { type: "string" },
-      "max-idle-ms": { type: "string" },
-      "end-hold-ms": { type: "string" },
-      "max-frames": { type: "string" },
-      "max-bytes": { type: "string" },
-      loop: { type: "string" },
-      "show-clicks": { type: "boolean" },
-      "delay-ms": { type: "string" },
-    },
-  });
-  // --delay-ms 只对 text 输入有意义；其他命令显式拒绝，避免悄悄吞参。
+  const { values, positionals } = parseCommandOptions(command, separator >= 0 ? rest.slice(0, separator) : rest);
   const delayMs = readOptionalInteger(values, "delay-ms", "--delay-ms");
-  if (delayMs !== undefined && command !== "type" && command !== "input-wait") {
-    throw new TuiLensError(
-      "INVALID_ARGUMENT",
-      "--delay-ms 仅适用于 type 或 input-wait",
-      { command },
-      "--delay-ms applies only to type or input-wait."
-    );
+  const outputs = [values.html, values.junit, values["write-baseline"]].filter((v) => v !== undefined);
+  for (const [index, out] of outputs.entries()) {
+    if (!out.trim()) throw new TuiLensError("INVALID_ARGUMENT", "输出路径不能为空");
+    if (values.file) await assertDistinctFiles(values.file, out);
+    if (values.baseline && out !== values["write-baseline"]) await assertDistinctFiles(values.baseline, out);
+    for (const previous of outputs.slice(0, index)) await assertDistinctFiles(previous, out);
   }
   if (command === "export") {
     await runExport(positionals[0], values);
@@ -386,6 +149,19 @@ async function main(): Promise<void> {
       content = Buffer.concat(chunks).toString("utf8");
     }
     params = JSON.parse(content ?? "{}");
+    if (method === "launch" && values.clipboard !== undefined) {
+      const launch = methodSchemas.launch.safeParse(params);
+      if (!launch.success) throw new TuiLensError("INVALID_ARGUMENT", "启动参数不合法", launch.error.issues);
+      if (launch.data.clipboard !== undefined && launch.data.clipboard !== values.clipboard) {
+        throw new TuiLensError(
+          "INVALID_ARGUMENT",
+          "--clipboard 与 JSON 策略冲突",
+          undefined,
+          "--clipboard conflicts with the JSON policy."
+        );
+      }
+      params = { ...launch.data, clipboard: values.clipboard };
+    }
     if (method === "scenario") params = { specification: params };
     if (method === "perf") {
       params = {
@@ -673,7 +449,18 @@ async function main(): Promise<void> {
     }
   }
   if ((method === "input" || method === "inputAndWait") && values.frame !== undefined) {
-    params = { ...(params as object), guard: { frameId: Number(values.frame) } };
+    const parsed = methodSchemas[method].safeParse(params);
+    if (!parsed.success) throw new TuiLensError("INVALID_ARGUMENT", "输入参数不合法", parsed.error.issues);
+    const frameId = readOptionalInteger(values, "frame", "--frame");
+    const { guard } = parsed.data;
+    if (guard?.frameId !== undefined && guard.frameId !== frameId)
+      throw new TuiLensError(
+        "INVALID_ARGUMENT",
+        "--frame 与 guard.frameId 冲突",
+        undefined,
+        "--frame conflicts with guard.frameId."
+      );
+    params = { ...parsed.data, guard: { ...guard, frameId } };
   }
   params = anchorRequestPaths(method, params, values.cwd);
   if (method === "releaseOwned" || method === "releaseAcquisition" || !Object.hasOwn(methodSchemas, method)) {
@@ -695,169 +482,12 @@ async function main(): Promise<void> {
     if (method !== "shutdown" || !isDaemonUnavailable(error)) throw error;
     data = { stopped: true, alreadyStopped: true };
   }
+  if (method === "scenario" || method === "perf") {
+    if (values.html !== undefined) await writeHtml(values.html, method, data);
+    if (values.junit !== undefined) await writeJunit(values.junit, method, data);
+  }
   process.stdout.write(JSON.stringify({ ok: true, data }) + "\n");
-  if (values.html !== undefined) {
-    if (method !== "scenario" && method !== "perf") {
-      throw new TuiLensError(
-        "INVALID_ARGUMENT",
-        "--html 只适用于 scenario 或 perf",
-        undefined,
-        "--html is only valid for scenario or perf."
-      );
-    }
-    await writeHtml(values.html, method, data);
-  }
-  if (values.junit) await writeJunit(values.junit, method, data);
   if (data && typeof data === "object" && "pass" in data && data.pass === false) process.exitCode = 1;
-}
-
-/**
- * 把场景或性能结果写成 JUnit XML，方便 CI 直接展示每一步。
- * 报告写出失败不应改变命令本身的判定结果，但要报错退出。
- */
-async function writeJunit(path: string, method: string, data: unknown): Promise<void> {
-  const { renderJunit, failureOf } = await import("../testing/junit.js");
-  const { mkdir, writeFile } = await import("node:fs/promises");
-  const { dirname, resolve } = await import("node:path");
-  const suites: Parameters<typeof renderJunit>[0] = [];
-  if (method === "scenario") {
-    const result = data as {
-      pass: boolean;
-      matrix?: boolean;
-      runs?: unknown[];
-      terminalProfile?: string;
-      steps: { index: number; type: string; name?: string; elapsedMs: number; error?: unknown }[];
-    };
-    const appendScenario = (run: typeof result, suffix = ""): void => {
-      suites.push({
-        name: `tuilens-scenario${suffix}`,
-        cases: run.steps.map((step) => ({
-          name: `${step.index + 1}. ${step.type}${step.name ? ` (${step.name})` : ""}`,
-          className: "scenario",
-          timeMs: step.elapsedMs,
-          ...(step.error ? { failure: failureOf(step.error) } : {}),
-        })),
-      });
-    };
-    if (result.matrix === true && Array.isArray(result.runs)) {
-      for (const [index, item] of result.runs.entries()) {
-        const run = item as typeof result;
-        appendScenario(run, `:${run.terminalProfile ?? index + 1}`);
-      }
-    } else appendScenario(result);
-  } else if (method === "perf") {
-    const result = data as {
-      pass: boolean;
-      matrix?: boolean;
-      runs?: unknown[];
-      profile?: string;
-      error?: unknown;
-      metrics: { phase: string; name: string; elapsedMs: { p50: number; p95: number; count: number } }[];
-      regressions: string[];
-      errors: { round: number; error: unknown }[];
-    };
-    const appendPerf = (run: typeof result, suffix = ""): void => {
-      suites.push({
-        name: `tuilens-perf${suffix}`,
-        cases:
-          run.error !== undefined
-            ? [
-                {
-                  name: `profile ${run.profile ?? suffix}`,
-                  className: "perf",
-                  timeMs: 0,
-                  failure: failureOf(run.error),
-                },
-              ]
-            : [
-                ...run.metrics.map((metric) => ({
-                  name: `${metric.phase}/${metric.name} p50=${metric.elapsedMs.p50}ms`,
-                  className: "perf",
-                  timeMs: metric.elapsedMs.p50,
-                  output: `samples=${metric.elapsedMs.count} p50=${metric.elapsedMs.p50}ms p95=${metric.elapsedMs.p95}ms`,
-                })),
-                ...run.errors.map((item) => ({
-                  name: `round ${item.round}`,
-                  className: "perf",
-                  timeMs: 0,
-                  failure: failureOf(item.error),
-                })),
-                ...run.regressions.map((text) => ({
-                  name: `regression: ${text}`,
-                  className: "perf",
-                  timeMs: 0,
-                  failure: { message: text, type: "PerfRegression" },
-                })),
-              ],
-      });
-    };
-    if (result.matrix === true && Array.isArray(result.runs)) {
-      for (const [index, item] of result.runs.entries()) {
-        const run = item as typeof result & { environment?: { terminalProfile?: string } };
-        appendPerf(run, `:${run.profile ?? run.environment?.terminalProfile ?? index + 1}`);
-      }
-    } else appendPerf(result);
-  } else {
-    return;
-  }
-  const target = resolve(path);
-  await mkdir(dirname(target), { recursive: true, mode: 0o700 });
-  await writeFile(target, renderJunit(suites), { mode: 0o644 });
-  process.stderr.write(`${pick("JUnit report written to", "JUnit 报告已写入")} ${target}\n`);
-}
-
-async function writeHtml(path: string, method: "scenario" | "perf", data: unknown): Promise<void> {
-  const { renderPerfHtmlReport, renderScenarioHtmlReport, writeHtmlReport } = await import(
-    "../reporting/html-report.js"
-  );
-  const report =
-    method === "scenario"
-      ? await renderScenarioHtmlReport(data as ScenarioRunResult)
-      : await renderPerfHtmlReport(data as PerfRunResult);
-  await writeHtmlReport(path, report);
-  process.stderr.write(`${pick("HTML report written to", "HTML 报告已写入")} ${resolve(path)}\n`);
-}
-
-async function runReport(args: string[]): Promise<void> {
-  const { values, positionals } = parseArgs({
-    args,
-    allowPositionals: true,
-    options: {
-      out: { type: "string" },
-    },
-  });
-  const input = positionals[0];
-  const output = values.out;
-  if (!input) {
-    throw new TuiLensError(
-      "INVALID_ARGUMENT",
-      "report 需要输入 JSON 或录制 JSONL",
-      undefined,
-      "report requires a JSON result or JSONL recording."
-    );
-  }
-  if (!output) {
-    throw new TuiLensError(
-      "INVALID_ARGUMENT",
-      "report 需要 --out <report.html>",
-      undefined,
-      "report requires --out <report.html>."
-    );
-  }
-  const { renderEvidenceFileHtmlReport, writeHtmlReport } = await import("../reporting/html-report.js");
-  const report = await renderEvidenceFileHtmlReport(input);
-  await writeHtmlReport(output, report);
-  process.stdout.write(
-    JSON.stringify({
-      ok: true,
-      data: {
-        path: resolve(output),
-        kind: report.manifest.kind,
-        inlineImages: report.inlineImages,
-        inlineImageBytes: report.inlineImageBytes,
-      },
-    }) + "\n"
-  );
 }
 
 /** 只读实时观察：每个变化帧输出一行 JSONL，不发送输入，也不会自动关闭会话。 */
@@ -993,188 +623,6 @@ async function runWatch(
   }
 }
 
-function readOptionalInteger(
-  values: Record<string, string | boolean | string[] | undefined>,
-  key: string,
-  label: string
-): number | undefined {
-  const raw = values[key];
-  if (raw === undefined) return undefined;
-  if (typeof raw !== "string") {
-    throw new TuiLensError("INVALID_ARGUMENT", `${label} 需要一个整数`, undefined, `${label} requires an integer.`);
-  }
-  if (raw.trim().length === 0) {
-    throw new TuiLensError("INVALID_ARGUMENT", `${label} 必须是整数`, undefined, `${label} must be an integer.`);
-  }
-  const value = Number(raw);
-  if (!Number.isInteger(value)) {
-    throw new TuiLensError("INVALID_ARGUMENT", `${label} 必须是整数`, undefined, `${label} must be an integer.`);
-  }
-  return value;
-}
-
-async function runExport(
-  recording: string | undefined,
-  values: Record<string, string | boolean | string[] | undefined>
-): Promise<void> {
-  if (!recording) {
-    throw new TuiLensError(
-      "INVALID_ARGUMENT",
-      "export 需要录制文件路径",
-      undefined,
-      "export requires a recording path."
-    );
-  }
-  const format = values.format;
-  if (format !== "cast" && format !== "frames" && format !== "gif") {
-    throw new TuiLensError(
-      "INVALID_ARGUMENT",
-      "--format 必须是 cast、frames 或 gif",
-      undefined,
-      "--format must be cast, frames or gif."
-    );
-  }
-  const out = values.out;
-  if (typeof out !== "string") {
-    throw new TuiLensError("INVALID_ARGUMENT", "export 需要 --out <path>", undefined, "export requires --out <path>.");
-  }
-  const fromMs = readOptionalInteger(values, "from-ms", "--from-ms");
-  const toMs = readOptionalInteger(values, "to-ms", "--to-ms");
-  const fromMarker = typeof values["from-marker"] === "string" ? values["from-marker"] : undefined;
-  const toMarker = typeof values["to-marker"] === "string" ? values["to-marker"] : undefined;
-  const range = {
-    ...(fromMs === undefined ? {} : { fromMs }),
-    ...(toMs === undefined ? {} : { toMs }),
-    ...(fromMarker === undefined ? {} : { fromMarker }),
-    ...(toMarker === undefined ? {} : { toMarker }),
-  };
-  if (
-    format === "cast" &&
-    (fromMs !== undefined || toMs !== undefined || fromMarker !== undefined || toMarker !== undefined)
-  ) {
-    throw new TuiLensError(
-      "INVALID_ARGUMENT",
-      "区间参数仅适用于 --format frames 或 gif",
-      undefined,
-      "Range flags apply only to --format frames or gif."
-    );
-  }
-  const everyMs = readOptionalInteger(values, "every-ms", "--every-ms");
-  const maxFrames = readOptionalInteger(values, "max-frames", "--max-frames");
-  const gifOnly = [
-    ["min-frame-ms", values["min-frame-ms"]],
-    ["max-idle-ms", values["max-idle-ms"]],
-    ["end-hold-ms", values["end-hold-ms"]],
-    ["loop", values.loop],
-    ["max-bytes", values["max-bytes"]],
-    ["show-clicks", values["show-clicks"]],
-  ] as const;
-  const usedGifOnly = gifOnly.find(([, value]) => value !== undefined);
-  if (format !== "gif" && usedGifOnly) {
-    throw new TuiLensError(
-      "INVALID_ARGUMENT",
-      `--${usedGifOnly[0]} 仅适用于 --format gif`,
-      { option: usedGifOnly[0] },
-      `--${usedGifOnly[0]} applies only to --format gif.`
-    );
-  }
-  if (format === "cast" && maxFrames !== undefined) {
-    throw new TuiLensError(
-      "INVALID_ARGUMENT",
-      "--max-frames 仅适用于 --format frames 或 gif",
-      undefined,
-      "--max-frames applies only to --format frames or gif."
-    );
-  }
-  const { exportRecordingFrames, exportRecordingToCast, exportRecordingToGif } = await import("../recording/export.js");
-  if (format === "cast") {
-    const result = await exportRecordingToCast(recording, out, {
-      includeInputMarkers: values["no-input-markers"] !== true,
-      includeInputText: values["include-input-text"] === true,
-    });
-    process.stdout.write(
-      JSON.stringify({
-        ok: true,
-        data: {
-          format: "cast",
-          path: result.path,
-          events: result.events,
-          markers: result.markers,
-          redacted: result.redacted,
-        },
-      }) + "\n"
-    );
-    return;
-  }
-  if (format === "frames") {
-    if (everyMs !== undefined && everyMs < 100) {
-      throw new TuiLensError(
-        "INVALID_ARGUMENT",
-        "--every-ms 必须是不小于 100 的整数",
-        undefined,
-        "--every-ms must be an integer of at least 100."
-      );
-    }
-    const result = await exportRecordingFrames(recording, out, {
-      ...range,
-      ...(everyMs === undefined ? {} : { everyMs }),
-      atMarkers: values["at-markers"] === true,
-      ...(maxFrames === undefined ? {} : { maxFrames }),
-    });
-    process.stdout.write(
-      JSON.stringify({
-        ok: true,
-        data: {
-          format: "frames",
-          outputDir: result.outputDir,
-          manifestPath: result.manifestPath,
-          frames: result.frames.length,
-          startMs: result.startMs,
-          endMs: result.endMs,
-          truncated: result.truncated,
-          sourceTruncated: result.sourceTruncated,
-        },
-      }) + "\n"
-    );
-    return;
-  }
-  const minFrameMs = readOptionalInteger(values, "min-frame-ms", "--min-frame-ms");
-  const maxIdleMs = readOptionalInteger(values, "max-idle-ms", "--max-idle-ms");
-  const endHoldMs = readOptionalInteger(values, "end-hold-ms", "--end-hold-ms");
-  const maxBytes = readOptionalInteger(values, "max-bytes", "--max-bytes");
-  const loop = readOptionalInteger(values, "loop", "--loop");
-  const result = await exportRecordingToGif(recording, out, {
-    ...range,
-    ...(everyMs === undefined ? {} : { everyMs }),
-    atMarkers: values["at-markers"] === true,
-    ...(minFrameMs === undefined ? {} : { minFrameMs }),
-    ...(maxIdleMs === undefined ? {} : { maxIdleMs }),
-    ...(endHoldMs === undefined ? {} : { endHoldMs }),
-    ...(maxFrames === undefined ? {} : { maxFrames }),
-    ...(maxBytes === undefined ? {} : { maxBytes }),
-    ...(loop === undefined ? {} : { loop }),
-    showClicks: values["show-clicks"] === true,
-  });
-  process.stdout.write(
-    JSON.stringify({
-      ok: true,
-      data: {
-        format: "gif",
-        path: result.path,
-        width: result.width,
-        height: result.height,
-        frames: result.frames,
-        durationMs: result.durationMs,
-        bytes: result.bytes,
-        startMs: result.startMs,
-        endMs: result.endMs,
-        truncated: result.truncated,
-        sourceTruncated: result.sourceTruncated,
-      },
-    }) + "\n"
-  );
-}
-
 function parseRegion(value: string) {
   const parts = value.split(",").map(Number);
   if (parts.length !== 4) {
@@ -1188,14 +636,10 @@ function parseRegion(value: string) {
   return { x: parts[0], y: parts[1], width: parts[2], height: parts[3] };
 }
 
-function normalizeMethod(command: string): string {
-  if (Object.hasOwn(methodSchemas, command)) return command;
-  if (command === "input-wait") return "inputAndWait";
-  const camel = command.replace(/-([a-z])/gu, (_match, character: string) => character.toUpperCase());
-  return Object.hasOwn(methodSchemas, camel) ? camel : command;
-}
-
 main().catch((error: unknown) => {
+  if (error instanceof Error && "code" in error && String(error.code).startsWith("ERR_PARSE_ARGS_")) {
+    error = new TuiLensError("INVALID_ARGUMENT", error.message, undefined, error.message);
+  }
   process.stdout.write(JSON.stringify({ ok: false, error: errorRecord(error) }) + "\n");
   process.exitCode = 1;
 });

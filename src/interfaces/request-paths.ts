@@ -36,6 +36,8 @@ export function anchorRequestPaths(method: string, params: unknown, explicitCwd?
   switch (method) {
     case "launch":
       return anchorLaunch(params, explicitCwd);
+    case "exportRecording":
+      return { ...params, path: absolutePath(params.path), out: absolutePath(params.out) };
     case "replay":
       return { ...params, path: absolutePath(params.path) };
     case "compare":

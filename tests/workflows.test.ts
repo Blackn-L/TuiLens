@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -240,6 +240,7 @@ test("inputAndWait evidence 与 scenario evidenceOnFailure 保留前后截图", 
     assert.ok(clickStep);
     // 失败场景：clickText 步骤保留 evidence，且文件真实存在。
     assert.ok(clickStep.evidence?.beforeScreenshot);
+    assert.ok(clickStep.evidence?.afterScreenshot);
     assert.ok(clickStep.evidence?.annotatedScreenshot);
     const annotatedInfo = await stat(clickStep.evidence.annotatedScreenshot.path);
     assert.ok(annotatedInfo.isFile() && annotatedInfo.size > 0);
@@ -247,6 +248,7 @@ test("inputAndWait evidence 与 scenario evidenceOnFailure 保留前后截图", 
     assert.ok(single.failureScreenshot);
 
     // 成功场景：evidenceOnFailure 开启时不留孤儿截图，步骤也不携带 evidence。
+    const existing = new Set(await readdir(directory));
     const passed = await manager.scenario({
       version: 1,
       evidenceOnFailure: true,
@@ -263,8 +265,96 @@ test("inputAndWait evidence 与 scenario evidenceOnFailure 保留前后截图", 
     const passedClick = passed.steps.find((step) => step.type === "clickText");
     assert.ok(passedClick);
     assert.equal(passedClick.evidence, undefined);
+    assert.deepEqual(
+      (await readdir(directory)).filter((name) => !existing.has(name)).map((name) => join(directory, name)),
+      [passed.reportPath]
+    );
   } finally {
     await manager.closeAll();
     await rm(directory, { recursive: true, force: true, maxRetries: 5 });
   }
+});
+
+test("scenario reports omit un-echoed input and finish recording after the exit step", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-marks-"));
+  const manager = new SessionManager({ artifactDir: directory });
+  t.after(async () => {
+    await manager.closeAll();
+    await rm(directory, { recursive: true, force: true });
+  });
+  const result = await manager.scenario({
+    version: 1,
+    launch: {
+      command: process.execPath,
+      args: [
+        "-e",
+        "process.stdin.setRawMode(true);process.stdin.once('data',()=>process.exit(0));console.log('\\x1b[?2004hREADY')",
+      ],
+      recording: {},
+    },
+    steps: [
+      { type: "wait", conditions: [{ kind: "text", text: "READY" }] },
+      { type: "input", action: { type: "paste", text: "PRIVATE_VALUE" } },
+      { type: "wait", conditions: [{ kind: "exited" }] },
+    ],
+  });
+  assert.ok(result.pass);
+  const file = (await readdir(directory)).find((name) => name.endsWith(".recording.jsonl"))!;
+  const lines = (await readFile(join(directory, file), "utf8"))
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  assert.equal(lines.at(-1).type, "end");
+  assert.equal(lines.at(-2).name, "step:3:pass");
+  assert.doesNotMatch(await readFile(result.reportPath, "utf8"), /PRIVATE_VALUE/);
+  const { renderScenarioHtmlReport } = await import("../src/reporting/html-report.js");
+  assert.doesNotMatch((await renderScenarioHtmlReport(result)).html, /PRIVATE_VALUE/);
+});
+
+test("a passing scenario keeps explicitly requested click evidence", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-explicit-"));
+  const manager = new SessionManager({ artifactDir: directory });
+  t.after(async () => {
+    await manager.closeAll();
+    await rm(directory, { recursive: true, force: true, maxRetries: 5 });
+  });
+  const result = await manager.scenario({
+    version: 1,
+    evidenceOnFailure: true,
+    launch: { command: process.execPath, args: [fixture], cols: 40, rows: 10 },
+    steps: [
+      { type: "wait", conditions: [{ kind: "text", text: "Run" }] },
+      { type: "clickText", text: "Run", options: { nth: 1, evidence: { after: true } } },
+    ],
+  });
+  assert.ok(!isScenarioMatrixResult(result) && result.pass);
+  const evidence = result.steps[1]?.evidence;
+  assert.ok(evidence?.afterScreenshot);
+  assert.equal(evidence.beforeScreenshot, undefined);
+  assert.equal(evidence.annotatedScreenshot, undefined);
+  assert.equal((await readdir(directory)).length, 3);
+  assert.ok((await stat(evidence.afterScreenshot.path)).isFile());
+});
+
+test("the quick-start sample clears the old drag status when exiting", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-example-"));
+  const manager = new SessionManager({ artifactDir: directory });
+  t.after(async () => {
+    await manager.closeAll();
+    await rm(directory, { recursive: true, force: true, maxRetries: 5 });
+  });
+  const { id } = await manager.launch({
+    command: process.execPath,
+    args: [join(process.cwd(), "examples", "echo-tui.mjs")],
+    cols: 80,
+    rows: 16,
+  });
+  await manager.wait(id, { conditions: [{ kind: "text", text: "READY" }] });
+  await manager.inputAndWait(id, { type: "drag", from: { x: 2, y: 3 }, to: { x: 20, y: 3 } }, undefined, {
+    conditions: [{ kind: "text", text: "DRAG_RECEIVED" }],
+  });
+  const final = await manager.inputAndWait(id, { type: "key", key: "Ctrl+q" }, undefined, {
+    conditions: [{ kind: "exited" }],
+  });
+  assert.match(final.observation.snapshot.text, /^EXIT_OK\s*$/mu);
 });

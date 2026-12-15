@@ -1,3 +1,5 @@
+import { matchesCellStyle, scanTextLine } from "../core/locator.js";
+import { regionWithin } from "../core/validation.js";
 import { createRequire } from "node:module";
 import { snapshotLineCells } from "../core/diff.js";
 import type {
@@ -832,60 +834,53 @@ export class HeadlessTerminalCore {
 
   probeText(text: string, region?: Region, style?: MatchStyle): TextProbe {
     this.assertOpen();
+    if (!text || /[\r\n]/u.test(text)) throw new TuiLensError("INVALID_ARGUMENT", "定位文本必须非空且不能跨行");
+    if (this.terminal.modes.synchronizedOutputMode) throw new TuiLensError("FRAME_PENDING", "应用的同步输出帧尚未结束");
     const buffer = this.terminal.buffer.active;
     const reusableCell = buffer.getNullCell();
     const area = region ?? { x: 0, y: 0, width: this.terminal.cols, height: this.terminal.rows };
+    regionWithin(area, this.terminal.cols, this.terminal.rows);
     const matches: TextProbe["matches"] = [];
     let count = 0;
-    const matchesStyle = (
-      line: NonNullable<ReturnType<typeof buffer.getLine>>,
-      start: number,
-      end: number
-    ): boolean => {
-      if (!style) return true;
-      for (let x = start; x < end; x += 1) {
-        const cell = line.getCell(x, reusableCell);
-        if (!cell) return false;
-        const fg = this.cellColor(cell, true);
-        const bg = this.cellColor(cell, false);
-        const shownFg = cell.isInverse() ? bg : fg;
-        const shownBg = cell.isInverse() ? fg : bg;
-        if (style.fg !== undefined && shownFg.toLowerCase() !== style.fg.toLowerCase()) return false;
-        if (style.bg !== undefined && shownBg.toLowerCase() !== style.bg.toLowerCase()) return false;
-        if (style.bold !== undefined && Boolean(cell.isBold()) !== style.bold) return false;
-        if (style.italic !== undefined && Boolean(cell.isItalic()) !== style.italic) return false;
-        if (style.underline !== undefined && Boolean(cell.isUnderline()) !== style.underline) return false;
-      }
-      return true;
-    };
-    for (let y = area.y; y < area.y + area.height; y += 1) {
+    const glyph = { text: "", width: 1 };
+    for (let y = area.y; y < area.y + area.height; y++) {
       const line = buffer.getLine(buffer.viewportY + y);
       if (!line) continue;
-      let content = "";
-      const starts: number[] = [];
-      const ends: number[] = [];
-      for (let x = area.x; x < area.x + area.width; x += 1) {
-        const cell = line.getCell(x, reusableCell);
-        if (!cell) continue;
-        const width = cell.getWidth();
-        if (width === 0) continue;
-        const value = cell.getChars() || " ";
-        if (x + width > area.x + area.width) continue;
-        for (let offset = 0; offset < value.length; offset += 1) {
-          starts.push(x);
-          ends.push(x + Math.max(1, width));
+      scanTextLine(
+        text,
+        area,
+        (x) => {
+          const cell = line.getCell(x, reusableCell);
+          if (!cell) return undefined;
+          glyph.width = cell.getWidth();
+          glyph.text = cell.getChars();
+          return glyph;
+        },
+        (start, end) => {
+          if (style) {
+            for (let x = start; x < end; x++) {
+              const cell = line.getCell(x, reusableCell);
+              if (
+                !cell ||
+                !matchesCellStyle(
+                  {
+                    fg: this.cellColor(cell, true),
+                    bg: this.cellColor(cell, false),
+                    inverse: Boolean(cell.isInverse()),
+                    bold: Boolean(cell.isBold()),
+                    italic: Boolean(cell.isItalic()),
+                    underline: Boolean(cell.isUnderline()),
+                  },
+                  style
+                )
+              )
+                return;
+            }
+          }
+          count++;
+          if (matches.length < 64) matches.push({ text, region: { x: start, y, width: end - start, height: 1 } });
         }
-        content += value;
-      }
-      for (let offset = content.indexOf(text); offset >= 0; offset = content.indexOf(text, offset + 1)) {
-        const start = starts[offset];
-        const end = ends[offset + text.length - 1];
-        if (start === undefined || end === undefined || !matchesStyle(line, start, end)) continue;
-        count += 1;
-        if (matches.length < 64) {
-          matches.push({ text, region: { x: start, y, width: end - start, height: 1 } });
-        }
-      }
+      );
     }
     return { count, matches };
   }
