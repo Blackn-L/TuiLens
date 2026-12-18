@@ -280,7 +280,7 @@ export const conditionSchema = z.discriminatedUnion("kind", [
     }),
 ]);
 export const idSchema = z.string().uuid();
-export const observeViewSchema = z.enum(["compact", "diff", "full", "cells"]);
+export const observeViewSchema = z.enum(["compact", "diff", "full", "cells", "styled"]);
 export const observeSchema = z
   .object({
     id: idSchema,

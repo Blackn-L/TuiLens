@@ -1,3 +1,4 @@
+import { diffStyleGrids } from "./styles.js";
 import type {
   CursorState,
   FrameAccessOptions,
@@ -5,6 +6,9 @@ import type {
   SnapshotDiff,
   SnapshotFrame,
   SnapshotLineChange,
+  StyleChange,
+  StyleTheme,
+  TerminalCell,
   TerminalModes,
 } from "./types.js";
 
@@ -71,8 +75,61 @@ function modesEqual(left: TerminalModes, right: TerminalModes): boolean {
   );
 }
 
+/** 把样式差异区域并入文本差异区域，得到夹紧到目标帧尺寸的并集包围盒。 */
+function unionRegion(first: Region | undefined, second: Region, cols: number, rows: number): Region {
+  if (!first) {
+    const x = Math.min(Math.max(0, second.x), cols - 1);
+    const y = Math.min(Math.max(0, second.y), rows - 1);
+    const right = Math.min(Math.max(x + 1, second.x + second.width), cols);
+    const bottom = Math.min(Math.max(y + 1, second.y + second.height), rows);
+    return { x, y, width: right - x, height: bottom - y };
+  }
+  const left = Math.min(first.x, second.x);
+  const top = Math.min(first.y, second.y);
+  const right = Math.max(first.x + first.width, second.x + second.width);
+  const bottom = Math.max(first.y + first.height, second.y + second.height);
+  const x = Math.min(Math.max(0, left), cols - 1);
+  const y = Math.min(Math.max(0, top), rows - 1);
+  return {
+    x,
+    y,
+    width: Math.min(Math.max(x + 1, right), cols) - x,
+    height: Math.min(Math.max(y + 1, bottom), rows) - y,
+  };
+}
+
+/**
+ * 为样式 diff 构造基线帧的逐列字形：优先用引擎给出的 lineCells（续格 ""），复制并补空格到 cols；
+ * 否则纯 ASCII 行可直接按字符取字形（行尾补空格），含非 ASCII 但没有 lineCells 的行保持未知 undefined。
+ */
+function baseGlyphRows(frame: SnapshotFrame): (readonly string[] | undefined)[] {
+  const rows: (readonly string[] | undefined)[] = [];
+  for (let y = 0; y < frame.rows; y += 1) {
+    const measured = frame.lineCells?.get(y);
+    if (measured) {
+      const row = new Array<string>(frame.cols);
+      for (let x = 0; x < frame.cols; x += 1) row[x] = measured[x] ?? " ";
+      rows.push(row);
+      continue;
+    }
+    const text = frame.lines[y] ?? "";
+    if (/[^\x00-\x7f]/u.test(text)) {
+      rows.push(undefined);
+      continue;
+    }
+    const row = new Array<string>(frame.cols);
+    for (let x = 0; x < frame.cols; x += 1) row[x] = text[x] ?? " ";
+    rows.push(row);
+  }
+  return rows;
+}
+
 /** Pure comparison over the bounded snapshot frames retained by ManagedSession. */
-export function diffSnapshots(base: SnapshotFrame, target: SnapshotFrame): SnapshotDiff {
+export function diffSnapshots(
+  base: SnapshotFrame,
+  target: SnapshotFrame,
+  targetCells?: readonly (readonly TerminalCell[])[]
+): SnapshotDiff {
   const changedLines: SnapshotLineChange[] = [];
   const rowCount = Math.max(base.lines.length, target.lines.length, base.rows, target.rows);
   for (let y = 0; y < rowCount; y += 1) {
@@ -105,17 +162,49 @@ export function diffSnapshots(base: SnapshotFrame, target: SnapshotFrame): Snaps
     };
   }
 
+  // 仅当两帧都带有引擎采集的样式表时才比较样式；从未开启 styled 跟踪的旧帧或自定义旧引擎退化为文本比较。
+  let styleChanges: StyleChange[] = [];
+  let styleChangesTruncated = false;
+  let styleRegion: Region | undefined;
+  let themeChanged: { before: StyleTheme; after: StyleTheme } | undefined;
+  let baselineChanged: { before: string; after: string } | undefined;
+  if (base.styleGrid && target.styleGrid) {
+    // 基线字形用于块元素完整连续游程（消失/收缩时 before 侧也必须是块字形）；行未知时内部回退目标字形。
+    const styled = diffStyleGrids(base.styleGrid, target.styleGrid, targetCells, baseGlyphRows(base));
+    styleChanges = styled.changes;
+    styleChangesTruncated = styled.truncated;
+    styleRegion = styled.region;
+    if (styled.themeChanged) {
+      themeChanged = {
+        before: { ...base.styleGrid.theme },
+        after: { ...target.styleGrid.theme },
+      };
+    }
+    // 主背景基线按小写比较；整屏/统一自绘底色的切换即使没有可读 styleChanges 也单独报告并使 unchanged=false。
+    const beforeBaseline = (base.styleGrid.baselineBackground || base.styleGrid.theme.background).toLowerCase();
+    const afterBaseline = (target.styleGrid.baselineBackground || target.styleGrid.theme.background).toLowerCase();
+    if (beforeBaseline !== afterBaseline) baselineChanged = { before: beforeBaseline, after: afterBaseline };
+  }
+  // 主题/主背景基线变化即使没有任何可读单元格变化也属于样式变化；styleChangesTruncated 只在被预算截断时出现。
+  const stylesChanged =
+    styleChanges.length > 0 || styleChangesTruncated || themeChanged !== undefined || baselineChanged !== undefined;
+  if (styleRegion) changedRegion = unionRegion(changedRegion, styleRegion, target.cols, target.rows);
+
   const resized = base.cols !== target.cols || base.rows !== target.rows;
   const cursorChanged = !cursorEqual(base.cursor, target.cursor);
   const modesDiffer = !modesEqual(base.modes, target.modes);
   return {
     baseFrameId: base.frameId,
     targetFrameId: target.frameId,
-    unchanged: changedLines.length === 0 && !resized && !cursorChanged && !modesDiffer,
+    unchanged: changedLines.length === 0 && !stylesChanged && !resized && !cursorChanged && !modesDiffer,
     ...(resized ? { resized: true } : {}),
     ...(cursorChanged ? { cursorChanged: true } : {}),
     ...(modesDiffer ? { modesChanged: true } : {}),
     changedLines,
     ...(changedRegion ? { changedRegion } : {}),
+    ...(themeChanged ? { themeChanged } : {}),
+    ...(baselineChanged ? { baselineChanged } : {}),
+    ...(styleChanges.length > 0 ? { styleChanges } : {}),
+    ...(styleChangesTruncated ? { styleChangesTruncated: true as const } : {}),
   };
 }

@@ -183,8 +183,35 @@ terminal_launch
   -> terminal_close
 ```
 
-只有明确的视觉检查才传 `screenshot:true`。可重复流程用 `terminal_scenario`，延迟或内存测量用
-`terminal_perf`。简单非交互命令仍应使用普通 shell。
+只有明确的视觉检查才传 `screenshot:true`。纯文本或识图较弱的模型建议走无浏览器的样式分支：先用
+`terminal_observe(view:"styled")` 起始，并把这次 styled 的 `snapshot.frameId` 作为样式 diff 基线保存（首次 styled 之前
+观察的 compact 帧没有样式数据）。它返回
+compact 文本、`theme` 主题默认色、`baselineBackground`（投票得到的实际主背景基线，摘要 `fg`/`bg` 相对它描述）与
+按优先级选取的有界样式摘要。只有完整成功的 styled 调用才提交跟踪；失败、被取消或超时（包括 pending 截图/落盘写入
+期间取消或超时）都不会提交。装饰星点/烟花（`✦ ✨ ⭐ …`）与完全默认样式的块艺术被排除，`fg===bg` 实心渐变空格不算
+强调填充；非装饰前景-only 符号/emoji（`● ✓ ✗ 🚀`）或窄彩色块属低信号段，摘要/diff 最多接纳 24 条，不会挤占状态或
+选中高亮。随后用同一个 `frameId` 或之后任意已跟踪帧（例如 `terminal_inputAndWait` 返回的
+compact 观察）来观察样式变化：
+
+```text
+terminal_observe(view:"styled")              # 成功后开启样式跟踪；保存这次 styled 的 snapshot.frameId
+  -> terminal_inputAndWait                   # observation.snapshot.frameId 也是已跟踪帧
+  -> terminal_observe(view:"diff",
+       fromFrameId:<styled 的 frameId 或之后的已跟踪帧>)
+```
+
+`diff.styleChanges` 报告样式变化，包括选中高亮移动、仅颜色状态切换等仅样式变化；文字同时变化时同一区域可能同时
+出现在 `changedLines` 与 `styleChanges`。`diff.themeChanged` 报告 OSC 10/11 主题变化，`diff.baselineChanged` 报告
+主背景基线变化（例如整屏 app 自绘底色切换），即使没有 styleChanges 也会报告。首次成功 `styled` 之前观察的帧没有
+样式表，以它为基线只会得到纯文本 diff；需要样式 diff 时始终从 `styled` 或其后的帧开始。**成本披露**：首次 styled
+成功后，该会话后续所有观察——compact、`wait`、`inputAndWait` 与 `watch`——每帧都持续付样式采集成本。常规屏远低于
+1 ms，但大屏或逐格/逐 run 真彩色最坏可达数十 ms/帧并有瞬态分配；长会话仅需文本时不要启用 styled。保留内存仍是
+打包的每格 8 字节（500×250×16 帧约 15.3 MiB）。若 `snapshot.stylesTruncated` 为 `true`，说明摘要达到段数/字符
+预算：降级为 `view:"cells"` 读取精确逐格颜色/标志、用 `terminal_find` 或带 `style` 的 `terminal_wait` 文本条件定位
+特定文本，或截取 `region` 区域截图。像素级字形、内联图片以及低于阈值的彩色小块/符号仍需显式截图；精确逐格颜色与
+标志用 `view:"cells"`。`diff.styleChanges` 对进度块 span 按完整连续块游程分档（同字形亮/暗进度或空格未填充进度的
+小步更新只报告实际变化列），并在高优先级 text、强调填充、宽块与选中高亮之后，最多接纳 24 条低信号符号/窄块变化。
+可重复流程用 `terminal_scenario`，延迟或内存测量用 `terminal_perf`。简单非交互命令仍应使用普通 shell。
 
 ## Resources 与 Prompts
 

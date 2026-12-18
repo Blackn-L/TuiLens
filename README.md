@@ -5,7 +5,7 @@
 [![Build and tests on main](https://github.com/Blackn-L/TuiLens/actions/workflows/checks.yml/badge.svg?branch=main&event=push)](https://github.com/Blackn-L/TuiLens/actions/workflows/checks.yml?query=branch%3Amain)
 [![License](https://badgen.net/npm/license/tuilens)](https://github.com/Blackn-L/TuiLens/blob/main/LICENSE)
 
-**Terminal automation for AI agents and tests.** Run an interactive program in a real pseudoterminal (PTY), send it keys or mouse input, and read the screen it draws. Text observation works without a browser. Request a PNG when you need to check what a user would see.
+**Terminal automation for AI agents and tests.** Run an interactive program in a real pseudoterminal (PTY), send it keys or mouse input, and read the screen it draws. Text observation works without a browser, and so do color and highlight summaries (`observe.view:"styled"` plus `diff.styleChanges`). Request a PNG when you need to check what a user would see.
 
 [简体中文](README.zh-CN.md) · [Documentation](https://blackn-l.github.io/TuiLens/)
 

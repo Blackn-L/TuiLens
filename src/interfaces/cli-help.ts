@@ -14,7 +14,10 @@ launch --json <JSON>                 also accepts --file <path> or --stdin
 list [--all]                         list CLI sessions or inventory the shared daemon
 handoff <id>                         issue a one-time token for a CLI-owned session
 adopt --stdin                         read a JSON object with id and token to transfer a session to the CLI
-observe <id> [--view compact|diff|full|cells] [--from-frame <id>] [--screenshot] [--show-cursor] [--region x,y,w,h]
+observe <id> [--view compact|diff|full|cells|styled] [--from-frame <id>] [--screenshot] [--show-cursor] [--region x,y,w,h]
+                                     styled returns compact text plus theme, baselineBackground and prioritized readable style runs (colors, bold/italic/underline, inverse) without a browser;
+                                     it enables style tracking for later diff.styleChanges (later observations in this session keep paying style-collection cost; avoid for long text-only sessions);
+                                     if stylesTruncated:true use view:"cells", a raw JSON find/wait style condition (--json), or a region screenshot; exact per-cell colors use view:"cells"
 type <id> <text> [--delay-ms 0]      send text without submitting; --delay-ms types one grapheme at a time
 paste <id> <text>                    use negotiated bracketed paste
 key <id> Enter                       send a key or chord such as Ctrl+a
@@ -91,7 +94,10 @@ launch --json <JSON>                 也可使用 --file <文件> 或 --stdin
 list [--all]                        列出 CLI 会话，或查看共享 daemon 的会话概况
 handoff <id>                        为 CLI 持有的会话签发一次性交接令牌
 adopt --stdin                       从标准输入读取含 id 和 token 的 JSON 对象，将会话交给 CLI
-observe <id> [--view compact|diff|full|cells] [--from-frame <id>] [--screenshot] [--show-cursor] [--region x,y,w,h]
+observe <id> [--view compact|diff|full|cells|styled] [--from-frame <id>] [--screenshot] [--show-cursor] [--region x,y,w,h]
+                                     styled 以文本返回 compact 画面、主题默认色、baselineBackground 与按信号优先级选取的可读样式摘要（颜色/强调/反显），无需浏览器；
+                                     会开启会话样式跟踪供后续 diff.styleChanges 使用（该会话后续观察持续付样式采集成本；长会话仅需文本时不要启用）；
+                                     若 stylesTruncated:true，改用 view:"cells"、用 --json 传样式条件的 find/wait，或区域截图；精确逐格颜色用 view:"cells"
 type <id> <文本> [--delay-ms 0]      输入文本，不自动提交；--delay-ms 按完整字素逐字输入
 paste <id> <文本>                    使用已协商的括号粘贴
 key <id> Enter                      按键或 Ctrl+a 等组合键

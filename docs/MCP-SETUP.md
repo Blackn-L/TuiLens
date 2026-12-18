@@ -190,9 +190,44 @@ terminal_launch
   -> terminal_close
 ```
 
-Pass `screenshot:true` only for an explicit visual check. Use `terminal_scenario` for repeatable flows
-and `terminal_perf` for latency or memory measurements. A normal shell remains the right choice for
-simple non-interactive commands.
+Pass `screenshot:true` only for an explicit visual check. Text-only models or models with weaker vision should use
+the browser-free style branch instead: start with `terminal_observe(view:"styled")` and remember THAT
+`snapshot.frameId` as the style-diff baseline (a compact frame observed before the first styled has no style data).
+A successful `styled` observation returns compact text, `theme` default colors, `baselineBackground` (the voted main
+background that summary `fg`/`bg` descriptors use) and a prioritized, bounded style summary, and turns on style tracking
+for the rest of the session. Only a fully successful styled call commits tracking; failed, cancelled or timed-out calls
+(including cancellation/timeout during pending screenshot or artifact writes) do not. Decorative star/firework glyphs
+(`✦ ✨ ⭐ …`) and completely default-styled block art are excluded, `fg===bg` solid gradient spaces are not emphasis
+fills, and non-decorative foreground-only symbols/emoji (`● ✓ ✗ 🚀`) or narrow colored blocks are low-signal runs capped
+at 24 per summary/diff so they cannot crowd out status or selection highlights. Then send input
+and inspect style changes with the same `frameId` or any later tracked frame — for example the compact observation
+returned by `terminal_inputAndWait`:
+
+```text
+terminal_observe(view:"styled")              # enables style tracking on success; remember THIS snapshot.frameId
+  -> terminal_inputAndWait                   # observation.snapshot.frameId is a tracked frame too
+  -> terminal_observe(view:"diff",
+       fromFrameId:<the styled frameId or a later tracked frame>)
+```
+
+`diff.styleChanges` reports style changes, including style-only changes such as a moved selection highlight or a
+color-only status toggle; when text changes as well, the same area may appear in both `changedLines` and
+`styleChanges`. `diff.themeChanged` reports OSC 10/11 theme changes and `diff.baselineChanged` reports main-background
+baseline changes (for example a whole-screen app-painted background switch), even when there are no style changes. A
+frame observed before the first successful `styled` has no style grid, so a diff based on it stays text-only; for style
+diffs always start from `styled` or a later frame. **Cost disclosure:** after the first styled observation, every later
+observation in that session — compact, `wait`, `inputAndWait` and `watch` — keeps paying style-collection cost each
+frame. Typical screens are well under a millisecond, but large screens or per-cell/per-run truecolor can cost tens of
+milliseconds per frame with transient allocations; do not enable styled for long sessions that only need text.
+Retained memory stays packed (~8 bytes per cell; 500×250×16 frames ≈ 15.3 MiB). If `snapshot.stylesTruncated` is `true`,
+the summary hit its run/character budget: fall back to `view:"cells"` for exact per-cell colors and flags, use
+`terminal_find` or a `terminal_wait` text condition with `style` to target specific text, or capture a `region`
+screenshot. Pixel-level glyphs, inline images and small colored blocks/symbols below the thresholds still require an
+explicit screenshot; exact per-cell colors and flags come from `view:"cells"`. `diff.styleChanges` also grades progress
+block spans by their complete contiguous block runs (so incremental bright/dark progress updates report only changed
+columns) and admits at most 24 low-signal symbol/narrow-block changes after higher-priority text, emphasis fills,
+wide blocks and selection highlights. Use `terminal_scenario` for repeatable flows and `terminal_perf` for latency or memory
+measurements. A normal shell remains the right choice for simple non-interactive commands.
 
 ## Resources and prompts
 

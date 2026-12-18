@@ -27,7 +27,7 @@ npm run smoke:install
 - MCP 使用 `colorMode:"truecolor"` 启动，非法 colorMode 诊断包含收到的值。
 - 光标可见性/样式/闪烁、截图默认隐藏，以及 resize 后 PNG 网格尺寸。
 - `doctor` 的运行时、浏览器、PTY、存储和 daemon 检查，以及 daemon 幂等关闭。
-- `observe --view compact|full|cells|diff`、区域 probeText、MCP 进度/取消、可选 PTY worker、固定字形探针和 JSONL watch。
+- `observe --view compact|full|cells|styled|diff`：打包样式表（精确整数往返、调色板/RGB 填充阈值、两遍流式采集、非 ASCII 空白几何与 diff 标签）、主背景投票（只计非反显格；可见字形计票、近主题空白计票、高对比空白填充不计票、主题背景平票优先、白底 app、DevKit 类 app 底色）、`baselineBackground` 输出与各视图剥离、共享可读分类（显式着色/强调的非实心块按完整游程宽度分档、默认块艺术丢弃、装饰星点/烟花 denylist `✦ ✨ ⭐`、非装饰前景-only 符号/emoji 如 `● ✓ ✗ 🚀` 保留为低信号 35、带背景高亮的 `❯`、bold/italic/bg symbol 80/60/90、vivid/muted 前景文本、非实心强调填充 `fg!==bg`）、`MAX_LOW_SIGNAL_RUNS=24` 摘要与 diff 上限、按优先级 Top-K 的有界摘要与截断降级、可读样式变化 diff（目标字素对齐、非实心填充按完整连续范围判定增长/收缩/平移/换色、块元素按完整连续块游程分档并用 `baseGlyphs` 覆盖同字形亮/暗进度与空格未填充进度的增长/收缩/消失、装饰噪声过滤、high/low 两档准入与 24 条 low 上限及 region 规则、与 `changedLines` 重叠，如选中高亮移动与仅颜色状态切换）、按需会话样式跟踪（含 `inputAndWait` compact 基线、失败 styled 不开启跟踪、pending 截图/PNG/JSON 写入期间取消或超时也不开启）、OSC 11 `themeChanged`/`baselineChanged` 与 `after` 实际新色、整屏 app 底色切换的 `baselineChanged`、headless CLI styled 线上 JSON（省略空 `cells`）、prompt 的 frameId 分支消歧、区域 probeText、MCP 进度/取消、可选 PTY worker、固定字形探针和 JSONL watch。
 - CLI 与 MCP 的会话、图片返回及断开清理。
 - 并发启动、状态发布失败及服务重启。
 

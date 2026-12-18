@@ -2,6 +2,14 @@ import { matchesCellStyle, scanTextLine } from "../core/locator.js";
 import { regionWithin } from "../core/validation.js";
 import { createRequire } from "node:module";
 import { snapshotLineCells } from "../core/diff.js";
+import {
+  hexToRgb,
+  MIN_FILL_CONTRAST,
+  rgbChannelDiff,
+  rgbToHex,
+  snapshotStyleGrid,
+  StyleRunCollector,
+} from "../core/styles.js";
 import type {
   ClipboardPolicy,
   ClipboardState,
@@ -11,6 +19,8 @@ import type {
   Region,
   RendererKind,
   ResolvedTerminalProfile,
+  StyleGrid,
+  StyleRun,
   TerminalCell,
   TerminalEngine,
   TerminalLink,
@@ -933,6 +943,111 @@ export class HeadlessTerminalCore {
       }
       cells.push(row);
     }
+    // 按需采集有效样式：只有 options.styles===true（styled 视图或已开启样式跟踪的会话）才遍历 xterm 字符格。
+    // 默认 compact/full/cells/diff 路径完全不进入这里：不读样式、不分配样式表、不产生字段。
+    let styleGrid: StyleGrid | undefined;
+    let styleRuns: StyleRun[] | undefined;
+    let stylesTruncated = false;
+    if (options.styles === true) {
+      const cols = this.terminal.cols;
+      const rows = this.terminal.rows;
+      // OSC 10/11/110/111 已更新 this.foreground/background，主题必须反映当前默认色。
+      const theme = { foreground: this.foreground.toLowerCase(), background: this.background.toLowerCase() };
+      const defaultFg = hexToRgb(theme.foreground);
+      const defaultBg = hexToRgb(theme.background);
+      // 每次样式快照把 ≤256 项调色板转成数字色；OSC 4/104 修改后的值也随之生效。
+      const paletteRgb = this.palette.map(hexToRgb);
+      const packed = new Float64Array(cols * rows);
+      // 主背景投票（只投给主题/普通 app 底色）：反显格不投票；非反显格中有可见非空白字形的计入其有效 bg，
+      // 空白格仅在有效 bg 与 theme.background 的通道差 < MIN_FILL_CONTRAST 时计入（高对比空白填充不篡位）。
+      const backgroundVotes = new Map<number, number>();
+      // 第一遍：只写 packed 与计票，不保存 run 数组/字符串，也不构造描述符对象。
+      for (let y = 0; y < rows; y += 1) {
+        const line = buffer.getLine(buffer.viewportY + y);
+        const rowOffset = y * cols;
+        for (let x = 0; x < cols; x += 1) {
+          const cell = line?.getCell(x, reusableCell);
+          // 直接使用 xterm 数字色：RGB 取低 24 位，调色板查当次快照的数字色表，默认色用当前主题值。
+          let rawFg = defaultFg;
+          let rawBg = defaultBg;
+          let inverse = false;
+          let flags = 0;
+          if (cell) {
+            if (cell.isFgRGB()) rawFg = cell.getFgColor() & 0xffffff;
+            else if (cell.isFgPalette()) rawFg = paletteRgb[cell.getFgColor()] ?? defaultFg;
+            if (cell.isBgRGB()) rawBg = cell.getBgColor() & 0xffffff;
+            else if (cell.isBgPalette()) rawBg = paletteRgb[cell.getBgColor()] ?? defaultBg;
+            inverse = Boolean(cell.isInverse());
+            if (cell.isBold()) flags |= 1;
+            if (cell.isItalic()) flags |= 2;
+            if (cell.isUnderline()) flags |= 4;
+            if (inverse) flags |= 8;
+          }
+          // 反显时前景与背景互换，得到实际显示色；inverse 标志另行保留用于描述符。
+          const fg = inverse ? rawBg : rawFg;
+          const bg = inverse ? rawFg : rawBg;
+          packed[rowOffset + x] = (fg * 0x1000000 + bg) * 16 + flags;
+          if (!inverse) {
+            const visible = (cell?.getChars() ?? "").trim() !== "";
+            if (visible || rgbChannelDiff(bg, defaultBg) < MIN_FILL_CONTRAST) {
+              backgroundVotes.set(bg, (backgroundVotes.get(bg) ?? 0) + 1);
+            }
+          }
+        }
+      }
+      // 平票优先主题背景：以主题票数作为初始最大值，只接受严格更高票数的其他颜色（并列取 Map 插入序最先者）。
+      let baselineRgb = defaultBg;
+      let bestVotes = backgroundVotes.get(defaultBg) ?? 0;
+      for (const [rgb, count] of backgroundVotes) {
+        if (count > bestVotes) {
+          bestVotes = count;
+          baselineRgb = rgb;
+        }
+      }
+      const baselineBackground = rgbToHex(baselineRgb);
+      // 第二遍：复用 packed 的 code，只重新取 cell 拿 width/chars；按连续同 code 分组，在游程边界流式 push，
+      // 不缓存全屏 run（无五组 run 数组/字符串驻留）。续格（width=0）不重复输出文本，宽字符列宽仍由 lead 覆盖。
+      const collector = new StyleRunCollector(theme, baselineBackground);
+      for (let y = 0; y < rows; y += 1) {
+        const line = buffer.getLine(buffer.viewportY + y);
+        const rowOffset = y * cols;
+        collector.beginRow(y);
+        let runCode = -1;
+        let runX = 0;
+        let runWidth = 0;
+        let runText = "";
+        const flushRun = (): void => {
+          if (runCode < 0) return;
+          // 直接喂打包整数：不为每个游程解包临时 hex 对象，只有最终入选的 ≤128 个候选在 finish 转 hex。
+          collector.pushPacked(runCode, runX, runWidth, runText);
+          runCode = -1;
+          runText = "";
+        };
+        for (let x = 0; x < cols; x += 1) {
+          const code = packed[rowOffset + x]!;
+          const cell = line?.getCell(x, reusableCell);
+          const width = cell?.getWidth() ?? 1;
+          if (width === 0) continue;
+          const piece = cell?.getChars() || (width === 2 ? "  " : " ");
+          if (runCode === code && runX + runWidth === x) {
+            runWidth += width;
+            runText += piece;
+          } else {
+            flushRun();
+            runCode = code;
+            runX = x;
+            runWidth = width;
+            runText = piece;
+          }
+        }
+        flushRun();
+      }
+      styleGrid = { cols, rows, packed, theme, baselineBackground };
+      const summary = collector.finish();
+      styleRuns = summary.styles;
+      stylesTruncated = summary.truncated;
+      snapshotStyleGrid.set(options, styleGrid);
+    }
     const snapshot: TerminalSnapshot = {
       frameId,
       capturedAt: new Date().toISOString(),
@@ -957,6 +1072,12 @@ export class HeadlessTerminalCore {
     }
     const links = this.collectLinks();
     if (links.length) snapshot.links = links;
+    if (styleGrid && styleRuns) {
+      snapshot.theme = styleGrid.theme;
+      snapshot.baselineBackground = styleGrid.baselineBackground;
+      snapshot.styles = styleRuns;
+      if (stylesTruncated) snapshot.stylesTruncated = true;
+    }
     return snapshot;
   }
 
