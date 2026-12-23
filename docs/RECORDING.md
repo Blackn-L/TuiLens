@@ -80,6 +80,10 @@ Invalid values fail before any engine is created.
 The CLI works locally. Exporting `.cast` requires neither a daemon nor a browser.
 Each output, including every PNG and `frames.json`, must be distinct from the recording. This check follows symbolic links and detects hard links.
 The exporter stages files on the destination filesystem. Cancelling before completion discards staged files and preserves existing outputs.
+PNG frame and GIF export render the visual layer with WebGL first when the recording header is `headless` or `webgl`, falling back to DOM if WebGL is unavailable; a recording whose header says `dom` keeps the DOM renderer. `.cast` export never starts a browser.
+`FramesExportResult.renderer`, `GifExportResult.renderer` and the `renderer` field of `frames.json` report the actual backend observed at the end of the export (`"dom"` or `"webgl"`), read from `engine.renderer` before the engine is closed. If the WebGL context is lost and falls back to DOM mid-export, the field reports `"dom"`, but frames captured earlier may still use WebGL geometry (with different cell widths/dimensions), and a GIF keeps its canvas fixed at the first-frame size. For frames that must all share one backend, re-export in a stable environment or use explicit `renderer: "dom"`. The field is omitted for legacy custom engines that do not report a renderer.
+
+**Migration note:** recordings produced by older versions recorded the default `header.renderer` as `"headless"`. After upgrading, replay and PNG/GIF export treat `headless` (and `webgl`) as WebGL-first, so captures can have different dimensions, pixels and render fingerprints than before. To reproduce legacy DOM output, re-record with explicit `renderer: "dom"` (or run the old TuiLens version); existing DOM baselines should be regenerated or replayed with the pinned version.
 
 ### Range slicing
 

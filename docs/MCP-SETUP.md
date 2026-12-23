@@ -286,8 +286,9 @@ After restarting the client:
    `READY` in `snapshot.lines[0]`. Call `terminal_close` with the same ID to end the session.
 
 Text observation works without a browser. A screenshot request activates Chromium and reports the
-live `renderer`; if no browser is installed, the screenshot fails while text observation remains
-available.
+live `renderer`; the on-demand visual layer prefers WebGL and automatically falls back to DOM when
+WebGL is unavailable (explicit `renderer:"dom"` forces DOM). If no browser is installed, the screenshot
+fails while text observation remains available.
 
 ## Multi-agent use
 

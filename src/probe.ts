@@ -1,4 +1,5 @@
-import { createBrowserEngine } from "./engine/browser-engine.js";
+import { createBrowserEngine, selectVisualRenderer } from "./engine/browser-engine.js";
+import { TuiLensError } from "./core/errors.js";
 import type { GlyphMetric, RenderMetadata, RendererKind } from "./core/types.js";
 import { VERSION } from "./version.js";
 
@@ -83,6 +84,15 @@ export async function runProbe(
     strictFont?: boolean;
   } = {}
 ): Promise<ProbeReport> {
+  // 入口校验：JS 调用方可传任意值；非法 renderer 不能被选择策略静默映射成 webgl。
+  if (
+    options.renderer !== undefined &&
+    options.renderer !== "headless" &&
+    options.renderer !== "dom" &&
+    options.renderer !== "webgl"
+  ) {
+    throw new TuiLensError("INVALID_ARGUMENT", "renderer 必须是 headless、dom 或 webgl");
+  }
   const engine = await createBrowserEngine({
     cols: 80,
     rows: 8,
@@ -90,7 +100,8 @@ export async function runProbe(
     ...(options.fontFamily === undefined ? {} : { fontFamily: options.fontFamily }),
     ...(options.fontFile === undefined ? {} : { fontFile: options.fontFile }),
     ...(options.fontSize === undefined ? {} : { fontSize: options.fontSize }),
-    renderer: options.renderer ?? "dom",
+    // 默认反映实际默认截图渲染器（WebGL 优先，不可用回退 DOM）；显式 headless/dom/webgl 仍按策略选择。
+    renderer: selectVisualRenderer(options.renderer),
   });
   try {
     await engine.write(GLYPHS.map((glyph) => glyph.text).join(" "));

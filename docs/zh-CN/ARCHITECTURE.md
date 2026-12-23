@@ -7,8 +7,23 @@ TuiLens 提供面向 Agent 的终端运行环境。会话默认使用零浏览�
 
 `TerminalCore` 负责有序 VT 解析、帧状态、回滚区、文本探测与终端应答。`VisualRenderer`
 封装 Chromium、xterm.js DOM/WebGL 与图片插件，只在 launch 显式请求 `dom`/`webgl`、启用图片协议，
-或首次截图、视觉比较、paint 时创建。中途激活时会重放默认上限 4 MiB 的有界输出环，等待两帧绘制后
-继续双写；回放历史被截断时设置 `visualSyncDegraded`。实际 renderer 会随会话、观察和视觉元数据回传。
+或首次截图、视觉比较、paint 时创建。懒加载视觉层激活时，`selectVisualRenderer` 对缺省、`headless`
+与 `webgl` 请求一律优先 WebGL，只有显式 `dom` 强制 DOM。WebGL 对块字符与线框使用整格几何绘制，
+避免 DOM renderer 逐字形抗锯齿产生的格间暗缝；WebGL addon 缺失或上下文创建失败时自动回退 DOM。
+上下文丢失时，页面运行时监听真实 xterm WebGL 画布上的 `webglcontextlost` 并立即幂等释放 addon
+（`addon.onContextLoss` 只作兜底），不会留下“画布已损坏却仍报告 webgl”的数秒窗口；随后通过
+exposeFunction 回调通知 Node，引擎的 `renderer` 是实时 getter，Node 按 DOM 字符格几何重新设置
+viewport 并等待几何稳定，`screenshot()` 截图前会同步页面实际 renderer 并等待该恢复任务完成。
+DOM 同时保留为显式逃生口与回退后端。中途激活时会重放默认上限 4 MiB 的有界输出环，等待两帧
+绘制后继续双写；回放历史被截断时设置 `visualSyncDegraded`。实际 renderer 会随会话、观察和视觉元数据
+回传。截图隐藏光标与 Kitty 图片在两种后端下都可用：WebGL 通过临时失焦 `none` 光标样式隐藏光标，
+在字形栅格化前抑制 Kitty 占位符缺字框，并把负 z 的 Kitty 放置合成到 WebGL 画布内容之下。
+WebGL 占位符抑制依赖已验证的 `@xterm/xterm 6.0.0` / `@xterm/addon-webgl 0.19.0` 私有
+`GlyphRenderer.updateCell` 路径，升级任一依赖必须重跑 `tests/images.test.ts` 的虚拟占位符与负 z 回归
+（路径失效时补丁会静默跳过）。Kitty 绘制按脏标记逐帧合并，一次状态变化只合成一次；应用已用
+`DECSET ?25l` 隐藏光标的稳态截图既不改失焦光标样式/焦点，也不强制 xterm 重绘。光标可见时截图会临时
+隐藏并恢复光标（WebGL 通过失焦 `none` 样式），这会为隐藏光标触发必要重绘。公开 `screenshot()` 按引擎
+互斥串行，并发 hide/show/region 截图各自遵循自身光标选项。
 
 ## 分层
 
@@ -38,6 +53,8 @@ TuiLens 提供面向 Agent 的终端运行环境。会话默认使用零浏览�
 
 1. 对外坐标从 0 起算，以字符格计量。宽字符续格保留 width=0，定位不能按 JS 字符串长度计算列。
 2. 默认 renderer 是 `headless`；普通 observe/find/wait 不加载 Playwright、不启动 Chromium。
+   按需激活视觉层时优先 WebGL（不可用回退 DOM），只有显式 `renderer:"dom"` 强制 DOM。
+   `recording export` 遵循同一策略：显式 DOM 录制保持 DOM，`headless`/`webgl` 录制头导出 PNG 帧或 GIF 时请求 WebGL。
 3. 浏览器激活后，`TerminalCore` 仍是文字、字符格与指纹的唯一事实源；浏览器只补充绘制元数据。
 4. 可视化层懒加载时重放最多 4 MiB、8192 个输出/resize 事件；历史截断会设置 `visualSyncDegraded`。
 5. PTY 输出与用户操作按会话串行处理。观察在队列屏障内读取状态并截图，期间新输出排队。

@@ -93,7 +93,7 @@ test("JSON CLI 跨进程会话与 MCP 共享核心，断开回收拥有的会话
     assert.equal(waitedPayload.ok, true, waitedInput.stdout);
     assert.notEqual(waitedPayload.error?.code, "UNKNOWN_METHOD");
     const observation = (await call("observe", { id: session.id, screenshot: true })) as Observation;
-    assert.equal(observation.session.renderer, "dom");
+    assert.equal(observation.session.renderer, "webgl");
     assert.equal(observation.snapshot.frameId, observation.screenshot?.frameId);
     assert.match(observation.snapshot.text, /中文 🚀 A⠀B/u);
     assert.deepEqual(
@@ -162,7 +162,7 @@ test("JSON CLI 跨进程会话与 MCP 共享核心，断开回收拥有的会话
       options: { baseline: crop.screenshot!.path, region: { x: 0, y: 0, width: 12, height: 2 } },
     })) as { pass: boolean; renderer?: string };
     assert.equal(comparison.pass, true);
-    assert.equal(comparison.renderer, "dom");
+    assert.equal(comparison.renderer, "webgl");
     await call("input", { id: session.id, action: { type: "text", text: "PING" } });
     await call("wait", { id: session.id, conditions: [{ kind: "text", text: "INPUT_RECEIVED" }] });
     await call("resize", { id: session.id, cols: 80, rows: 16 });
@@ -178,7 +178,7 @@ test("JSON CLI 跨进程会话与 MCP 共享核心，断开回收拥有的会话
     };
     assert.equal(replayed.snapshot.cols, 80);
     assert.equal(replayed.snapshot.rows, 16);
-    assert.equal(replayed.renderer, "dom");
+    assert.equal(replayed.renderer, "webgl");
     // CLI 时间轴定位参数透传到 replay 协议；--no-screenshot 不启动 Chromium。
     const seeked = await run(
       process.execPath,

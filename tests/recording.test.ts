@@ -17,7 +17,7 @@ import { DEFAULT_TERMINAL_THEME } from "../src/engine/theme.js";
 import { SessionManager } from "../src/session/manager.js";
 import { dispatch } from "../src/transport/dispatcher.js";
 import { methodSchemas } from "../src/core/protocol.js";
-import type { EngineFactory, TerminalEngine, TerminalSnapshot } from "../src/core/types.js";
+import type { BrowserEngineOptions, EngineFactory, TerminalEngine, TerminalSnapshot } from "../src/core/types.js";
 import { resolveTerminalProfile } from "../src/profiles/index.js";
 
 const run = promisify(execFile);
@@ -1484,6 +1484,142 @@ test("Kitty 内联图片录制可导出 GIF，区间起点从 0 预热保留图�
     assert.equal(payload.data.truncated, false);
     assert.equal(payload.data.sourceTruncated, false);
     assert.equal(decodeGif(await readFile(cliPath)).loop, null);
+  } finally {
+    await rm(directory, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+test("导出引擎选择策略：显式 dom 录制保持 DOM，headless/webgl 录制请求 WebGL", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-export-renderer-"));
+  try {
+    for (const [recorded, requested] of [
+      ["dom", "dom"],
+      ["webgl", "webgl"],
+      ["headless", "webgl"],
+    ] as const) {
+      const source = await recordingNamed(
+        directory,
+        `${recorded}.jsonl`,
+        { type: "header", version: 2, cols: 10, rows: 2, renderer: recorded },
+        [
+          { type: "output", data: "EXPORT", atMs: 0 },
+          { type: "marker", name: "frame", atMs: 0 },
+          { type: "end", truncated: false, atMs: 0 },
+        ]
+      );
+      const seen: BrowserEngineOptions[] = [];
+      const memory = fake();
+      const engineFactory: EngineFactory = async (options) => {
+        seen.push(options);
+        return memory.engine;
+      };
+      const result = await exportRecordingFrames(source, join(directory, `out-${recorded}`), {
+        atMarkers: true,
+        engineFactory,
+      });
+      assert.equal(result.frames.length, 1);
+      assert.equal(seen.length, 1);
+      assert.equal(seen[0]?.renderer, requested, `${recorded} 录制导出应请求 ${requested}`);
+      assert.deepEqual(memory.calls.write, ["EXPORT"]);
+      assert.equal(memory.calls.screenshot, 1);
+      assert.equal(memory.calls.close, 1);
+      // 旧自定义引擎未回报 renderer：结果与清单省略该字段，不破坏兼容性。
+      assert.equal(result.renderer, undefined);
+      const manifest = JSON.parse(await readFile(join(directory, `out-${recorded}`, "frames.json"), "utf8")) as {
+        renderer?: string;
+      };
+      assert.equal("renderer" in manifest, false);
+    }
+    // 自定义引擎明确回报 dom（例如真实引擎回退后）：帧、清单与 GIF 结果如实透传实际 renderer。
+    const source = join(directory, "headless.jsonl");
+    const domStub: EngineFactory = async (options) => ({
+      ...(await stubExportEngineFactory()(options)),
+      renderer: "dom",
+    });
+    const domFrames = await exportRecordingFrames(source, join(directory, "out-stub-dom"), {
+      atMarkers: true,
+      engineFactory: domStub,
+    });
+    assert.equal(domFrames.renderer, "dom");
+    const domManifest = JSON.parse(await readFile(join(directory, "out-stub-dom", "frames.json"), "utf8")) as {
+      renderer?: string;
+    };
+    assert.equal(domManifest.renderer, "dom");
+    const domGif = await exportRecordingToGif(source, join(directory, "out-stub-dom.gif"), {
+      everyMs: 100,
+      engineFactory: domStub,
+    });
+    assert.equal(domGif.renderer, "dom");
+    const plainGif = await exportRecordingToGif(source, join(directory, "out-stub-plain.gif"), {
+      everyMs: 100,
+      engineFactory: stubExportEngineFactory(),
+    });
+    assert.equal(plainGif.renderer, undefined, "未回报 renderer 的旧自定义引擎不产生该字段");
+  } finally {
+    await rm(directory, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+test("真实 headless 录制导出 PNG 帧与 GIF 时默认优先 WebGL 视觉层", { timeout: 90_000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-record-headless-export-"));
+  try {
+    const bar = `\x1b[?25l\x1b[38;2;0;119;255m${"▄".repeat(120)}\x1b[0m`;
+    const source = await recordingNamed(
+      directory,
+      "headless-bar.jsonl",
+      { type: "header", version: 2, cols: 160, rows: 8, renderer: "headless" },
+      [
+        { type: "output", data: bar, atMs: 0 },
+        { type: "marker", name: "bar", atMs: 0 },
+        { type: "end", truncated: false, atMs: 0 },
+      ]
+    );
+    const frames = await exportRecordingFrames(source, join(directory, "frames"), { atMarkers: true });
+    assert.equal(frames.frames.length, 1);
+    assert.equal(frames.renderer, "webgl", "真实 headless 录制导出帧应回报实际使用的 WebGL renderer");
+    const manifest = JSON.parse(await readFile(join(directory, "frames", "frames.json"), "utf8")) as {
+      renderer?: string;
+    };
+    assert.equal(manifest.renderer, "webgl", "frames.json 清单应记录实际 renderer");
+    const png = PNG.sync.read(await readFile(join(directory, "frames", "frame-0001.png")));
+    // WebGL 整格几何绘制：120 格块条带在同一行是一段连续纯蓝，宽度覆盖全部 120 格。
+    let maxRowBlue = 0;
+    for (let y = 0; y < png.height; y += 1) {
+      let row = 0;
+      for (let x = 0; x < png.width; x += 1) {
+        const offset = (y * png.width + x) * 4;
+        if (png.data[offset] === 0 && png.data[offset + 1] === 119 && png.data[offset + 2] === 255) row += 1;
+      }
+      maxRowBlue = Math.max(maxRowBlue, row);
+    }
+    assert.equal(maxRowBlue, Math.round((120 * png.width) / 160), "导出帧应由 WebGL 连续绘制块条带");
+    const gifPath = join(directory, "bar.gif");
+    const gif = await exportRecordingToGif(source, gifPath, { everyMs: 100 });
+    assert.ok(gif.frames >= 1);
+    assert.ok(gif.width > 0 && gif.height > 0);
+    assert.equal(gif.renderer, "webgl", "真实 headless 录制 GIF 导出应回报实际使用的 WebGL renderer");
+    const gifBytes = await readFile(gifPath);
+    assert.equal(gifBytes.subarray(0, 6).toString("ascii"), "GIF89a");
+    // 解码首帧验证真实像素：WebGL 整格几何把 120 格块条带画成一段连续纯蓝，
+    // 而不是只检查容器魔数（DOM 逐字形抗锯齿会在格间留下暗缝，连续游程明显更短）。
+    const decodedGif = decodeGif(gifBytes);
+    const firstFrame = decodedGif.frames[0];
+    assert.ok(firstFrame, "GIF 应包含至少一帧");
+    const expectedRun = Math.round((120 * decodedGif.width) / 160);
+    let longestBlueRun = 0;
+    for (let y = 0; y < firstFrame.height; y += 1) {
+      let run = 0;
+      for (let x = 0; x < firstFrame.width; x += 1) {
+        const offset = (y * decodedGif.width + x) * 4;
+        const r = firstFrame.pixels[offset]!;
+        const g = firstFrame.pixels[offset + 1]!;
+        const b = firstFrame.pixels[offset + 2]!;
+        const blue = r < 80 && g > 60 && g < 180 && b > 180;
+        run = blue ? run + 1 : 0;
+        longestBlueRun = Math.max(longestBlueRun, run);
+      }
+    }
+    assert.equal(longestBlueRun, expectedRun, "GIF 首帧应包含覆盖 120 格的连续纯蓝块条带");
   } finally {
     await rm(directory, { recursive: true, force: true, maxRetries: 5 });
   }

@@ -95,7 +95,11 @@ GIF 专用字段为 `minFrameMs`（20–5000）、`maxIdleMs`（50–30000）、
 `noInputMarkers` 和 `includeInputText` 仅用于 `cast`。`everyMs`、`atMarkers` 和 `maxFrames` 仅用于 `frames` 和 `gif`。
 导出 `frames` 至少要指定采样间隔或 `atMarkers: true`。GIF 首帧超出预算时，默认保留该帧并设置 `truncated`，启用 `strictMaxBytes: true` 后改为返回 `EXPORT_FAILED`。
 
-响应与 SDK 结果一致并附带 `format`。`truncated` 反映帧数/字节限制，`sourceTruncated` 独立反映源录制截断。
+响应与 SDK 结果一致并附带 `format`。`frames` 与 `gif` 结果（以及 `frames.json`）在引擎回报时还包含
+`renderer`（`"dom"` 或 `"webgl"`）：它是**导出结束时**观测到的实际后端，在关闭引擎前读取。若导出中途
+WebGL 上下文丢失并回退 DOM，该字段会显示 `"dom"`，但此前已截取的帧仍可能是 WebGL 几何（GIF 画布保持
+首帧尺寸）；需要所有帧使用同一后端时，请在稳定环境重新导出或显式使用 `renderer: "dom"`。`truncated`
+反映帧数/字节限制，`sourceTruncated` 独立反映源录制截断。
 窗口起点大于 0 时，GIF 导出会在内部从 t=0 预热重放，保留之前的文字与内联图片状态。
 详见[录制](RECORDING.md#gif)。
 
@@ -200,8 +204,16 @@ CLI 的 `--cwd` 可覆盖规格文件中的 `launch.cwd`。
 `renderer` 接受 `headless`（默认）、`dom` 或 `webgl`。`headless` 不加载 Chromium；显式
 `dom`/`webgl`、启用图片协议，或首次截图/视觉比较会激活可视化层。返回会话始终反映实时状态，
 因此可能从 `headless` 开始，之后变为 `dom`/`webgl`；`visualSyncDegraded: true` 表示懒加载时
-有界回放窗口被截断。WebGL 启动失败会回退 DOM 并返回 `dom`。WebGL 可能使用整数格宽，
-截图尺寸会变化；切换后需要重新录制视觉基准。
+有界回放窗口被截断。
+
+按需激活视觉层时（首次截图、视觉比较、paint、字形探针或图片协议），若会话 renderer 为缺省、
+`headless` 或 `webgl`，一律优先请求 WebGL。显式 `dom` 强制使用 DOM，保留为复现旧 DOM 基准的逃生口；
+显式 `webgl` 立即尝试 WebGL。WebGL addon 缺失、上下文创建失败或上下文丢失时由运行时自动回退 DOM。
+实际后端始终以返回会话与 `snapshot.render.renderer` 为准（回退后为 `dom`）。上下文丢失时页面运行时
+立即释放 WebGL addon（不等待 xterm 的延迟通知）并通知 Node，使 `engine.renderer`、会话信息与截图几何
+一起切换到 DOM。WebGL 使用整数格宽，
+截图尺寸与渲染指纹可能与 DOM 不同；旧版本用默认 DOM 渲染器录制的视觉基准需要重录，或设置
+`renderer: "dom"` 保持旧渲染。
 
 ## 键盘协议
 

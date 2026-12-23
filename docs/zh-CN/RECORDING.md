@@ -74,6 +74,18 @@ SDK：在 `SessionManager` 上调用 `await manager.replay(path, { untilMs, unti
 CLI 在本地导出文件。导出 `.cast` 不启动 daemon 或浏览器。
 每个输出文件（包括各帧 PNG 和 `frames.json`）都必须与源录制不同，检查会识别符号链接和硬链接。
 导出器先在目标文件系统暂存文件，完成前取消会清理临时产物并保留原有输出。
+录制头为 `headless` 或 `webgl` 时，PNG 帧与 GIF 导出优先用 WebGL 渲染视觉层，WebGL 不可用时回退 DOM；
+录制头为 `dom` 时保持 DOM 渲染器。`.cast` 导出不启动浏览器。
+`FramesExportResult.renderer`、`GifExportResult.renderer` 以及 `frames.json` 的 `renderer` 字段记录**导出结束时**
+观测到的实际后端（`"dom"` 或 `"webgl"`），在关闭引擎前读取 `engine.renderer` 得到。若导出中途 WebGL
+上下文丢失并回退 DOM，该字段会报告 `"dom"`，但此前已截取的帧仍可能是 WebGL 几何（格宽/尺寸可能不同），
+GIF 画布也保持为首帧尺寸。需要所有帧使用同一后端时，请在稳定环境重新导出，或显式使用
+`renderer: "dom"`。旧自定义引擎未回报 renderer 时省略该字段。
+
+**迁移提醒：** 旧版本默认录制的 `header.renderer` 为 `"headless"`。升级后回放与 PNG/GIF 导出会把
+`headless`（以及 `webgl`）按 WebGL-first 处理，可能得到与旧版本不同的截图尺寸、像素和渲染指纹。
+要复现旧 DOM 输出，请用显式 `renderer: "dom"` 重新录制，或固定使用旧版本 TuiLens；已有 DOM 基准
+应重新生成，或用固定版本回放。
 
 ### 区间裁剪
 

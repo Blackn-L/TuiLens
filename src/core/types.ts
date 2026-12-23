@@ -376,8 +376,9 @@ export interface LaunchOptions {
   rows?: number;
   colorMode?: "truecolor" | "ansi256" | "none";
   /**
-   * 绘制后端；缺省 headless。显式 dom/webgl 会立即激活
-   * VisualRenderer；WebGL 不可用时回退 dom。
+   * 绘制后端；缺省 headless。显式 dom 强制 DOM 并立即激活 VisualRenderer；
+   * 显式 webgl 立即尝试 WebGL，不可用时回退 dom。缺省/headless 的按需视觉层
+   * 同样优先 WebGL 并自动回退 dom；实际值以 TerminalEngine.renderer 为准。
    */
   renderer?: RendererKind;
   /** 正交的图片协议覆盖。 */
@@ -568,7 +569,10 @@ export interface BrowserEngineOptions {
   /** 显式字体文件；会被嵌入页面并优先于 fontFamily。 */
   fontFile?: string;
   fontSize?: number;
-  /** 请求的绘制后端；缺省 headless，dom/webgl 表示启动时即激活可视化层。 */
+  /**
+   * 请求的绘制后端；缺省 headless，显式 dom/webgl 表示启动时即激活可视化层
+   * （dom 强制 DOM；webgl 不可用回退 dom）。按需视觉层优先 WebGL。
+   */
   renderer?: RendererKind;
   graphics?: TerminalGraphicsCapabilities;
   profile?: ResolvedTerminalProfile;

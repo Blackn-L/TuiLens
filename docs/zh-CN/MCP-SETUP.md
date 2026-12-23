@@ -269,7 +269,8 @@ Prompt 文案和描述跟随 `TUILENS_LANG`（默认英文，`zh-CN` 为中文�
 4. 用 `{"id":"<会话 ID>"}` 调用 `terminal_observe`。接入成功时，返回的
    `snapshot.lines[0]` 为 `READY`。用同一 ID 调用 `terminal_close` 结束会话。
 
-纯文本观察不需要浏览器。截图请求会激活 Chromium 并返回实际 `renderer`；没有浏览器时截图失败，
+纯文本观察不需要浏览器。截图请求会激活 Chromium 并返回实际 `renderer`；按需视觉层优先使用 WebGL，
+WebGL 不可用时自动回退 DOM（显式 `renderer:"dom"` 强制 DOM）。没有浏览器时截图失败，
 但文本观察仍然可用。
 
 ## 多 Agent 协作

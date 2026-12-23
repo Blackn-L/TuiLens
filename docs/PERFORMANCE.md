@@ -75,6 +75,43 @@ The same native PTY fixture runs in isolated workers with alternating order:
 - `tuilens-dom`: eagerly activates the DOM renderer before the fixture starts.
 - `tuilens-webgl`: eagerly activates WebGL, falling back to DOM if the context is unavailable.
 
+These benchmark modes are explicit eager activations and are unchanged. Ordinary sessions still start
+`headless`; when a screenshot, visual comparison, paint, glyph probe or image protocol activates the lazy
+visual layer, it requests WebGL first and falls back to DOM only if WebGL is unavailable. Explicit
+`renderer:"dom"` keeps DOM.
+
+### WebGL default under software GL (SwiftShader)
+
+WebGL is the default visual layer because whole-cell glyph geometry removes per-glyph antialiasing seams
+in block characters. In headless, container or CI environments without a hardware GPU, Chromium renders
+WebGL through SwiftShader, so first screenshots and steady screenshots can be clearly slower than DOM.
+Measured on this machine (headless Edge/Chromium, ANGLE SwiftShader, 160×50, no graphics; median of
+3 cold launches and 5–8 steady samples):
+
+| Operation | WebGL (default) | DOM (explicit `renderer:"dom"`) |
+| --- | --- | --- |
+| First screenshot including browser launch | ~0.95–1.0 s | ~0.84 s |
+| Steady screenshot after warm-up | ~0.18–0.25 s | ~0.12–0.15 s |
+| Small write + paint boundary | ~0.03 s | ~0.03 s |
+| Small write only | ~0.016 s | ~0.016 s |
+
+A reviewer run on a busier machine measured up to ~0.63 s per WebGL screenshot versus ~0.20 s for DOM,
+and ~0.1 s versus ~0.01 s for small writes; absolute timings vary with load and fonts. This overhead is
+inherent to software WebGL and is not hidden by automatically switching backends: the default stays
+WebGL-first. When block-character seams are acceptable and throughput or CI stability matters more, pass
+explicit `renderer:"dom"` to regain the old renderer/speed profile.
+
+Kitty negative-z compositing is dirty-tracked and coalesced per frame. With a full-width negative-z
+image (160×24 cells at 160×50), 10 paced text writes plus paint boundaries produced 20 Kitty renders and
+20 composites before this change and 10 renders/10 composites after; 10 rapid writes dropped from 20/20
+to 7–9 composites (frame-coalescing dependent). Three steady screenshots of the same screen produced
+24 composites (8 each) before and 0 after when the cursor was already hidden by `DECSET ?25l`; a visible
+cursor needs at most 2 composites per screenshot (hide + restore). Total composite CPU time
+(`getImageData` + alpha pass + `putImageData` + overlay draw) for 10 paced writes was ~44 ms before and
+~32 ms after. For three steady screenshots of the same screen, composite CPU dropped from ~61 ms to
+~0 ms and wall time from ~0.34 s each to ~0.19 s each. Compositing is still limited to the painted
+negative-z bounds and only runs when a negative-z placement is visible.
+
 One final screen read validates the completion marker outside the measurement window.
 
 | Metric | Scope |
@@ -118,11 +155,13 @@ Wait polling now backs off from 2 ms to 50 ms. The old fixed 50 ms tick both qua
 `snapshot.render.paintMs` records the most recent write-to-two-animation-frame interval. The renderer fingerprint
 excludes this timing value, so font/grid identity stays stable across paints. `perf` also records `paintMs`
 by waiting for the engine paint boundary when supported. By default, each measured round prepares the
-visual renderer before phase setup and the first timed input. Set `launch.renderer` to `headless` for
-text-only samples without `paintMs`. Profiles with graphics enabled use their active visual renderer.
-Reports and baselines identify the renderer used during sampling. Earlier 0.6.0 runs could label a
-mixture of headless and DOM samples as `headless`. Regenerate those baselines for comparison, or use
-`--allow-env-mismatch` for an intentional cross-renderer comparison.
+visual renderer before phase setup and the first timed input; that on-demand visual layer prefers WebGL
+and falls back to DOM when WebGL is unavailable. Set `launch.renderer` to `headless` for
+text-only samples without `paintMs`. Profiles with graphics enabled use their active visual renderer
+(also WebGL-first). Reports and baselines identify the actual renderer used during sampling. Earlier
+0.6.0 runs could label a mixture of headless and DOM samples as `headless`. Baselines written when the
+default on-demand renderer was DOM record `renderer: "dom"` and will not match new `webgl` runs; regenerate
+those baselines, or use `--allow-env-mismatch` for an intentional cross-renderer comparison.
 
 Run a bounded soak without a real application:
 

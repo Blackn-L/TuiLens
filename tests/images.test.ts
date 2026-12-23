@@ -4,6 +4,7 @@ import { test } from "node:test";
 import { deflateSync } from "node:zlib";
 import { PNG } from "pngjs";
 import { createBrowserEngine } from "../src/engine/browser-engine.js";
+import { runtimeThemeColorsForTests } from "../src/engine/visual-renderer.js";
 
 const ESC = "\x1b";
 const apc = (data: string) => `${ESC}_G${data}${ESC}\\`;
@@ -139,6 +140,8 @@ test("Kitty 虚拟占位符跟随正文覆盖、滚动、resize 和清屏", { ti
     onData() {},
   });
   try {
+    // 默认（未显式指定 renderer）启用图形协议时按需/eager 视觉层优先 WebGL；本用例必须真跑 WebGL 路径。
+    assert.equal(engine.renderer, "webgl");
     await engine.write(`${ESC}[?25l`);
     const sequence = apc(`a=T,f=100,i=42,U=1,c=2,r=2,q=2;${bitmap(255, 0, 0, 32)}`);
     // APC 的前缀、载荷和结束符都可能跨 PTY 数据块。
@@ -150,6 +153,8 @@ test("Kitty 虚拟占位符跟随正文覆盖、滚动、resize 和清屏", { ti
       `${ESC}[2;3H${ESC}[38;5;42m${p}\u0305\u0305${p}\u0305\u030d${ESC}[3;3H${p}\u030d\u0305${p}\u030d\u030d${ESC}[0m`
     );
     const first = await engine.screenshot();
+    assert.equal(engine.renderer, "webgl");
+    assert.equal((await engine.snapshot(1, { cells: false })).render?.renderer, "webgl");
     const firstPixels = count(first.png, [255, 0, 0]);
     assert.ok(firstPixels > 500, "占位符应绘制两个字符行的真实图像像素");
     assert.equal(count(first.png, [0, 215, 135]), 0, "占位符不能残留前景色缺字框");
@@ -413,6 +418,7 @@ test("Kitty z 图层：z<0 文字压在图片上，z>=0 图片压在文字上", 
     onData() {},
   });
   try {
+    assert.equal(engine.renderer, "webgl");
     await engine.write(`${ESC}[?25l`);
     // 先写绿色全块字符，再把 3x3 格正方形图片放到同一位置；放置时登记的签名即文字格，
     // 图片按 z 层决定在文字之下还是之上。正方形图配方形格数，避免等比缩放后露出文字。
@@ -421,6 +427,8 @@ test("Kitty z 图层：z<0 文字压在图片上，z>=0 图片压在文字上", 
     await engine.write(`${ESC}[38;2;0;255;0m${ESC}[2;3H██${ESC}[0m`);
     await engine.write(`${ESC}[2;3H` + placeImage(-1, 61));
     const under = await engine.screenshot();
+    assert.equal(engine.renderer, "webgl");
+    assert.equal((await engine.snapshot(1, { cells: false })).render?.renderer, "webgl");
     assert.ok(count(under.png, [255, 0, 0]) > 100, "z<0 图片仍应在文字周围可见");
     assert.ok(count(under.png, [0, 255, 0]) > 200, "z<0 时文字必须压在图片之上可见");
     await engine.write(`${ESC}[2J${ESC}[H`);
@@ -576,4 +584,225 @@ test("Kitty 相对放置 P/Q/H/V 跟随父放置，非法与循环引用拒绝",
   } finally {
     await engine.close();
   }
+});
+
+test("OSC 11 颜色格式与 xterm 6 一致，WebGL 负 z 图片在各格式下保持完整可见", { timeout: 90_000 }, async () => {
+  const engine = await createBrowserEngine({ cols: 20, rows: 8, graphics: { kitty: true }, onData() {} });
+  try {
+    assert.equal(engine.renderer, "webgl");
+    await engine.write(`${ESC}[?25l${ESC}[1;1H`);
+    // 红色 16x16 PNG，z=-1 铺在左上 8x4 格（72x72 像素）作为背景图。
+    await engine.write(apc(`a=T,f=100,i=91,C=1,c=8,r=4,z=-1,q=2;${bitmap(255, 0, 0)}`));
+    const baseline = await engine.screenshot();
+    const baselineRed = count(baseline.png, [255, 0, 0]);
+    assert.equal(baselineRed, 72 * 72, "默认背景 #101114 下负 z 红图应完整可见");
+
+    const cases: [string, readonly [number, number, number]][] = [
+      // xterm XParseColor：#RGB 为 4 位/通道左移 4 位，不是重复 nibble。
+      ["#fff", [240, 240, 240]],
+      ["#abc", [160, 176, 192]],
+      ["#111", [16, 16, 16]],
+      // 9/12 位 # 格式：每通道取高位 8 位。
+      ["#123456789abc", [18, 86, 154]],
+      ["#123456789", [18, 69, 120]],
+      // 既有合法格式对照：rgb: 1/2/3/4 位十六进制与 6 位大写 #。
+      ["rgb:f/0/f", [255, 0, 255]],
+      ["rgb:ff/80/00", [255, 128, 0]],
+      ["rgb:fff/000/fff", [255, 0, 255]],
+      ["rgb:ffff/0000/8000", [255, 0, 128]],
+      ["#00FF00", [0, 255, 0]],
+      ["RGB:00/00/FF", [0, 0, 255]],
+    ];
+    for (const [spec, expected] of cases) {
+      await engine.write(`${ESC}]11;${spec}\x07`);
+      const shot = await engine.screenshot();
+      assert.equal(
+        count(shot.png, [255, 0, 0]),
+        baselineRed,
+        `OSC 11 ${spec} 后负 z 红图必须完整可见（旧背景色抠底会把它吞掉）`
+      );
+      const decoded = PNG.sync.read(shot.png);
+      const offset = ((decoded.height - 2) * decoded.width + (decoded.width - 2)) * 4;
+      assert.deepEqual(
+        [decoded.data[offset], decoded.data[offset + 1], decoded.data[offset + 2]],
+        [...expected],
+        `OSC 11 ${spec} 后 WebGL 实际背景色应与 xterm 解析结果一致`
+      );
+    }
+
+    // 非法格式不改变背景；OSC 111 恢复主题默认背景。
+    await engine.write(`${ESC}]11;#ff\x07${ESC}]11;rgb:f/ff/fff\x07${ESC}]11;rgb:12345/0/0\x07`);
+    const invalid = await engine.screenshot();
+    assert.equal(count(invalid.png, [255, 0, 0]), baselineRed);
+    const invalidDecoded = PNG.sync.read(invalid.png);
+    const invalidOffset = ((invalidDecoded.height - 2) * invalidDecoded.width + (invalidDecoded.width - 2)) * 4;
+    assert.deepEqual(
+      [
+        invalidDecoded.data[invalidOffset],
+        invalidDecoded.data[invalidOffset + 1],
+        invalidDecoded.data[invalidOffset + 2],
+      ],
+      [0, 0, 255],
+      "混合位宽/非法 # 长度应被忽略，背景保持上一个合法值"
+    );
+    await engine.write(`${ESC}]111\x07`);
+    const restored = await engine.screenshot();
+    assert.equal(count(restored.png, [255, 0, 0]), baselineRed);
+    const restoredDecoded = PNG.sync.read(restored.png);
+    const restoredOffset = ((restoredDecoded.height - 2) * restoredDecoded.width + (restoredDecoded.width - 2)) * 4;
+    assert.deepEqual(
+      [
+        restoredDecoded.data[restoredOffset],
+        restoredDecoded.data[restoredOffset + 1],
+        restoredDecoded.data[restoredOffset + 2],
+      ],
+      [16, 17, 20]
+    );
+  } finally {
+    await engine.close();
+  }
+});
+
+test("OSC 10/4/104 颜色镜像与 xterm 一致：堆叠槽位、9/12 位 #、rgb 位宽与调色板恢复", { timeout: 60_000 }, async () => {
+  // 显式 webgl 以便引擎立即激活浏览器运行时；直接读取页面运行时镜像的有效主题色，
+  // 并用真实 WebGL 截图像素验证 xterm 自身渲染结果与镜像一致。
+  const engine = await createBrowserEngine({ cols: 20, rows: 4, renderer: "webgl", onData() {} });
+  try {
+    assert.equal(engine.renderer, "webgl");
+    const theme = () => runtimeThemeColorsForTests(engine);
+    const bottomRight = async (): Promise<[number, number, number]> => {
+      const decoded = PNG.sync.read((await engine.screenshot()).png);
+      const offset = ((decoded.height - 2) * decoded.width + (decoded.width - 2)) * 4;
+      return [decoded.data[offset]!, decoded.data[offset + 1]!, decoded.data[offset + 2]!];
+    };
+    // OSC 10 堆叠：槽 0 前景、槽 1 背景（xterm _setOrReportSpecialColor offset 0）。
+    await engine.write("\x1b]10;#123456789;#abc\x07A");
+    let colors = await theme();
+    assert.equal(colors.foreground, "#124578", "#123456789 前景按每通道高 8 位解析");
+    assert.equal(colors.background, "#a0b0c0", "#abc 背景为 nibble<<4（a0/b0/c0）");
+    assert.deepEqual(await bottomRight(), [160, 176, 192], "xterm 实际背景渲染应与镜像一致");
+    // 非法的槽被忽略但槽位仍前进：槽 0 无效、槽 1 仍设置背景。
+    await engine.write("\x1b]10;rgb:f/ff/fff;#111\x07");
+    colors = await theme();
+    assert.equal(colors.foreground, "#124578", "非法混合位宽 rgb: 不改变前景");
+    assert.equal(colors.background, "#101010", "槽 1 的 #111 → 0x10");
+    assert.deepEqual(await bottomRight(), [16, 16, 16]);
+    // OSC 10 槽 2 是光标色，不影响前景/背景。
+    await engine.write("\x1b]10;#445566;#778899;#aabbcc\x07");
+    colors = await theme();
+    assert.equal(colors.foreground, "#445566");
+    assert.equal(colors.background, "#778899");
+    // OSC 11 堆叠：槽 0 背景；槽 1 光标色不影响背景。
+    await engine.write("\x1b]11;#123456789abc;#ff0000\x07");
+    colors = await theme();
+    assert.equal(colors.background, "#12569a");
+    assert.equal(colors.foreground, "#445566", "OSC 11 槽 1 是光标色，不应改写前景");
+    // rgb: 1/2/3/4 位合法格式
+    for (const [spec, expected] of [
+      ["rgb:1/2/3", "#112233"],
+      ["rgb:80/ff/00", "#80ff00"],
+      ["rgb:800/fff/000", "#80ff00"],
+      ["rgb:8000/ffff/0000", "#80ff00"],
+    ] as const) {
+      await engine.write(`\x1b]11;${spec}\x07`);
+      assert.equal((await theme()).background, expected, `OSC 11 ${spec}`);
+    }
+    assert.deepEqual(await bottomRight(), [128, 255, 0]);
+    // 非法格式与 `?` 查询不改变镜像；OSC 110 恢复主题默认前景/背景
+    await engine.write("\x1b]11;#ff\x07\x1b]11;rgb:f/ff/fff\x07\x1b]11;rgb:12345/0/0\x07\x1b]11;?\x07");
+    assert.equal((await theme()).background, "#80ff00", "非法/查询 OSC 11 不改变背景镜像");
+    await engine.write("\x1b]110\x07\x1b]111\x07");
+    colors = await theme();
+    assert.equal(colors.foreground, "#d4d4d4");
+    assert.equal(colors.background, "#101114");
+    assert.deepEqual(await bottomRight(), [16, 17, 20]);
+
+    // OSC 4：调色板颜色格式与 xterm 一致；`?` 查询不改变调色板。
+    colors = await theme();
+    assert.deepEqual(colors.palette.slice(0, 5), ["#000000", "#cd0000", "#00cd00", "#cdcd00", "#0000ee"]);
+    await engine.write("\x1b]4;1;#123456789abc;2;rgb:1/2/3;3;rgb:f/ff/fff;4;#fff;0;rgb:f/0/f\x07");
+    colors = await theme();
+    assert.equal(colors.palette[1], "#12569a", "OSC 4 槽 1：12 位 # 每通道取高 8 位");
+    assert.equal(colors.palette[2], "#112233", "OSC 4 槽 2：rgb:1/2/3 按 15 归一化");
+    assert.equal(colors.palette[3], "#cdcd00", "OSC 4 槽 3：混合位宽 rgb: 非法，保持原色");
+    assert.equal(colors.palette[4], "#f0f0f0", "OSC 4 槽 4：#fff → f0f0f0");
+    assert.equal(colors.palette[0], "#ff00ff", "OSC 4 槽 0：rgb:f/0/f");
+    // 非数字索引被忽略：`4;abc;#ff0000` 不改变任何槽。
+    await engine.write("\x1b]4;abc;#ff0000;1;?\x07");
+    colors = await theme();
+    assert.equal(colors.palette[1], "#12569a");
+    assert.equal(colors.palette[0], "#ff00ff");
+
+    // OSC 104 仅含空段（data 为 ";"）不含任何有效槽：xterm 不会恢复任何颜色，
+    // 旧实现把空串 Number("") 当 0 号槽而错误恢复调色板 0。
+    await engine.write("\x1b]104;;\x07");
+    assert.equal((await theme()).palette[0], "#ff00ff", "OSC 104 空段不应恢复槽 0");
+    // 仅恢复指定槽 1 与 4；槽 0/2 保持被修改后的值。
+    await engine.write("\x1b]104;1;4\x07");
+    colors = await theme();
+    assert.equal(colors.palette[1], "#cd0000");
+    assert.equal(colors.palette[4], "#0000ee");
+    assert.equal(colors.palette[2], "#112233");
+    assert.equal(colors.palette[0], "#ff00ff");
+    // 无参数 OSC 104（以及 data 为空的 104;）恢复全部 ANSI 调色板槽。
+    await engine.write("\x1b]104\x07");
+    colors = await theme();
+    assert.deepEqual(colors.palette.slice(0, 5), ["#000000", "#cd0000", "#00cd00", "#cdcd00", "#0000ee"]);
+    await engine.write("\x1b]4;2;#abcdef\x07\x1b]104;\x07");
+    assert.equal((await theme()).palette[2], "#00cd00", "OSC 104; 的 data 为空，与 xterm 一样恢复全部");
+  } finally {
+    await engine.close();
+  }
+});
+
+test("WebGL 负 z 合成按字符格属性判定不透明：显式背景等于主题默认色与反显格遮住图片，默认背景仍透出", {
+  timeout: 150_000,
+}, async () => {
+  const redImage = bitmap(255, 0, 0);
+  const render = async (renderer: "dom" | undefined, setup: string) => {
+    const engine = await createBrowserEngine({
+      cols: 20,
+      rows: 8,
+      graphics: { kitty: true },
+      ...(renderer ? { renderer } : {}),
+      onData() {},
+    });
+    try {
+      assert.equal(engine.renderer, renderer ?? "webgl");
+      await engine.write(`\x1b[?25l${setup}`);
+      // 在光标 2;3 处放置 2x1 格、z=-1 的红色 16x16 图：等比缩放为 18x18 像素，恰好铺满两格宽度。
+      await engine.write(`\x1b[2;3H${apc(`a=T,f=100,i=92,C=1,c=2,r=1,z=-1,q=2;${redImage}`)}`);
+      const shot = await engine.screenshot();
+      assert.equal(engine.renderer, renderer ?? "webgl");
+      assert.equal((await engine.snapshot(1, { cells: false })).render?.renderer, engine.renderer);
+      return { red: count(shot.png, [255, 0, 0]), blue: count(shot.png, [0, 0, 255]) };
+    } finally {
+      await engine.close();
+    }
+  };
+
+  // 默认背景且非反显：背景像素透明，负 z 红图透出（仅有字形笔画遮挡）。
+  for (const renderer of [undefined, "dom"] as const) {
+    const visible = await render(renderer, "\x1b[2;3HCD\x1b[0m");
+    assert.ok(visible.red > 100, `${renderer ?? "webgl"} 默认背景格应透出负 z 红图`);
+  }
+  // 显式 RGB 背景恰好等于主题默认背景 #101114：整格不透明，红图完全被遮住（与 DOM 一致）。
+  for (const renderer of [undefined, "dom"] as const) {
+    const opaque = await render(renderer, "\x1b[2;3H\x1b[48;2;16;17;20mCD\x1b[0m");
+    assert.equal(opaque.red, 0, `${renderer ?? "webgl"} 显式 RGB 背景等于主题色时必须整格遮住负 z 图`);
+  }
+  // 显式调色板背景等于主题默认背景（OSC 4 把 0 号槽设为 #101114，再用 40m）：同样整格不透明。
+  for (const renderer of [undefined, "dom"] as const) {
+    const opaque = await render(renderer, "\x1b]4;0;#101114\x07\x1b[2;3H\x1b[40mCD\x1b[0m");
+    assert.equal(opaque.red, 0, `${renderer ?? "webgl"} 显式调色板背景等于主题色时必须整格遮住负 z 图`);
+  }
+  // 反显格：前景显式设为 #101114 后反显，显示背景等于主题默认色；整格不透明，红图不可透出。
+  for (const renderer of [undefined, "dom"] as const) {
+    const opaque = await render(renderer, "\x1b[2;3H\x1b[38;2;16;17;20;7mCD\x1b[0m");
+    assert.equal(opaque.red, 0, `${renderer ?? "webgl"} 反显格必须整格遮住负 z 图`);
+  }
+  // 对照：显式不同颜色背景整格遮住红图并显示自身颜色（修复前也正确）。
+  const blue = await render(undefined, "\x1b[2;3H\x1b[48;2;0;0;255mCD\x1b[0m");
+  assert.equal(blue.red, 0);
+  assert.ok(blue.blue > 100, "显式蓝色背景应覆盖负 z 图并显示蓝色");
 });

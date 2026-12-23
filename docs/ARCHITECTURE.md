@@ -28,11 +28,32 @@ Every session starts with a browser-free `TerminalCore` backed by `@xterm/headle
 VT parsing, frame state, scrollback, text probes and terminal replies. `VisualRenderer` wraps Chromium,
 the xterm.js DOM/WebGL surface and image addons; it is created only when launch explicitly requests
 `dom`/`webgl`, an image protocol is enabled, or a screenshot/visual comparison/paint is requested.
+When the lazy visual layer activates, `selectVisualRenderer` requests WebGL for omitted, `headless` and
+`webgl` renderer settings; only explicit `dom` forces DOM. WebGL uses whole-cell geometry for block and
+line-drawing characters, avoiding the per-glyph antialiasing seams of the DOM renderer. If the WebGL
+addon is missing or context creation fails, the runtime falls back to DOM. For a lost context the page
+runtime listens to `webglcontextlost` on the real xterm WebGL canvas and disposes the addon immediately
+(idempotently; `addon.onContextLoss` stays only as a fallback), instead of leaving a multi-second window
+where the canvas is damaged but still reported as `webgl`. It notifies Node through an exposed callback;
+the engine's `renderer` is a live getter, and Node re-runs viewport sizing for the DOM cell geometry.
+`screenshot()` synchronizes the actual page renderer and awaits that recovery before capturing. DOM
+remains both the explicit escape hatch and the fallback backend.
 
 When activated mid-session, `VisualRenderer` replays the bounded output ring (4 MiB by default), waits
 for two painted frames, then remains synchronized by receiving future writes and resizes. The engine
 reports `headless`, `dom` or `webgl` from live state, and sets `visualSyncDegraded` if replay history
-was truncated.
+was truncated. Screenshot cursor hiding and Kitty graphics work under both backends: WebGL hides the
+cursor through a temporary unfocused `none` cursor style, suppresses Kitty placeholder glyphs before
+rasterization, and composites negative-z Kitty placements beneath the WebGL canvas content. That
+placeholder suppression wraps the private `GlyphRenderer.updateCell` of the verified
+`@xterm/xterm 6.0.0` / `@xterm/addon-webgl 0.19.0` pair; upgrading either requires re-running the
+virtual-placeholder and negative-z regressions in `tests/images.test.ts` because the patch skips
+silently if the internal path changes. Kitty rendering is dirty-tracked and coalesced per frame so one
+state change composites once; steady screenshots with the cursor already hidden by the application
+(`DECSET ?25l`) neither change cursor inactive style/focus nor force xterm repaints. When the cursor is
+visible, capture temporarily hides and restores it (WebGL through an unfocused `none` inactive style),
+which repaints for cursor hiding. Public screenshot calls are serialized per engine so concurrent
+hide/show/region captures keep their own cursor option.
 
 ## Transport and sharing
 
@@ -136,6 +157,7 @@ See [performance](PERFORMANCE.md), [images](IMAGES.md) and [roadmap](ROADMAP.md)
 
 - Public coordinates are zero-based terminal cells; PNG masks are pixels.
 - The default engine is `headless`. A normal observe/find/wait path does not load Playwright or start Chromium.
+- On-demand visual activation prefers WebGL (falling back to DOM); only explicit `renderer:"dom"` forces DOM. `recording export` follows the same rule: explicit DOM recordings stay DOM, while `headless`/`webgl` headers request WebGL for PNG frames and GIF.
 - `TerminalCore` is the canonical snapshot source after visual activation; the browser contributes only render metadata.
 - A bounded 4 MiB replay ring restores history when the visual layer attaches; truncation sets `visualSyncDegraded`.
 - Wide-character continuation cells have width 0. Locators use buffer cells rather than JavaScript string length.

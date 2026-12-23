@@ -48,6 +48,12 @@ export interface BrowserRuntime {
   paint(): Promise<{ paintMs: number }>;
   size(): { width: number; height: number };
   renderer(): VisualRendererKind;
+  /** 截图期间临时隐藏/恢复光标；WebGL 把光标画在 canvas 上，不能靠 DOM 类名隐藏。 */
+  setCaptureCursorHidden(hidden: boolean): Promise<void>;
+  /** 运行时镜像的当前有效主题色（随 OSC 4/10/11/104/110/111 更新）；用于合成与诊断。 */
+  themeColors(): { foreground: string; background: string; palette: string[] };
+  /** xterm 已完成绘制的帧数（仅诊断/测试用，观察稳态截图是否触发额外重绘）。 */
+  renderCount(): number;
   snapshot(frameId: number, includeGrid: boolean, scrollbackLines: number): PackedSnapshot;
   dispose(): void;
 }
@@ -64,10 +70,13 @@ interface RuntimeWindow extends Window {
     UnicodeGraphemesAddon: new () => { activate(terminal: Terminal): void; dispose(): void };
   };
   ImageAddon: { ImageAddon: new (options: IImageAddonOptions) => ImageAddon };
-  WebglAddon?: { WebglAddon: new () => WebglAddonRuntime };
+  /** 仅 Kitty 图形启用时传 `preserveDrawingBuffer=true`，供负 z 图层读回画布像素。 */
+  WebglAddon?: { WebglAddon: new (preserveDrawingBuffer?: boolean) => WebglAddonRuntime };
   __tuilensCreateKitty: Window["__tuilensCreateKitty"];
   __tuilens: BrowserRuntime;
   __tuilensData(data: string): Promise<void>;
+  /** Node 侧由 exposeFunction 注入：运行时切换渲染后端时通知实际 renderer 变化。 */
+  __tuilensRendererChange?(renderer: VisualRendererKind): unknown;
 }
 
 export interface RuntimeOptions {
@@ -78,6 +87,7 @@ export interface RuntimeOptions {
   fontHash?: string;
   renderer: VisualRendererKind;
   scrollback: number;
+  /** 启用的图片协议；只有 kitty 需要保留 WebGL 绘制缓冲供负 z 图层读回画布像素。 */
   graphics: Required<TerminalGraphicsCapabilities>;
   replies?: TerminalReplies;
   keyboard?: TerminalKeyboardCapabilities;
@@ -155,23 +165,95 @@ export async function initializeBrowserRuntime(options: RuntimeOptions): Promise
   if (!container) throw new Error("Terminal container is missing");
   terminal.open(container);
   let rendererKind: VisualRendererKind = "dom";
-  if (options.renderer === "webgl" && host.WebglAddon) {
-    let addon: WebglAddonRuntime | undefined;
+  let webglAddon: WebglAddonRuntime | undefined;
+  let webglCanvas: HTMLCanvasElement | undefined;
+  let webglContextListener: { canvas: HTMLCanvasElement; listener: (event: Event) => void } | undefined;
+  let imageAddon: ImageAddon | undefined;
+  let kittyRuntime: KittyRuntime | undefined;
+  /** 是否有需要 xterm 绘制的新状态；仅此时 settle 才强制 refresh 并等待 onRender，避免稳态截图重复全量重绘。 */
+  let paintRequested = true;
+  const notifyRendererChange = (kind: VisualRendererKind): void => {
     try {
-      addon = new host.WebglAddon.WebglAddon();
+      const result = host.__tuilensRendererChange?.(kind);
+      if (result && typeof (result as Promise<unknown>).catch === "function") {
+        void (result as Promise<unknown>).catch(() => undefined);
+      }
+    } catch {
+      /* 宿主未注册回调（例如直接调用页面运行时）时忽略。 */
+    }
+  };
+  /**
+   * WebGL 上下文丢失后立即回退 DOM（幂等）。xterm 的 WebglRenderer 自己会等 3 秒尝试恢复，
+   * 期间 WebGL 画布内容已丢失，截图会得到白底/损坏 PNG 却仍报告 webgl。这里监听真实画布的
+   * webglcontextlost 事件，立刻释放 addon 让 xterm 切回 DOM renderer，并通知 Node 侧更新
+   * 实际 renderer、按 DOM 几何重设 viewport。onContextLoss 仅作为兜底保留。
+   */
+  const fallbackToDom = (): void => {
+    if (rendererKind !== "webgl") return;
+    rendererKind = "dom";
+    const addon = webglAddon;
+    webglAddon = undefined;
+    const attached = webglContextListener;
+    webglContextListener = undefined;
+    if (attached) {
+      try {
+        attached.canvas.removeEventListener("webglcontextlost", attached.listener);
+      } catch {
+        /* 画布可能已被移除。 */
+      }
+    }
+    try {
+      // addon.dispose() 会移除 WebGL 画布并让 xterm 重新创建/挂载 DOM renderer。
+      addon?.dispose();
+    } catch {
+      /* 上下文已丢失时释放可能抛错；rendererKind 已切换，后续绘制由 DOM 路径接管。 */
+    }
+    // DOM renderer 会在下一帧重绘；等它触发 onRender 后再重绘 Kitty 图层并合成。
+    paintRequested = true;
+    kittyRuntime?.expectPaint();
+    kittyRuntime?.markDirty();
+    notifyRendererChange("dom");
+  };
+  if (options.renderer === "webgl" && host.WebglAddon) {
+    try {
+      // 只有 Kitty 图形（含虚拟占位符与负 z 图层）需要读回 WebGL 画布，才保留绘制缓冲；
+      // 普通会话与仅启用 SIXEL/iTerm 的会话保持默认不保留，避免无谓的显存/性能开销。
+      // 该条件与下方安装 kittyRuntime 的 `if (kittyGraphics)` 使用同一个 options.graphics.kitty。
+      const preserveDrawingBuffer = options.graphics.kitty === true;
+      const addon = new host.WebglAddon.WebglAddon(preserveDrawingBuffer);
+      webglAddon = addon;
       addon.onContextLoss(() => {
-        rendererKind = "dom";
-        addon?.dispose();
+        // 兜底：若真实画布监听未能挂载，xterm 3 秒后触发的 onContextLoss 仍会回退；已回退时为 no-op。
+        fallbackToDom();
       });
       terminal.loadAddon(addon);
+      const candidate =
+        (addon as unknown as { _renderer?: { _canvas?: HTMLCanvasElement } })._renderer?._canvas ??
+        container.querySelector<HTMLCanvasElement>(
+          ".xterm-screen canvas:not(.xterm-link-layer):not(.tuilens-kitty-layer):not(.xterm-image-layer)"
+        ) ??
+        undefined;
+      webglCanvas = candidate;
       rendererKind = "webgl";
+      if (candidate) {
+        const listener = (event: Event): void => {
+          // 不等待浏览器恢复上下文：立即释放 addon 回到 DOM，消除可截到损坏画布的 3 秒窗口。
+          event.preventDefault();
+          fallbackToDom();
+        };
+        candidate.addEventListener("webglcontextlost", listener);
+        webglContextListener = { canvas: candidate, listener };
+      }
     } catch {
+      rendererKind = "dom";
+      webglCanvas = undefined;
+      const addon = webglAddon;
+      webglAddon = undefined;
       try {
         addon?.dispose();
       } catch {
         /* WebGL 上下文创建失败，保留 DOM renderer。 */
       }
-      rendererKind = "dom";
     }
   }
   const listeners = [
@@ -287,83 +369,159 @@ export async function initializeBrowserRuntime(options: RuntimeOptions): Promise
     })
   );
   // 查询响应走与用户输入相同的 PTY 回路；仅加载的图片协议才能被检测到。
+  /**
+   * 与已安装的 `@xterm/xterm 6.0.0` 的 `XParseColor.parseColor` 逐条对齐：
+   * - `rgb:<r>/<g>/<b>`：三通道同为 1/2/3/4 位十六进制，按 15/255/4095/65535 归一化后四舍五入到 8 位；
+   * - `#RGB`（4 位/通道，nibble 左移 4 位：`#fff` → `#f0f0f0`，不是重复 nibble）、`#RRGGBB`、
+   *   `#RRRGGGBBB`（12 位截断高 8 位）、`#RRRRGGGGBBBB`（16 位截断高 8 位）；
+   * 大小写不敏感；其它格式（含 `?` 查询、混合位宽、命名色）一律无效。
+   * 之前只认 `#RGB/#RRGGBB` 且把 `#RGB` 展开为 `#ffffff`，会让 WebGL 合成继续用旧背景色抠底而吞掉负 z 图片。
+   */
   const parseColor = (value: string): string | undefined => {
-    if (/^#[0-9a-f]{6}$/i.test(value)) return value.toLowerCase();
-    if (/^#[0-9a-f]{3}$/i.test(value)) {
-      return `#${[...value.slice(1)].map((part) => part + part).join("")}`.toLowerCase();
+    if (!value) return undefined;
+    let low = value.toLowerCase();
+    if (low.startsWith("rgb:")) {
+      const parts = low.slice(4).split("/");
+      if (parts.length !== 3) return undefined;
+      const [r, g, b] = parts as [string, string, string];
+      if (r.length < 1 || r.length > 4 || g.length !== r.length || b.length !== r.length) return undefined;
+      if (!/^[0-9a-f]+$/.test(r) || !/^[0-9a-f]+$/.test(g) || !/^[0-9a-f]+$/.test(b)) return undefined;
+      const base = r.length === 1 ? 15 : r.length === 2 ? 255 : r.length === 3 ? 4095 : 65535;
+      const channel = (part: string): string => hex(Math.round((Number.parseInt(part, 16) / base) * 255));
+      return `#${channel(r)}${channel(g)}${channel(b)}`;
     }
-    const parts = /^rgb:([0-9a-f]{1,4})\/([0-9a-f]{1,4})\/([0-9a-f]{1,4})$/i.exec(value);
-    if (!parts) return undefined;
-    return (
-      "#" +
-      parts
-        .slice(1)
-        .map((part) => {
-          return hex(Math.round((Number.parseInt(part, 16) / (16 ** part.length - 1)) * 255));
-        })
-        .join("")
-    );
+    if (low.startsWith("#")) {
+      low = low.slice(1);
+      if (/^[0-9a-f]+$/.test(low) && (low.length === 3 || low.length === 6 || low.length === 9 || low.length === 12)) {
+        const adv = low.length / 3;
+        let result = "#";
+        for (let index = 0; index < 3; index += 1) {
+          const c = Number.parseInt(low.slice(adv * index, adv * index + adv), 16);
+          const channel = adv === 1 ? c << 4 : adv === 2 ? c : adv === 3 ? c >> 4 : c >> 8;
+          result += hex(channel);
+        }
+        return result;
+      }
+    }
+    return undefined;
+  };
+  /** 主题色/调色板变化会让 xterm 全量重绘；通知 Kitty 层等 onRender 后重新合成。 */
+  const markColorChanged = (): void => {
+    paintRequested = true;
+    if (!kittyRuntime) return;
+    kittyRuntime.expectPaint();
+    kittyRuntime.markDirty();
   };
   // public buffer 只保存颜色索引；镜像 OSC 调色板更新，颜色快照才能对应实际渲染。
   listeners.push(
     terminal.parser.registerOscHandler(4, (data) => {
       const parts = data.split(";");
+      let changed = false;
       for (let index = 0; index + 1 < parts.length; index += 2) {
-        const slot = Number(parts[index]);
-        const color = parseColor(parts[index + 1] ?? "");
-        if (Number.isInteger(slot) && slot >= 0 && slot < 256 && color) palette[slot] = color;
+        const raw = parts[index]!;
+        const spec = parts[index + 1]!;
+        // xterm 仅接受纯数字索引（parseInt 后 0–255）；`?` 是查询，不改变调色板。
+        if (!/^\d+$/.test(raw)) continue;
+        const slot = Number.parseInt(raw, 10);
+        if (slot < 0 || slot >= 256 || spec === "?") continue;
+        const color = parseColor(spec);
+        if (color && palette[slot] !== color) {
+          palette[slot] = color;
+          changed = true;
+        }
+      }
+      if (changed) markColorChanged();
+      return false;
+    })
+  );
+  // OSC 10/11 与 xterm 的 _setOrReportSpecialColor 一样支持 `;` 堆叠多个颜色槽：
+  // OSC 10 从前景开始（槽 0 前景、槽 1 背景、槽 2 光标），OSC 11 从背景开始（槽 0 背景、槽 1 光标）。
+  listeners.push(
+    terminal.parser.registerOscHandler(10, (data) => {
+      const slots = data.split(";");
+      let changed = false;
+      for (let index = 0; index < slots.length && index < 3; index += 1) {
+        const slot = slots[index]!;
+        if (slot === "?") continue;
+        const color = parseColor(slot);
+        if (!color) continue;
+        if (index === 0 && color !== foreground) {
+          foreground = color;
+          changed = true;
+        } else if (index === 1 && color !== background) {
+          background = color;
+          changed = true;
+        }
+      }
+      if (changed) markColorChanged();
+      return false;
+    })
+  );
+  listeners.push(
+    terminal.parser.registerOscHandler(11, (data) => {
+      const slot = data.split(";")[0] ?? "";
+      if (slot === "?") return false;
+      const color = parseColor(slot);
+      if (color && color !== background) {
+        background = color;
+        markColorChanged();
       }
       return false;
     })
   );
-  for (const [code, setColor] of [
-    [
-      10,
-      (color: string) => {
-        foreground = color;
-      },
-    ],
-    [
-      11,
-      (color: string) => {
-        background = color;
-      },
-    ],
-  ] as const) {
-    listeners.push(
-      terminal.parser.registerOscHandler(code, (data) => {
-        const color = parseColor(data.split(";")[0] ?? "");
-        if (color) setColor(color);
-        return false;
-      })
-    );
-  }
   listeners.push(
     terminal.parser.registerOscHandler(104, (data) => {
-      const slots = data ? data.split(";").map(Number) : defaultPalette.map((_, index) => index);
-      for (const slot of slots) {
-        if (Number.isInteger(slot) && defaultPalette[slot]) palette[slot] = defaultPalette[slot]!;
+      let changed = false;
+      if (!data) {
+        // 无参数：恢复全部 256 个 ANSI 调色板槽到主题默认值。
+        for (let slot = 0; slot < defaultPalette.length; slot += 1) {
+          if (palette[slot] !== defaultPalette[slot]) {
+            palette[slot] = defaultPalette[slot]!;
+            changed = true;
+          }
+        }
+      } else {
+        // 与 xterm 一致：仅纯数字且 0–255 的槽有效，忽略空段/非数字/越界。
+        for (const raw of data.split(";")) {
+          if (!/^\d+$/.test(raw)) continue;
+          const slot = Number.parseInt(raw, 10);
+          if (slot < 0 || slot >= 256 || !defaultPalette[slot]) continue;
+          if (palette[slot] !== defaultPalette[slot]) {
+            palette[slot] = defaultPalette[slot]!;
+            changed = true;
+          }
+        }
       }
+      if (changed) markColorChanged();
       return false;
     })
   );
   listeners.push(
     terminal.parser.registerOscHandler(110, () => {
-      foreground = options.theme.foreground;
+      if (foreground !== options.theme.foreground) {
+        foreground = options.theme.foreground;
+        markColorChanged();
+      }
       return false;
     })
   );
   listeners.push(
     terminal.parser.registerOscHandler(111, () => {
-      background = options.theme.background;
+      if (background !== options.theme.background) {
+        background = options.theme.background;
+        markColorChanged();
+      }
       return false;
     })
   );
   let renderVersion = 0;
+  let renderCount = 0;
   const renderWaiters = new Set<() => void>();
   listeners.push(
     terminal.onRender(() => {
+      paintRequested = false;
       renderVersion += 1;
+      renderCount += 1;
       for (const wake of renderWaiters) wake();
       renderWaiters.clear();
     })
@@ -386,16 +544,19 @@ export async function initializeBrowserRuntime(options: RuntimeOptions): Promise
     });
   const settle = async (): Promise<void> => {
     await document.fonts.ready;
-    const version = renderVersion;
-    terminal.refresh(0, terminal.rows - 1);
-    await waitForRender(version);
-    // write 回调只保证解析完成；两次动画帧让 xterm 绘制及浏览器合成完成。
+    if (paintRequested) {
+      // 有真实变化（写入/resize/光标/主题色/回退）才强制刷新并等待 xterm 绘制边界；
+      // 稳态截图（无变化）只等两帧合成，不再每次 settle 都全量重绘 WebGL/DOM。
+      paintRequested = false;
+      const version = renderVersion;
+      terminal.refresh(0, terminal.rows - 1);
+      await waitForRender(version);
+    }
+    // write 回调只保证解析完成；两次动画帧让 xterm 已排队的绘制及浏览器合成完成。
     await nextFrame();
     await nextFrame();
     kittyRuntime?.render();
   };
-  let imageAddon: ImageAddon | undefined;
-  let kittyRuntime: KittyRuntime | undefined;
   const nativeWrite = (data: string): Promise<void> => new Promise((resolve) => terminal.write(data, resolve));
   const { sixel, iterm, kitty: kittyGraphics } = options.graphics;
   if (sixel || iterm) {
@@ -482,6 +643,12 @@ export async function initializeBrowserRuntime(options: RuntimeOptions): Promise
         if (cell.isBgRGB()) return `#${cell.getBgColor().toString(16).padStart(6, "0")}`;
         if (cell.isBgPalette()) return palette[cell.getBgColor()] ?? background;
         return background;
+      },
+      {
+        // 回退 DOM 后 active() 立即为 false：负 z 图层改回 .xterm-screen 之前的 DOM 底层画布路径。
+        active: () => rendererKind === "webgl",
+        canvas: () => (rendererKind === "webgl" ? webglCanvas : undefined),
+        backgroundColor: () => background,
       }
     );
   }
@@ -639,11 +806,55 @@ export async function initializeBrowserRuntime(options: RuntimeOptions): Promise
       };
     });
   };
+  let captureCursorHidden = false;
+  let captureSavedInactiveStyle: NonNullable<Terminal["options"]["cursorInactiveStyle"]> = "outline";
+  let captureRestoreFocus = false;
+  /**
+   * DOM renderer 的光标由 `.xterm-cursor` 类标记，由 Node 侧摘除类名隐藏；
+   * WebGL renderer 把光标直接画进 canvas（块光标还会改写单元格配色），摘类无效。
+   * 这里用公开的失焦光标样式 `none` + 临时 blur 让 WebGL 不画光标，截图后恢复原样式与焦点。
+   */
+  const setCaptureCursorHidden = async (hidden: boolean): Promise<void> => {
+    if (hidden) {
+      if (captureCursorHidden || rendererKind !== "webgl") return;
+      // 应用已通过 DECSET ?25l 隐藏光标：WebGL 画布本来就不画光标，改失焦样式或 blur/focus
+      // 只会触发无谓的 xterm 重绘；默认隐藏与 cursor:"show" 都直接保持原样。
+      if (!cursorVisible) return;
+      captureCursorHidden = true;
+      captureRestoreFocus = terminal.element?.contains(document.activeElement) === true;
+      captureSavedInactiveStyle = terminal.options.cursorInactiveStyle ?? "outline";
+      terminal.options.cursorInactiveStyle = "none";
+      terminal.blur();
+      // 光标在 WebGL 画布内：失焦重绘后负 z 合成需要重新叠回不含光标的画布内容。
+      paintRequested = true;
+      kittyRuntime?.expectPaint();
+      kittyRuntime?.markDirty();
+      // 等 WebGL 按失焦样式重绘完成再截图。
+      await settle();
+      return;
+    }
+    if (!captureCursorHidden) return;
+    captureCursorHidden = false;
+    terminal.options.cursorInactiveStyle = captureSavedInactiveStyle;
+    if (captureRestoreFocus) terminal.focus();
+    captureRestoreFocus = false;
+    if (cursorVisible) {
+      paintRequested = true;
+      if (rendererKind === "webgl") {
+        kittyRuntime?.expectPaint();
+        kittyRuntime?.markDirty();
+      }
+    }
+    await settle();
+    // DOM renderer 的光标由 .xterm-cursor 类标记：Node 侧摘除/恢复类名后不能再 refresh，
+    // 否则 xterm 会重新生成带光标类的节点；此处不做 settle。
+  };
   host.__tuilens = {
     write: async (data) => {
       const serial = ++paintSerial;
       const started = performance.now();
       await (kittyRuntime ? kittyRuntime.write(data) : nativeWrite(data));
+      paintRequested = true;
       lastPaint = new Promise<number>((resolve) =>
         requestAnimationFrame(() =>
           requestAnimationFrame(() => {
@@ -656,6 +867,7 @@ export async function initializeBrowserRuntime(options: RuntimeOptions): Promise
     },
     resize: (cols, rows) => {
       terminal.resize(cols, rows);
+      paintRequested = true;
     },
     settle,
     state,
@@ -682,6 +894,9 @@ export async function initializeBrowserRuntime(options: RuntimeOptions): Promise
       return { width: Math.ceil(rectangle.width), height: Math.ceil(rectangle.height) };
     },
     renderer: () => rendererKind,
+    setCaptureCursorHidden,
+    themeColors: () => ({ foreground, background, palette: [...palette] }),
+    renderCount: () => renderCount,
     snapshot: (frameId, includeGrid, scrollbackLines) => {
       const buffer = terminal.buffer.active;
       const reusableCell = buffer.getNullCell();
@@ -807,6 +1022,15 @@ export async function initializeBrowserRuntime(options: RuntimeOptions): Promise
       return snapshot;
     },
     dispose: () => {
+      if (webglContextListener) {
+        try {
+          webglContextListener.canvas.removeEventListener("webglcontextlost", webglContextListener.listener);
+        } catch {
+          /* 画布可能已被移除。 */
+        }
+        webglContextListener = undefined;
+      }
+      webglAddon = undefined;
       for (const listener of listeners) listener.dispose();
       kittyRuntime?.dispose();
       imageAddon?.dispose();

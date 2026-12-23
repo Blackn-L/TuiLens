@@ -9,7 +9,8 @@ launch --cwd <path> [--terminal-profile kitty|wezterm|...|<JSON>]
        [--renderer headless|dom|webgl] [--record]
        [--clipboard off|write-only|read-write]
        [--protocol-replies auto|forward|suppress] [--protocol-reply-latency 250] -- <program> [args...]
-                                     headless is the default; dom/webgl activate Chromium on demand
+                                     headless is the default; screenshots prefer WebGL, falling back to DOM;
+                                     explicit dom/webgl activate Chromium immediately (dom forces DOM)
 launch --json <JSON>                 also accepts --file <path> or --stdin
 list [--all]                         list CLI sessions or inventory the shared daemon
 handoff <id>                         issue a one-time token for a CLI-owned session
@@ -89,7 +90,8 @@ launch --cwd <路径> [--terminal-profile kitty|wezterm|...|<JSON>]
        [--renderer headless|dom|webgl] [--record]
        [--clipboard off|write-only|read-write]
        [--protocol-replies auto|forward|suppress] [--protocol-reply-latency 250] -- <程序> [参数...]
-                                     默认 headless；dom/webgl 按需激活 Chromium
+                                     默认 headless；截图视觉层优先 WebGL，不可用回退 DOM；
+                                     显式 dom/webgl 立即激活 Chromium（dom 强制 DOM）
 launch --json <JSON>                 也可使用 --file <文件> 或 --stdin
 list [--all]                        列出 CLI 会话，或查看共享 daemon 的会话概况
 handoff <id>                        为 CLI 持有的会话签发一次性交接令牌

@@ -39,8 +39,21 @@ moves and color-only status changes, on-demand session style tracking (including
 failed/cancelled/timed-out styled calls not enabling tracking, including abort or timeout during pending screenshot/PNG/
 JSON writes), OSC 11 `themeChanged`/`baselineChanged` and `after` colors, whole-screen app-background `baselineChanged`,
 headless CLI styled JSON without empty `cells`, prompt frameId disambiguation, engine-side regional probes, MCP
-progress/cancellation, optional PTY workers, fixed-glyph rendering probes and JSONL watch. MCP launch is exercised with
-`colorMode:"truecolor"`.
+progress/cancellation, optional PTY workers, fixed-glyph rendering probes and JSONL watch. Default on-demand
+visual rendering is verified to prefer WebGL while explicit `renderer:"dom"` stays DOM: seamless block-element
+bars without per-glyph antialiasing dark columns, cursor-hidden and cursor-shown screenshots under both
+backends (including concurrent `Promise.all` captures with hide/show/region options and a failing capture
+that does not block the queue), Kitty virtual placeholders and negative-z placements under WebGL with explicit
+`renderer === "webgl"` assertions, OSC 10/11/4/104 color-format mirroring of xterm 6 (`#RGB`, 9/12-digit `#`,
+`rgb:` widths, stacked slots, palette restore) with negative-z image pixels remaining fully visible after
+OSC 11 changes, explicit theme-colored RGB/palette backgrounds and inverse cells staying opaque over
+negative-z images, WebGL-first PNG/GIF export for `headless` recordings (GIF first frame decoded to verify the
+continuous pure-blue block run; `frames.json` and results report the actual renderer), a DOM-fallback stub,
+and a real `WEBGL_lose_context.loseContext()` regression proving immediate fallback to DOM with consistent
+`engine.renderer`, `snapshot.render.renderer`, session/observe/compare metadata, DOM capture geometry,
+continued writes/scroll/resize/region capture and Kitty negative-z rendering. `runProbe` rejects invalid
+renderer values with `INVALID_ARGUMENT` and still honors explicit `dom`/`headless` policy.
+MCP launch is exercised with `colorMode:"truecolor"`.
 
 Inspect captures in `artifacts/engine/`, `artifacts/images/`, and `artifacts/visual/` for glyphs, colors and clipping.
 Text assertions alone do not prove visual correctness. CI artifacts are not automatically published because terminal output may contain data.

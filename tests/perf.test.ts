@@ -101,11 +101,11 @@ test("性能场景按模板等待每次新证据，并能写出可比较的基�
     const first = await runPerf(manager, { spec, directory, writeBaseline: baselinePath });
     assert.ok(!("matrix" in first));
     assert.equal(first.pass, true);
-    assert.equal(first.environment.renderer, "dom");
+    assert.equal(first.environment.renderer, "webgl");
     const sampled = await Promise.all(inputs.mock.calls.map((call) => call.result!));
     assert.deepEqual(
       sampled.map((sample) => sample.session.renderer),
-      ["dom", "dom", "dom", "dom"]
+      ["webgl", "webgl", "webgl", "webgl"]
     );
     assert.equal(first.metrics[0]?.paintMs?.count, sampled.length);
     assert.equal(first.processTree.errors, 0);
@@ -122,7 +122,7 @@ test("性能场景按模板等待每次新证据，并能写出可比较的基�
       metrics: { phase: string; name: string; p50: number }[];
     };
     assert.equal(baseline.version, 1);
-    assert.equal(baseline.environment.renderer, "dom");
+    assert.equal(baseline.environment.renderer, "webgl");
     assert.equal(baseline.metrics[0]?.phase, "add");
     assert.equal(baseline.metrics[0]?.name, "add-turn");
 
@@ -165,7 +165,7 @@ test("perf 支持明确要求 headless 和未提供绘制能力的引擎", { tim
       directory,
     });
     assert.ok(!("matrix" in graphics));
-    assert.equal(graphics.environment.renderer, "dom");
+    assert.equal(graphics.environment.renderer, "webgl");
     assert.equal(graphics.metrics[0]?.paintMs?.count, singleRound.repeats);
   } finally {
     await Promise.all([headless.closeAll(), custom.closeAll()]);

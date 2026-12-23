@@ -27,6 +27,38 @@ maximum 16777216 pixels, with container/CRC checks before accepting decoded outp
 Fix font, browser, renderer, scale, terminal size and image mode for each baseline. The actual renderer is
 written to observation and comparison metadata; re-record baselines when switching between `dom` and `webgl`.
 Sessions start in `headless`; `manager.compare()` and screenshot captures activate `VisualRenderer` on demand.
+That on-demand visual layer prefers WebGL whenever it is available and automatically falls back to DOM
+otherwise; explicit `renderer: "dom"` forces DOM. WebGL draws block and box-drawing characters with
+whole-cell geometry, so block progress bars and gradients have no per-glyph antialiasing seams, but its
+integer cell widths can change screenshot dimensions and render fingerprints. Baselines captured with the
+old default DOM renderer must be re-recorded, or run the session with `renderer: "dom"` to keep the legacy
+rendering. Always check `renderer` in the observation/comparison metadata rather than assuming a backend.
+If the WebGL context is lost, the runtime falls back to DOM immediately and all metadata (`engine.renderer`,
+`snapshot.render.renderer`, session info, comparisons, replay/scenario/perf reports) follows the live DOM
+backend; capture geometry is recalculated for DOM cell widths. Baselines captured on WebGL therefore no
+longer match after a fallback.
+
+**WebGL negative-z Kitty layers are a pixel-level approximation.** Negative-z placements under WebGL are
+composited from the current WebGL frame: only pixels equal to the current default background inside
+default-background, non-inverse cells become transparent; explicit RGB/palette backgrounds (even when equal
+to the theme background) and inverse cells stay opaque, matching DOM. Glyph antialiasing in the WebGL frame
+is already premixed with the terminal background, so glyph edges copied over bright images can show a slight
+fringe/dark matte compared with DOM's alpha blending. Keying uses pixel color equality plus cell attributes,
+not glyph alpha: explicit foreground glyph pixels or cursor emphasis pixels whose color happens to equal the
+current default background (for example, after OSC 11 sets a pure black background, same-colored explicit
+foreground text or block-cursor emphasis pixels) can also be keyed out as background and reveal the image.
+Solid blocks and whole-cell backgrounds are exact; use explicit `renderer: "dom"` when comparing image
+regions pixel-exactly.
+
+**Performance on software GL:** the WebGL default removes dark seams in block characters, but in headless
+or container environments without a hardware GPU (Chromium SwiftShader) the first screenshot and each
+steady screenshot can be noticeably slower than DOM. On this machine (headless Chromium/Edge, SwiftShader,
+160×50, no graphics) steady screenshots measured roughly 0.18–0.25 s on WebGL versus 0.12–0.15 s on DOM
+(about 1.6×), and first screenshots including browser launch about 0.95–1.0 s versus 0.84 s; a small
+write+paint measured about 0.03 s on both. A reviewer run on a busier machine observed up to ~0.63 s per
+WebGL screenshot versus ~0.20 s for DOM and ~0.1 s versus ~0.01 s for small writes, so absolute numbers vary
+with load. Choose explicit `renderer: "dom"` for higher throughput or CI stability when block-character
+seams are acceptable; the default never switches to DOM automatically based on GPU detection.
 If the 4 MiB replay window was truncated, `visualSyncDegraded` is set and the capture may not represent full history.
 Mask only known nondeterministic regions.
 Captures hide the cursor by default; set `cursor: "show"` when cursor pixels are part of the expected baseline.

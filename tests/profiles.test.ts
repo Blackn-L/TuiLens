@@ -275,14 +275,14 @@ test("profile 录制在源文件删除后仍保留图片能力", { timeout: 30_0
       profile: { name: string; env?: unknown; source?: unknown; capabilities: { scrollback: number } };
     };
     assert.equal(header.version, 2);
-    assert.equal(header.renderer, "dom");
+    assert.equal(header.renderer, "webgl");
     assert.equal(header.profile.name, "sixel");
     assert.equal("env" in header.profile, false);
     assert.equal("source" in header.profile, false);
     assert.equal(header.profile.capabilities.scrollback, 321);
     await rm(profilePath);
     const replay = await manager.replay(session.recordingPath!);
-    assert.equal(replay.renderer, "dom");
+    assert.equal(replay.renderer, "webgl");
     assert.equal(redPixels(await readFile(replay.screenshot!.path)), 192);
   } finally {
     await manager.closeAll();

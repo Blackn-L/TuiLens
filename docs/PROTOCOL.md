@@ -99,7 +99,12 @@ frames. The start must not be later than the end; otherwise the method fails wit
 Only `cast` accepts `noInputMarkers` and `includeInputText`. Use `everyMs`, `atMarkers` and `maxFrames` only with `frames` or `gif`.
 For `frames`, specify an interval, `atMarkers: true` or both. For GIF, `strictMaxBytes: true` rejects an oversized first frame with `EXPORT_FAILED`. Otherwise the exporter keeps it and sets `truncated`.
 
-The response mirrors the SDK result and adds `format`. `truncated` reports frame/byte limits; `sourceTruncated`
+The response mirrors the SDK result and adds `format`. `frames` and `gif` results (and `frames.json`) also carry
+`renderer` (`"dom"` or `"webgl"`) when the engine reports one: it is the actual backend observed at the end of the
+export, read before the engine closes. If the WebGL context is lost and falls back to DOM mid-export, the field
+shows `"dom"` even though frames captured earlier may still use WebGL geometry (GIF keeps its canvas at the
+first-frame size); re-export in a stable environment or use explicit `renderer: "dom"` when every frame must share
+one backend. `truncated` reports frame/byte limits; `sourceTruncated`
 reports the source recording independently. GIF export replays once from t=0 internally when the window starts later,
 preserving earlier text and inline-image state. See [Recording](RECORDING.md#gif).
 
@@ -209,8 +214,17 @@ the resolved name in `terminalProfile`. `graphics` overrides individual image pr
 `dom`/`webgl`, an enabled image protocol, or the first screenshot/visual comparison activates the visual
 layer. The returned session always reflects live state, so it can start as `headless` and later report
 `dom`/`webgl`. `visualSyncDegraded: true` means the bounded replay window was truncated during lazy attach.
-WebGL failure falls back to DOM and returns `dom`. WebGL may use integer cell widths, so screenshot
-dimensions can change; re-record visual baselines when switching renderers.
+
+Whenever the visual layer is activated on demand (first screenshot, visual comparison, paint, glyph probe or
+image protocol) by a session whose renderer is omitted, `headless` or `webgl`, it requests WebGL first.
+Explicit `dom` forces the DOM renderer, which remains the escape hatch for reproducing legacy DOM baselines;
+explicit `webgl` tries WebGL immediately. If the WebGL addon is missing, context creation fails or the
+context is lost, the runtime falls back to DOM. On context loss the page runtime disposes the WebGL addon
+immediately (not after xterm's delayed notice) and notifies Node so `engine.renderer`, session info and
+capture geometry switch to DOM together. Always read the actual backend from the returned session and
+`snapshot.render.renderer` (`dom` after fallback). WebGL uses integer cell widths, so screenshot dimensions
+and render fingerprints can differ from DOM. Re-record visual baselines captured with the old default DOM
+renderer, or set `renderer: "dom"` to keep the old rendering.
 
 ## Keyboard protocols
 
