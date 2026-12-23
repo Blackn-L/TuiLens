@@ -8,15 +8,7 @@ import type {
 export type ProtocolRepliesOptions = NonNullable<LaunchOptions["protocolReplies"]>;
 
 type ReplyKind =
-  | "primary"
-  | "secondary"
-  | "cursor"
-  | "status"
-  | "cellSize"
-  | "windowSize"
-  | "decrqm"
-  | "xtversion"
-  | "keyboard";
+  "primary" | "secondary" | "cursor" | "status" | "cellSize" | "windowSize" | "decrqm" | "xtversion" | "keyboard";
 
 const QUERY_PATTERNS: readonly [ReplyKind, RegExp][] = [
   ["primary", /\x1b\[(?:0)?c/gu],
