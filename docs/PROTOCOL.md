@@ -68,6 +68,31 @@ Every subscriber keeps an independent bounded queue (256 events or 2 MiB); when 
 fills, the oldest `output` block is dropped and a `dropped` event is emitted. Resize and exit are retained
 preferentially, and the PTY write path never waits for a consumer.
 
+`timeoutMs` expiry is a normal end of watch in both modes: the call resolves with
+`{ frames, timedOut: true }`, including in `mode: "events"` with `includeFrames: true` when the timeout fires
+while a compact frame observation is pending or waiting to retry `FRAME_PENDING`. Already queued raw events
+are flushed in order before that return.
+
+A local timeout classifies the outcome first as above, and an aborted watch signal still maps to
+`ABORTED` / `SESSION_CLOSED` first. Otherwise frame observation failures (in `compact` mode and in
+`events` with `includeFrames: true`) are classified as follows:
+
+- `FRAME_PENDING` is retried after 8 ms; a timeout or cancellation during that wait is classified as above.
+- An observation rejecting with `PROCESS_EXITED` ends watch normally. Compact watch falls through to its
+  status check and emits its compact `exit` event once the session is no longer running, otherwise it waits
+  for a change or timeout. Events watch flushes raw events already queued during the observation and
+  resolves promptly with `{ frames, timedOut: false }` without waiting for another exit notification or the
+  timeout; it does not synthesize an `exit` event, so raw `exit` is delivered only if the session queued one.
+- If the watch has not timed out and its signal is not aborted, and the observation itself rejects with
+  `SESSION_CLOSED` (for example a stub or custom `observe`), the watch rejects promptly with that original
+  error, keeping its message and details. A real session close instead aborts the watch signal first:
+  pending observations and waits are cancelled and the watch rejects with `SESSION_CLOSED` from the watch
+  cancellation path, whose `messageZh` is `"watch 已取消"` rather than the underlying observation's
+  message. Aborting the caller's signal (without closing the session) rejects with `ABORTED` from that same
+  cancellation path.
+- All other observation errors (for example `ENGINE_FAILED` or non-`TuiLensError` exceptions) propagate
+  unchanged.
+
 `mark` is an ID-based method: `{ id, name, label?, data? }` returns `{ atMs }`. It writes a bounded marker
 into an active recording. Live event subscribers receive the marker even when recording is off.
 
@@ -156,6 +181,32 @@ takes no screenshot and does not start Chromium.
 highlight box around `target.region`/`target.hitbox` and a crosshair at `target.point` on the before image,
 writing a separate `annotatedScreenshot`. The result carries `evidence: { beforeScreenshot, afterScreenshot,
 annotatedScreenshot }`. Each screenshot reports `path`, `width`, `height` and `frameId`.
+
+Evidence is collected in stages. The before screenshot is captured before the click. The click is then
+delivered; on the success path the after screenshot is captured immediately after delivery and the requested
+annotation is rendered last from the before image, so annotation work never delays the post-click capture.
+Each piece is kept as soon as it completes. If the click has already been delivered and a later evidence step
+fails, `clickText` rejects instead of returning a partial success, and the `TuiLensError` carries a
+`ClickTextDeliveryDetails` object in `details`: `{ accepted: true, target, evidence }`. `target` is the same
+object a successful result returns. `evidence` contains only screenshots that were fully acquired before the
+failure:
+
+- If the after screenshot fails, `beforeScreenshot` is retained. When `annotateTarget` was requested,
+  `clickText` then makes a best-effort annotation from the before image on this failure path; if that
+  succeeds, `annotatedScreenshot` is added to the partial evidence. The primary after-screenshot error is
+  still thrown. If the salvage annotation also fails, the primary error's code and localized messages are
+  unchanged and the secondary reason is recorded in `details.annotationError`.
+- If annotation fails after a successful after screenshot, `beforeScreenshot` and `afterScreenshot` are
+  retained.
+- When only `after` was requested, `evidence` may be `{}`.
+
+The error keeps the original failure's `code`, `messageZh` and `messageEn`; a non-`TuiLensError` failure is
+wrapped as `INTERNAL` with the original reason in `messageZh` and `details.reason` (and the generic English
+internal error in `messageEn`), matching `errorRecord`. Original object-valued `details` are preserved
+alongside the fields above; non-object original details are kept under `causeDetails`. CLI and MCP errors
+expose the same `details`; scenario reports keep the recovered evidence and delivery status as described in
+[Recording](RECORDING.md#scenarios). A failure before delivery (target matching, before screenshot or click
+guards) does not carry these delivery details.
 
 If synchronized output never commits, `clickText` additionally accepts `options.allowPendingFrame:true`.
 This is an explicit escape hatch for reading the pending character buffer, not a guarantee of a stable PNG.

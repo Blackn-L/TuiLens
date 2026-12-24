@@ -64,6 +64,24 @@ MCP 实例在鉴权帧的 `ownerId` 字段中附带私有 UUID，并要求 `auth
 每个订阅者维护独立有界队列（256 条或 2 MiB）；队列满时丢弃最旧的
 `output` 块并发出 `dropped` 事件。resize 与 exit 优先保留，PTY 写入路径绝不等待消费端。
 
+`timeoutMs` 到期在两种模式下都属于正常结束：调用解析为 `{ frames, timedOut: true }`。在
+`mode: "events"` 且 `includeFrames: true` 时，即使超时发生在 compact 帧观察仍在等待，或正在等待
+`FRAME_PENDING` 重试期间，也同样正常返回；返回前已入队的原始事件仍按顺序刷新。
+
+本地超时已触发时优先按上述正常超时处理；watch 的 signal 已中止时仍先映射为 `ABORTED` / `SESSION_CLOSED`。
+其余情况下，compact 观察（`compact` 模式以及 `mode: "events"` + `includeFrames: true`）的失败分类如下：
+
+- `FRAME_PENDING`：等待 8ms 后重试；等待期间超时或取消按上述规则归类。
+- 观察以 `PROCESS_EXITED` 拒绝：视为进程正常结束。compact 模式落到状态检查，会话不再运行时发出 compact
+  `exit` 事件并正常返回，否则继续等待变化或超时。events + `includeFrames` 立即按顺序刷新观察期间已入队的
+  原始事件，然后以 `{ frames, timedOut: false }` 正常返回，不再等待下一次退出通知或超时；它不会合成
+  `exit` 事件，只有会话确实入队了原始 `exit` 才会收到。
+- 若 watch 尚未超时且 signal 未中止，而观察本身以 `SESSION_CLOSED` 拒绝（例如 stub 或自定义 `observe`），
+  watch 会立即以该原始错误拒绝，保留其消息与 details。真实会话关闭则先中止 watch 的 signal：在途观察与
+  等待被取消，watch 由取消路径以 `SESSION_CLOSED` 拒绝，其 `messageZh` 为 `watch 已取消`，而不是底层观察
+  错误的 `会话已关闭`。调用方中止 signal（未关闭会话）同样由该取消路径以 `ABORTED` 拒绝。
+- 其它观察错误（例如 `ENGINE_FAILED` 或非 `TuiLensError` 异常）原样传播。
+
 `mark` 是基于 ID 的方法：`{ id, name, label?, data? }` 返回 `{ atMs }`。它向正在进行的录制写入有界
 marker。即使未开启录制，实时事件订阅者也会收到 marker。
 
@@ -150,6 +168,25 @@ hitbox 以文字区域为基准向四周扩展；point 支持 center、left、ri
 `target.hitbox` 高亮框与 `target.point` 落点十字，并写出独立的 `annotatedScreenshot`。
 返回值携带 `evidence: { beforeScreenshot, afterScreenshot, annotatedScreenshot }`，每张截图包含
 `path`、`width`、`height` 与 `frameId`。
+
+证据分阶段采集：先取得点击前截图，再送达点击；成功路径在送达后立即采集点击后截图，最后才用点击前
+画面生成请求的标注，因此标注耗时不会推迟瞬态点击后画面的截图。每一步完整取得后立即保留。若点击已经
+送达，而后续证据步骤（点击后截图或标注）失败，`clickText` 会 reject 而不会把部分成功当作正常返回；
+`TuiLensError.details` 携带 `ClickTextDeliveryDetails` 对象 `{ accepted: true, target, evidence }`。
+`target` 与成功结果的对象相同；`evidence` 只包含失败前已完整取得的截图：
+
+- 点击后截图失败时保留 `beforeScreenshot`。若请求过 `annotateTarget`，`clickText` 会在该失败路径上
+  基于点击前画面尽力补做标注；补做成功则把 `annotatedScreenshot` 并入部分证据，仍抛出原始的点击后
+  截图主错误。若补做标注也失败，主错误的 `code` 与双语消息保持不变，次要原因记录在
+  `details.annotationError`。
+- 点击后截图成功后标注失败时，保留 `beforeScreenshot` 与 `afterScreenshot`。
+- 只请求 `after` 时 `evidence` 可能为 `{}`。
+
+错误保留原始失败的 `code`、`messageZh` 与 `messageEn`；非 `TuiLensError` 的普通失败包装为 `INTERNAL`，
+`messageZh` 与 `details.reason` 保留原始原因，`messageEn` 为通用英文内部错误，与 `errorRecord` 一致；
+原始对象形式的 `details` 与上述字段合并保留，非对象形式的原始详情保存在 `causeDetails`。CLI 与 MCP
+错误暴露同样的 `details`；场景报告按下文[录制](RECORDING.md#场景)的说明保留已恢复的证据和送达状态。
+送达之前的失败（目标匹配、点击前截图或点击保护）不携带这些送达详情。
 
 同步输出始终不提交时，`clickText` 还支持 `options.allowPendingFrame:true`。
 这是显式读取未提交字符缓冲的逃生口，不保证 PNG 稳定；点击前仍重新校验目标区域指纹。

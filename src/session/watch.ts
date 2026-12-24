@@ -1,7 +1,7 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { redactInput } from "../core/redaction.js";
 import { TuiLensError } from "../core/errors.js";
-import type { WatchEvent, WatchEventsOptions } from "../core/types.js";
+import type { Observation, WatchEvent, WatchEventsOptions } from "../core/types.js";
 import type { ManagedSession, OperationControl } from "./session.js";
 
 /** watch 推送的事件名；events 模式会复用同名通道传输原始事件。 */
@@ -15,6 +15,48 @@ export interface WatchResult {
 /** 单个订阅者的有界事件队列上限。 */
 export const MAX_WATCH_QUEUE_EVENTS = 256;
 export const MAX_WATCH_QUEUE_BYTES = 2 * 1024 * 1024;
+
+function watchCancelledError(closeSignal: AbortSignal): TuiLensError {
+  return new TuiLensError(closeSignal.aborted ? "SESSION_CLOSED" : "ABORTED", "watch 已取消");
+}
+
+type WatchObserveOutcome =
+  { kind: "observed"; observation: Observation } | { kind: "timedOut" } | { kind: "retry" } | { kind: "exited" };
+
+/**
+ * compact 与 events(includeFrames) 共用的一次观察尝试。
+ * - 本地 timeoutMs 到期会中止 signal，必须先于外部取消归类为正常结束；
+ * - 外部 signal 取消 / 会话关闭分别抛出 ABORTED / SESSION_CLOSED；
+ * - FRAME_PENDING 后重设并短暂等待再重试，等待期间超时仍返回 timedOut；
+ * - PROCESS_EXITED 返回 exited，由调用方按进程结束处理，不再等待通知或超时；
+ * - SESSION_CLOSED 与其余错误原样抛出，由 watch 以对应错误结束。
+ */
+async function observeWatchFrame(
+  session: Pick<ManagedSession, "observe">,
+  signal: AbortSignal,
+  closeSignal: AbortSignal,
+  timedOut: () => boolean
+): Promise<WatchObserveOutcome> {
+  try {
+    const observation = await session.observe({ view: "compact", screenshot: false }, { signal });
+    return { kind: "observed", observation };
+  } catch (error) {
+    if (timedOut()) return { kind: "timedOut" };
+    if (signal.aborted) throw watchCancelledError(closeSignal);
+    if (!(error instanceof TuiLensError)) throw error;
+    if (error.code === "PROCESS_EXITED") return { kind: "exited" };
+    if (error.code !== "FRAME_PENDING") throw error;
+    // The pending synchronized frame may end without another output batch.
+    // Re-arm and retry instead of waiting for a publish.
+    try {
+      await sleep(8, undefined, { signal });
+    } catch {
+      if (timedOut()) return { kind: "timedOut" };
+      if (signal.aborted) throw watchCancelledError(closeSignal);
+    }
+    return { kind: "retry" };
+  }
+}
 
 interface WatchStreamState {
   events: { event: WatchEvent; bytes: number }[];
@@ -136,41 +178,19 @@ export class SessionWatch {
     try {
       while (true) {
         if (timedOut) return { frames, timedOut: true };
-        if (signal.aborted) {
-          throw new TuiLensError(this.closeSignal.aborted ? "SESSION_CLOSED" : "ABORTED", "watch 已取消");
-        }
+        if (signal.aborted) throw watchCancelledError(this.closeSignal);
         if (dirty) {
           dirty = false;
-          try {
-            const observation = await this.session.observe({ view: "compact", screenshot: false }, { signal });
+          const outcome = await observeWatchFrame(this.session, signal, this.closeSignal, () => timedOut);
+          // exited intentionally falls through to the status check below, matching the previous ignored path.
+          if (outcome.kind === "timedOut") return { frames, timedOut: true };
+          if (outcome.kind === "retry") dirty = true;
+          if (outcome.kind === "observed") {
+            const observation = outcome.observation;
             if (observation.snapshot.frameId !== lastFrame) {
               lastFrame = observation.snapshot.frameId;
               frames += 1;
               emit("frame", observation);
-            }
-          } catch (error) {
-            if (timedOut) return { frames, timedOut: true };
-            if (signal.aborted) {
-              throw new TuiLensError(this.closeSignal.aborted ? "SESSION_CLOSED" : "ABORTED", "watch 已取消");
-            }
-            if (
-              !(error instanceof TuiLensError) ||
-              !["FRAME_PENDING", "PROCESS_EXITED", "SESSION_CLOSED"].includes(error.code)
-            ) {
-              throw error;
-            }
-            if (error.code === "FRAME_PENDING") {
-              // The pending synchronized frame may end without another output batch.
-              // Re-arm the dirty flag and retry instead of waiting for a publish.
-              dirty = true;
-              try {
-                await sleep(8, undefined, { signal });
-              } catch {
-                if (timedOut) return { frames, timedOut: true };
-                if (signal.aborted) {
-                  throw new TuiLensError(this.closeSignal.aborted ? "SESSION_CLOSED" : "ABORTED", "watch 已取消");
-                }
-              }
             }
           }
         }
@@ -277,19 +297,30 @@ export class SessionWatch {
       while (true) {
         flush();
         if (timedOut) return { frames, timedOut: true };
-        if (signal.aborted) {
-          throw new TuiLensError(this.closeSignal.aborted ? "SESSION_CLOSED" : "ABORTED", "watch 已取消");
-        }
+        if (signal.aborted) throw watchCancelledError(this.closeSignal);
         if (exited || this.session.info().status !== "running") {
           flush();
           return { frames, timedOut: false };
         }
         if (stream.options.includeFrames) {
-          const observation = await this.session.observe({ view: "compact", screenshot: false }, { signal });
-          if (observation.snapshot.frameId !== lastFrame) {
-            lastFrame = observation.snapshot.frameId;
-            frames += 1;
-            emit("frame", observation);
+          const outcome = await observeWatchFrame(this.session, signal, this.closeSignal, () => timedOut);
+          // PROCESS_EXITED is terminal even if session.info() has not flipped yet: flush raw events
+          // queued during the observation, then end normally without waiting for another wake or timeout.
+          // No synthetic exit event is added; exit events are delivered only when the session queued one.
+          if (outcome.kind === "exited") {
+            flush();
+            return { frames, timedOut: false };
+          }
+          // Loop back to the head so queued raw events are flushed in order before a timeout return,
+          // and FRAME_PENDING is re-armed without waiting for another publish.
+          if (outcome.kind === "timedOut" || outcome.kind === "retry") continue;
+          if (outcome.kind === "observed") {
+            const observation = outcome.observation;
+            if (observation.snapshot.frameId !== lastFrame) {
+              lastFrame = observation.snapshot.frameId;
+              frames += 1;
+              emit("frame", observation);
+            }
           }
         }
         await waitForEvent();

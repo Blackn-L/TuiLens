@@ -189,6 +189,7 @@ CLI 成功输出为 `{ "ok": true, "data": { "format": "gif", ... } }`。
 `observe` 步骤会保存截图。即使场景通过，`compare`、图片协议和证据采集也可能启动 Chromium。
 
 `evidenceOnFailure` 默认关闭。开启后，执行器会在 `input` 和 `clickText` 步骤前后截图，并标注点击目标。
+对 `clickText`，证据围绕点击送达分阶段采集：内置管理器先取得点击前截图，再送达点击，随后立即采集点击后截图，最后才用点击前画面生成目标标注；标注耗时不会推迟成功路径上的点击后截图。若点击已送达，而后续证据步骤失败，场景仍然判定失败并记录该错误。失败的 `clickText` 步骤会保留失败前已取得的部分证据：请求过 `beforeScreenshot` 时它始终保留；若点击后截图失败且请求过标注，管理器会在该失败路径上尽力补做标注，成功则保留 `annotatedScreenshot`，同时仍抛出点击后截图的主错误；若点击后截图成功而标注失败，则保留 `beforeScreenshot` 与 `afterScreenshot`，但不包含 `annotatedScreenshot`。若点击后截图本身失败，则不包含 `afterScreenshot`。若补做标注也失败，主错误的 code 与消息保持不变，次要原因记录在 `error.details.annotationError`。该步骤的 `result` 为 `{ target, accepted: true }`（`target` 与成功点击相同），让报告能区分“点击已送达但证据采集失败”。步骤的 `error.details` 携带相同的 `accepted`、`target` 与部分 `evidence`，返回结果与落盘的报告 JSON 中均包含这些字段。若随后用于失败报告的补拍截图也失败，它会作为单独的 `failureEvidence` 条目记录，不会丢弃已恢复的点击证据。
 失败时报告保留已采集的证据。通过时删除临时截图及配套 JSON，保留 `observe` 步骤及 `clickText.options.evidence` 显式请求的截图。
 启用录制且未达到容量上限时，每个已开始的步骤都会写入 `step:N:start` 以及 `step:N:pass` 或 `step:N:fail`，包括最后等待进程退出的步骤。`end` 位于文件末尾。
 

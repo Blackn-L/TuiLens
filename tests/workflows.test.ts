@@ -4,15 +4,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { PNG } from "pngjs";
 import { SessionManager } from "../src/session/manager.js";
 import { RecordingWriter } from "../src/recording/writer.js";
 import { replayRecording } from "../src/recording/replay.js";
 import { isScenarioMatrixResult } from "../src/reporting/bundle.js";
+import { errorRecord, TuiLensError } from "../src/core/errors.js";
 import { createBrowserEngine } from "../src/engine/browser-engine.js";
+import { createHeadlessEngine } from "../src/engine/headless-core.js";
 import { forceWebglContextLossForTests } from "../src/engine/visual-renderer.js";
-import type { TerminalEngine } from "../src/core/types.js";
+import type { ClickTextDeliveryDetails, TerminalEngine } from "../src/core/types.js";
 
 const fixture = fileURLToPath(new URL("./fixtures/sample-tui.js", import.meta.url));
+
 test("真实终端：区域截图、比较、精确定位、过期保护、输入与离线回放", { timeout: 60000 }, async () => {
   const directory = await mkdtemp(join(tmpdir(), "tuilens-workflow-"));
   const manager = new SessionManager({ artifactDir: directory });
@@ -337,6 +341,397 @@ test("a passing scenario keeps explicitly requested click evidence", async (t) =
   assert.equal(evidence.annotatedScreenshot, undefined);
   assert.equal((await readdir(directory)).length, 3);
   assert.ok((await stat(evidence.afterScreenshot.path)).isFile());
+});
+
+function clickEvidencePng(): Buffer {
+  const image = new PNG({ width: 80, height: 20 });
+  for (let offset = 0; offset < image.data.length; offset += 4) {
+    image.data[offset] = 16;
+    image.data[offset + 1] = 17;
+    image.data[offset + 2] = 20;
+    image.data[offset + 3] = 255;
+  }
+  return PNG.sync.write(image);
+}
+
+const CLICK_EVIDENCE_PNG = clickEvidencePng();
+
+/** 真实 Node 子进程：启用字符格 SGR 鼠标上报，收到左键按下后把 PTY 写入的落点写到 marker 文件。 */
+function clickMarkerFixture(directory: string): { marker: string; args: string[] } {
+  const marker = join(directory, "click-delivered.txt");
+  const script = [
+    'const fs = require("node:fs");',
+    "process.stdin.setRawMode(true);",
+    "process.stdin.resume();",
+    'process.stdout.write("\\x1b[?1003h\\x1b[?1006h\\x1b[2J\\x1b[HREADY  [ Run ]\\r\\n");',
+    `const marker = ${JSON.stringify(marker)};`,
+    'process.stdin.on("data", (chunk) => {',
+    '  const match = /\\x1b\\[<0;(\\d+);(\\d+)M/.exec(chunk.toString("utf8"));',
+    '  if (match) fs.writeFileSync(marker, match[1] + "," + match[2], "utf8");',
+    "});",
+    "setInterval(() => {}, 1000);",
+  ].join("\n");
+  return { marker, args: ["-e", script] };
+}
+
+async function waitForClickMarker(path: string): Promise<string> {
+  const deadline = performance.now() + 5000;
+  let lastError: unknown;
+  while (performance.now() < deadline) {
+    try {
+      return await readFile(path, "utf8");
+    } catch (error) {
+      lastError = error;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  }
+  throw new Error(`click marker was not written: ${String(lastError)}`);
+}
+
+type ClickEvidenceFailure =
+  "after-tuilens-error" | "after-plain-error" | "annotate-plain-error" | "after-and-annotate-error";
+
+/**
+ * 无浏览器的确定性引擎：包装真实 headless core，仅替换 screenshot。
+ * 第 1 次截图是点击前证据，第 2 次是点击后证据；不同模式在对应调用注入失败。
+ */
+function clickEvidenceManager(directory: string, failure: ClickEvidenceFailure) {
+  let screenshots = 0;
+  const manager = new SessionManager({
+    artifactDir: directory,
+    engineFactory: async (options) => {
+      const base = await createHeadlessEngine(options);
+      return {
+        ...base,
+        screenshot: async () => {
+          screenshots += 1;
+          if (failure === "after-tuilens-error" && screenshots >= 2) {
+            throw new TuiLensError(
+              "SCREENSHOT_FAILED",
+              "截图失败：渲染层无响应",
+              { stage: "after" },
+              "The screenshot could not be produced (test)."
+            );
+          }
+          if (failure === "after-plain-error" && screenshots === 2) {
+            throw new Error("renderer exploded");
+          }
+          if (failure === "after-and-annotate-error") {
+            if (screenshots === 1) {
+              // 点击前截图落盘为坏 PNG：after 主错误之后补做标注时 PNG 解码会失败。
+              return { png: Buffer.from("not-a-png"), width: 80, height: 20 };
+            }
+            throw new TuiLensError(
+              "SCREENSHOT_FAILED",
+              "截图失败：点击后主错误",
+              { stage: "after" },
+              "Primary after screenshot failure (test)."
+            );
+          }
+          if (failure === "annotate-plain-error" && screenshots === 1) {
+            // observe 会照常落盘；点击后截图成功，随后 annotateTargetArtifact 的 PNG 解码会失败。
+            return { png: Buffer.from("not-a-png"), width: 80, height: 20 };
+          }
+          return { png: CLICK_EVIDENCE_PNG, width: 80, height: 20 };
+        },
+      };
+    },
+  });
+  return { manager, screenshots: () => screenshots };
+}
+
+type ScenarioStepRecord = {
+  type: string;
+  result?: unknown;
+  evidence?: import("../src/core/types.js").InteractionEvidence;
+  error?: {
+    code: string;
+    message: string;
+    messageZh: string;
+    messageEn: string;
+    details?: ClickTextDeliveryDetails & Record<string, unknown>;
+  };
+};
+
+test("clickText 送达后截图失败：场景报告保留失败路径兜底补做的标注、点击前证据与原始错误", {
+  timeout: 30000,
+}, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-click-after-tuilens-"));
+  const engine = clickEvidenceManager(directory, "after-tuilens-error");
+  const manager = engine.manager;
+  t.after(async () => {
+    await manager.closeAll();
+    await rm(directory, { recursive: true, force: true, maxRetries: 5 });
+  });
+  const child = clickMarkerFixture(directory);
+  const report = await manager.scenario({
+    version: 1,
+    evidenceOnFailure: true,
+    launch: { command: process.execPath, args: child.args, cols: 40, rows: 10 },
+    steps: [
+      { type: "wait", conditions: [{ kind: "text", text: "READY" }], timeoutMs: 10000 },
+      { type: "clickText", text: "Run" },
+    ],
+  });
+  assert.ok(!isScenarioMatrixResult(report));
+  if (isScenarioMatrixResult(report)) throw new Error("unexpected matrix");
+  assert.equal(report.pass, false);
+  const clickStep = report.steps.find((step) => step.type === "clickText") as ScenarioStepRecord | undefined;
+  assert.ok(clickStep);
+  const error = clickStep.error;
+  assert.ok(error);
+  assert.equal(error.code, "SCREENSHOT_FAILED");
+  assert.equal(error.messageZh, "截图失败：渲染层无响应");
+  assert.equal(error.messageEn, "The screenshot could not be produced (test).");
+  const details = error.details;
+  assert.ok(details);
+  assert.equal(details.accepted, true);
+  assert.equal(details.stage, "after");
+  assert.equal(details.target.text, "Run");
+  assert.deepEqual(details.target.region, { x: 9, y: 0, width: 3, height: 1 });
+  assert.deepEqual(details.target.hitbox, { x: 9, y: 0, width: 3, height: 1 });
+  assert.deepEqual(details.target.point, { x: 10, y: 0 });
+  // after 截图失败；标注只在失败路径上尽力补做成功，因此部分证据仍包含 before + annotated。
+  assert.equal(details.annotationError, undefined);
+  assert.deepEqual(clickStep.evidence, details.evidence);
+  assert.deepEqual(clickStep.evidence, {
+    beforeScreenshot: details.evidence.beforeScreenshot,
+    annotatedScreenshot: details.evidence.annotatedScreenshot,
+  });
+  assert.ok(details.evidence.beforeScreenshot);
+  assert.ok(details.evidence.annotatedScreenshot);
+  assert.equal(details.evidence.afterScreenshot, undefined);
+  for (const shot of [details.evidence.beforeScreenshot, details.evidence.annotatedScreenshot]) {
+    const info = await stat(shot.path);
+    assert.ok(info.isFile() && info.size > 0, `missing evidence file ${shot.path}`);
+  }
+  assert.ok((await stat(details.evidence.beforeScreenshot.path.replace(/\.png$/u, ".json"))).isFile());
+  assert.deepEqual(clickStep.result, { target: details.target, accepted: true });
+  // failureScreenshot 的额外截图也失败时，不得抹掉已恢复的点击证据。
+  assert.equal(report.failureScreenshot, undefined);
+  assert.ok(report.steps.some((step) => step.type === "failureEvidence"));
+  assert.equal(engine.screenshots(), 3);
+  // 真实子进程收到按下事件，坐标是 SGR 的 1 基坐标。
+  const marker = await waitForClickMarker(child.marker);
+  assert.equal(marker, `${details.target.point.x + 1},${details.target.point.y + 1}`);
+  // 落盘报告与内存结果一致。
+  const onDisk = JSON.parse(await readFile(report.reportPath, "utf8")) as {
+    pass: boolean;
+    steps: ScenarioStepRecord[];
+  };
+  assert.equal(onDisk.pass, false);
+  const diskStep = onDisk.steps.find((step) => step.type === "clickText");
+  assert.ok(diskStep);
+  assert.deepEqual(diskStep.evidence, clickStep.evidence);
+  assert.deepEqual(diskStep.result, clickStep.result);
+  assert.deepEqual(diskStep.error, clickStep.error);
+});
+
+test("clickText 送达后普通 Error 失败包装为 INTERNAL，保留原因、部分证据与送达状态", { timeout: 30000 }, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-click-after-plain-"));
+  const engine = clickEvidenceManager(directory, "after-plain-error");
+  const manager = engine.manager;
+  t.after(async () => {
+    await manager.closeAll();
+    await rm(directory, { recursive: true, force: true, maxRetries: 5 });
+  });
+  const child = clickMarkerFixture(directory);
+  const report = await manager.scenario({
+    version: 1,
+    evidenceOnFailure: true,
+    launch: { command: process.execPath, args: child.args, cols: 40, rows: 10 },
+    steps: [
+      { type: "wait", conditions: [{ kind: "text", text: "READY" }], timeoutMs: 10000 },
+      { type: "clickText", text: "Run" },
+    ],
+  });
+  assert.ok(!isScenarioMatrixResult(report));
+  if (isScenarioMatrixResult(report)) throw new Error("unexpected matrix");
+  assert.equal(report.pass, false);
+  const clickStep = report.steps.find((step) => step.type === "clickText") as ScenarioStepRecord | undefined;
+  assert.ok(clickStep);
+  const error = clickStep.error;
+  assert.ok(error);
+  assert.equal(error.code, "INTERNAL");
+  assert.equal(error.messageZh, "renderer exploded");
+  assert.equal(error.messageEn, "An unexpected internal error occurred.");
+  const details = error.details;
+  assert.ok(details);
+  assert.equal(details.reason, "renderer exploded");
+  assert.equal(details.annotationError, undefined);
+  assert.equal(details.accepted, true);
+  assert.ok(details.evidence.beforeScreenshot);
+  assert.ok(details.evidence.annotatedScreenshot);
+  assert.equal(details.evidence.afterScreenshot, undefined);
+  assert.deepEqual(clickStep.evidence, details.evidence);
+  assert.deepEqual(clickStep.result, { target: details.target, accepted: true });
+  for (const shot of [details.evidence.beforeScreenshot, details.evidence.annotatedScreenshot]) {
+    assert.ok((await stat(shot.path)).size > 0);
+  }
+  assert.ok(report.failureScreenshot);
+  assert.ok((await stat(report.failureScreenshot)).size > 0);
+  assert.equal(engine.screenshots(), 3);
+  assert.equal(await waitForClickMarker(child.marker), `${details.target.point.x + 1},${details.target.point.y + 1}`);
+  const onDisk = JSON.parse(await readFile(report.reportPath, "utf8")) as { steps: ScenarioStepRecord[] };
+  const diskStep = onDisk.steps.find((step) => step.type === "clickText");
+  assert.deepEqual(diskStep?.evidence, clickStep.evidence);
+  assert.deepEqual(diskStep?.result, clickStep.result);
+  assert.deepEqual(diskStep?.error, clickStep.error);
+});
+
+test("clickText after 截图成功但标注失败：保留点击前后证据与 accepted，场景仍失败", {
+  timeout: 30000,
+}, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-click-annotate-fail-"));
+  const engine = clickEvidenceManager(directory, "annotate-plain-error");
+  const manager = engine.manager;
+  t.after(async () => {
+    await manager.closeAll();
+    await rm(directory, { recursive: true, force: true, maxRetries: 5 });
+  });
+  const child = clickMarkerFixture(directory);
+  const report = await manager.scenario({
+    version: 1,
+    evidenceOnFailure: true,
+    launch: { command: process.execPath, args: child.args, cols: 40, rows: 10 },
+    steps: [
+      { type: "wait", conditions: [{ kind: "text", text: "READY" }], timeoutMs: 10000 },
+      { type: "clickText", text: "Run" },
+    ],
+  });
+  assert.ok(!isScenarioMatrixResult(report));
+  if (isScenarioMatrixResult(report)) throw new Error("unexpected matrix");
+  assert.equal(report.pass, false);
+  const clickStep = report.steps.find((step) => step.type === "clickText") as ScenarioStepRecord | undefined;
+  assert.ok(clickStep);
+  const error = clickStep.error;
+  assert.ok(error);
+  assert.equal(error.code, "INTERNAL");
+  assert.equal(error.messageEn, "An unexpected internal error occurred.");
+  const details = error.details;
+  assert.ok(details);
+  assert.equal(typeof details.reason, "string");
+  assert.ok(details.reason && details.reason.length > 0);
+  assert.equal(error.messageZh, details.reason);
+  assert.equal(details.accepted, true);
+  assert.ok(details.evidence.beforeScreenshot);
+  assert.ok(details.evidence.afterScreenshot);
+  assert.equal(details.evidence.annotatedScreenshot, undefined);
+  assert.deepEqual(clickStep.evidence, details.evidence);
+  assert.deepEqual(clickStep.result, { target: details.target, accepted: true });
+  assert.ok((await stat(details.evidence.beforeScreenshot.path)).size > 0);
+  assert.ok((await stat(details.evidence.afterScreenshot.path)).size > 0);
+  assert.equal(engine.screenshots(), 3, "before screenshot + after screenshot + scenario failure capture");
+  assert.equal(await waitForClickMarker(child.marker), `${details.target.point.x + 1},${details.target.point.y + 1}`);
+  const onDisk = JSON.parse(await readFile(report.reportPath, "utf8")) as { steps: ScenarioStepRecord[] };
+  const diskStep = onDisk.steps.find((step) => step.type === "clickText");
+  assert.deepEqual(diskStep?.evidence, clickStep.evidence);
+  assert.deepEqual(diskStep?.result, clickStep.result);
+  assert.deepEqual(diskStep?.error, clickStep.error);
+});
+
+test("clickText after 失败后补做标注也失败：保留主错误与部分证据，仅在 details 记录次要原因", {
+  timeout: 30000,
+}, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-click-after-annotate-fail-"));
+  const engine = clickEvidenceManager(directory, "after-and-annotate-error");
+  const manager = engine.manager;
+  t.after(async () => {
+    await manager.closeAll();
+    await rm(directory, { recursive: true, force: true, maxRetries: 5 });
+  });
+  const child = clickMarkerFixture(directory);
+  const report = await manager.scenario({
+    version: 1,
+    evidenceOnFailure: true,
+    launch: { command: process.execPath, args: child.args, cols: 40, rows: 10 },
+    steps: [
+      { type: "wait", conditions: [{ kind: "text", text: "READY" }], timeoutMs: 10000 },
+      { type: "clickText", text: "Run" },
+    ],
+  });
+  assert.ok(!isScenarioMatrixResult(report));
+  if (isScenarioMatrixResult(report)) throw new Error("unexpected matrix");
+  assert.equal(report.pass, false);
+  const clickStep = report.steps.find((step) => step.type === "clickText") as ScenarioStepRecord | undefined;
+  assert.ok(clickStep);
+  const error = clickStep.error;
+  assert.ok(error);
+  // 补做标注抛出的是普通 Error（本应为 INTERNAL），但主错误必须保持点击后截图的原始 TuiLensError。
+  assert.equal(error.code, "SCREENSHOT_FAILED");
+  assert.equal(error.messageZh, "截图失败：点击后主错误");
+  assert.equal(error.messageEn, "Primary after screenshot failure (test).");
+  const details = error.details;
+  assert.ok(details);
+  assert.equal(details.accepted, true);
+  assert.equal(details.stage, "after");
+  assert.equal(details.reason, undefined);
+  assert.equal(typeof details.annotationError, "string");
+  assert.ok(details.annotationError && details.annotationError.length > 0);
+  assert.ok(details.evidence.beforeScreenshot);
+  assert.equal(details.evidence.afterScreenshot, undefined);
+  assert.equal(details.evidence.annotatedScreenshot, undefined);
+  assert.deepEqual(clickStep.evidence, details.evidence);
+  assert.deepEqual(clickStep.result, { target: details.target, accepted: true });
+  assert.ok((await stat(details.evidence.beforeScreenshot.path)).size > 0);
+  assert.equal(engine.screenshots(), 3, "before + failed after + failed scenario failure capture; no extra shots");
+  assert.equal(await waitForClickMarker(child.marker), `${details.target.point.x + 1},${details.target.point.y + 1}`);
+  const onDisk = JSON.parse(await readFile(report.reportPath, "utf8")) as { steps: ScenarioStepRecord[] };
+  const diskStep = onDisk.steps.find((step) => step.type === "clickText");
+  assert.deepEqual(diskStep?.evidence, clickStep.evidence);
+  assert.deepEqual(diskStep?.result, clickStep.result);
+  assert.deepEqual(diskStep?.error, clickStep.error);
+});
+
+test("直接调用 manager.clickText 在后置截图失败时 reject 可检查的 TuiLensError.details", {
+  timeout: 30000,
+}, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-click-direct-"));
+  const engine = clickEvidenceManager(directory, "after-tuilens-error");
+  const manager = engine.manager;
+  t.after(async () => {
+    await manager.closeAll();
+    await rm(directory, { recursive: true, force: true, maxRetries: 5 });
+  });
+  const child = clickMarkerFixture(directory);
+  try {
+    const session = await manager.launch({ command: process.execPath, args: child.args, cols: 40, rows: 10 });
+    await manager.wait(session.id, { conditions: [{ kind: "text", text: "READY" }], timeoutMs: 10000 });
+    let caught: unknown;
+    try {
+      await manager.clickText(session.id, "Run", undefined, {
+        evidence: { before: true, after: true, annotateTarget: true },
+      });
+    } catch (error) {
+      caught = error;
+    }
+    assert.ok(caught instanceof TuiLensError);
+    assert.equal(caught.code, "SCREENSHOT_FAILED");
+    assert.equal(caught.messageZh, "截图失败：渲染层无响应");
+    assert.equal(caught.messageEn, "The screenshot could not be produced (test).");
+    assert.ok(caught.cause instanceof TuiLensError);
+    assert.equal(caught.cause.code, "SCREENSHOT_FAILED");
+    const details = caught.details as ClickTextDeliveryDetails & { stage?: string };
+    assert.equal(details.accepted, true);
+    assert.equal(details.stage, "after");
+    assert.equal(details.target.text, "Run");
+    assert.ok(details.evidence.beforeScreenshot);
+    assert.ok(details.evidence.annotatedScreenshot);
+    assert.equal(details.evidence.afterScreenshot, undefined);
+    for (const shot of [details.evidence.beforeScreenshot, details.evidence.annotatedScreenshot]) {
+      assert.ok((await stat(shot.path)).size > 0);
+    }
+    assert.equal(engine.screenshots(), 2);
+    assert.equal(await waitForClickMarker(child.marker), `${details.target.point.x + 1},${details.target.point.y + 1}`);
+    // CLI/MCP 使用的 errorRecord 原样携带结构化 details 与双语消息。
+    const record = errorRecord(caught);
+    assert.equal(record.code, "SCREENSHOT_FAILED");
+    assert.equal(record.messageZh, "截图失败：渲染层无响应");
+    assert.equal(record.messageEn, "The screenshot could not be produced (test).");
+    assert.deepEqual(record.details, caught.details);
+  } finally {
+    await manager.closeAll();
+  }
 });
 
 test("the quick-start sample clears the old drag status when exiting", async (t) => {
