@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.7.6
+
+### Added
+
+- `observe.view:"styled"` returns the compact text screen plus the terminal theme, the viewport's dominant `baselineBackground` and a prioritized, bounded summary of non-default style runs (effective `fg`/`bg`, `bold`, `italic`, `underline`, `inverse`). It runs entirely in the headless core without screenshots or Chromium, and suits text-only or weak-vision models. Style collection is opt-in per session: only a fully successful `styled` observation enables it for later frames, while default `compact`/`full`/`cells`/`diff` observations keep their previous output and lightweight path.
+- Style-aware `diff`: `styleChanges` reports readable effective-appearance changes aligned to target grapheme units, including selection-highlight moves, color-only status changes and small fill or block progress updates. `themeChanged` and `baselineChanged` report global theme or dominant-background changes, and `styleChangesTruncated` marks budget exhaustion. Decorative animation, solid art and low-signal noise are filtered before budgeting.
+- `FramesExportResult`, `GifExportResult` and `frames.json` expose the actual `renderer` when available, so callers can tell whether an export ran on WebGL or fell back to DOM.
+
+### Changed
+
+- Screenshots and the lazily activated visual layer now prefer WebGL when available and fall back to DOM. Explicit `renderer:"dom"` forces DOM for legacy baselines or throughput; explicit `webgl` still requests WebGL immediately. The same policy applies to glyph probes, replay, visual comparison and PNG-frame/GIF export.
+- WebGL renders block and box-drawing characters as whole-cell custom glyphs, removing the per-cell antialiasing seams that split `▄` progress bars under the DOM renderer. WebGL uses integer cell widths, so default screenshot dimensions and render fingerprints can differ from earlier DOM captures.
+- WebGL screenshot captures hide the canvas-rendered cursor, serialize concurrent captures per engine and ignore stable captures when the application already hid the cursor. Context loss falls back to DOM immediately, updates `renderer` metadata and viewport geometry, and keeps screenshots, input and Kitty layers working without a resize.
+- OSC 4/10/11/104 color parsing now matches xterm.js, including `#RGB`, 9/12-digit hex and 1–4 digit `rgb:` forms. WebGL Kitty renders virtual placeholders without missing-glyph boxes, masks negative-`z` underlays by cell background attributes, bounds `preserveDrawingBuffer` to Kitty sessions and coalesces dirty renders and steady screenshots.
+- Refreshed stable dependencies within their declared ranges: `@modelcontextprotocol/sdk` 1.32.3, `playwright-core` 1.66.1, `@biomejs/biome` 2.6.12, `typescript` 7.1.2 and `@types/node` 26.6.12. Transitive `hono` 4.13.28 resolves the low-severity GHSA-fchq-xxfc-3c5m advisory; `npm audit` reports no known vulnerabilities. `biome.json` migrated to the 2.6.12 schema and `THIRD_PARTY.md` was synchronized.
+
+### Compatibility
+
+- Existing visual-comparison and performance baselines captured with the old implicit DOM renderer must be re-recorded, or run with explicit `renderer:"dom"` to keep the legacy rendering. Reports always record the actual backend; a runtime WebGL context loss switches that session to `dom`.
+- Recordings made with `renderer:"headless"` replay and export with WebGL first in 0.7.6. Recordings made with explicit `renderer:"dom"` keep DOM. Re-record with explicit `renderer:"dom"` or pin an older TuiLens release to reproduce legacy output. Export `renderer` describes the backend observed at export completion; frames captured before a mid-export fallback may retain earlier geometry, and GIF canvases stay at the first written frame size.
+- `styled` tracking adds style collection to later observations of that session, including `watch`/`wait` frames. Typical screens stay in the sub-millisecond to low-millisecond range, while large, high-cardinality or software-GL (SwiftShader) screens can cost tens to hundreds of milliseconds per observation or screenshot. Explicit `renderer:"dom"` remains the throughput escape hatch. WebGL negative-`z` Kitty composition is a documented pixel-level approximation; exact per-pixel image comparisons should use explicit `renderer:"dom"`.
+- `runProbe` rejects invalid `renderer` values with `INVALID_ARGUMENT`. `@xterm/xterm` 6.0.0 and `@xterm/addon-webgl` 0.19.0 are the validated versions for WebGL Kitty placeholder suppression; rerun `tests/images.test.ts` after upgrading them.
+
 ## 0.7.5
 
 ### Fixed

@@ -2,7 +2,7 @@
 
 [English](../ROADMAP.md) · [简体中文](ROADMAP.md)
 
-当前软件包版本为 **<!-- package-version -->0.7.5**。
+当前软件包版本为 **<!-- package-version -->0.7.6**。
 
 首版优先完成可用协议与真实验收。每项迭代应保留现有行为测试和终端真实样本。
 
@@ -20,6 +20,12 @@ SIXEL/Kitty 内联图片子集、区域截图与视觉比较、拖拽和修饰�
 
 0.7.4 共享有界录制解析器、快照/定位/网格/像素快速路径、GIF 超限回滚，以及
 `npm run check` 中的导入边界门禁。
+
+## 0.7.6
+
+`observe.view:"styled"` 在不截图、不启动浏览器的情况下，以有界、按优先级选取的文本摘要呈现颜色、强调、高亮与反显选中态。`diff.styleChanges` 报告可读的样式变化，包括选中高亮移动、仅颜色状态切换与进度条小步更新；全局主题或主背景变化由 `themeChanged`、`baselineChanged` 报告。样式采集按会话 opt-in：只有首次完整成功的 `styled` 观察才为后续帧开启，默认 compact/full/cells/diff 保持旧输出与轻量路径。
+
+截图与视觉层现在在 WebGL 可用时优先使用 WebGL，不可用时回退 DOM；显式 `renderer:"dom"` 保留旧 DOM 渲染，便于复现基准或在无硬件 GPU 的环境中追求吞吐。WebGL 用整格 custom glyphs 绘制块字符与线框，消除 DOM 下 `▄` 进度条的逐格抗锯齿暗缝；同时支持隐藏画布光标的截图、并发截图串行化、上下文丢失后立即回退 DOM 并恢复元数据与视口、与 xterm 对齐的 OSC 颜色解析，以及 Kitty 虚拟占位符与负 `z` 图层。旧的 DOM 视觉/性能基准需要重录或显式使用 `renderer:"dom"`；旧默认 `headless` 录制的回放与导出改为 WebGL 优先。依赖在声明范围内升级，并修复了低危 `hono` 安全公告。
 
 ## 0.7.5
 
