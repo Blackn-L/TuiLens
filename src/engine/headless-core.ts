@@ -10,6 +10,7 @@ import {
   snapshotStyleGrid,
   StyleRunCollector,
 } from "../core/styles.js";
+import { parseOscColorIndex, parseTerminalColor } from "../core/terminal-color.js";
 import type {
   ClipboardPolicy,
   ClipboardState,
@@ -78,19 +79,8 @@ function buildPalette(): string[] {
   return palette;
 }
 
-function parseColor(value: string): string | undefined {
-  if (/^#[0-9a-f]{6}$/iu.test(value)) return value.toLowerCase();
-  if (/^#[0-9a-f]{3}$/iu.test(value)) {
-    return `#${[...value.slice(1)].map((part) => part + part).join("")}`.toLowerCase();
-  }
-  const parts = /^rgb:([0-9a-f]{1,4})\/([0-9a-f]{1,4})\/([0-9a-f]{1,4})$/iu.exec(value);
-  if (!parts) return undefined;
-  return `#${parts
-    .slice(1)
-    .map((part) => Math.round((Number.parseInt(part, 16) / (16 ** part.length - 1)) * 255))
-    .map((component) => component.toString(16).padStart(2, "0"))
-    .join("")}`;
-}
+/** xterm 默认 256 色调色板（16 个主题色 + 6×6×6 色立方 + 24 级灰阶）；冻结后作为 OSC 104 的复位来源。 */
+const DEFAULT_PALETTE: readonly string[] = Object.freeze(buildPalette());
 
 interface ReplayOutput {
   type: "output";
@@ -218,7 +208,7 @@ export class HeadlessTerminalCore {
   readonly renderer: RendererKind = "headless";
   private readonly terminal: InstanceType<typeof XtermTerminal>;
   private readonly profile: ResolvedTerminalProfile;
-  private readonly palette = buildPalette();
+  private readonly palette: string[] = [...DEFAULT_PALETTE];
   private foreground: string = DEFAULT_TERMINAL_THEME.foreground;
   private background: string = DEFAULT_TERMINAL_THEME.background;
   private readonly replay: VisualReplayBuffer;
@@ -391,32 +381,53 @@ export class HeadlessTerminalCore {
       this.terminal.parser.registerOscHandler(4, (data) => {
         const parts = data.split(";");
         for (let index = 0; index + 1 < parts.length; index += 2) {
-          const slot = Number(parts[index]);
-          const color = parseColor(parts[index + 1] ?? "");
-          if (Number.isInteger(slot) && slot >= 0 && slot < 256 && color) this.palette[slot] = color;
+          // 与 xterm setOrReportIndexedColor 一致：非法索引仍消耗对应的颜色槽，但不改变调色板；`?` 是查询。
+          const slot = parseOscColorIndex(parts[index] ?? "");
+          const spec = parts[index + 1] ?? "";
+          if (slot === undefined || spec === "?") continue;
+          const color = parseTerminalColor(spec);
+          if (color) this.palette[slot] = color;
         }
         return false;
       })
     );
     this.listeners.push(
       this.terminal.parser.registerOscHandler(10, (data) => {
-        const color = parseColor(data.split(";")[0] ?? "");
-        if (color) this.foreground = color;
+        // 与 xterm _setOrReportSpecialColor 一致：OSC 10 从前景起堆叠（槽 0 前景、槽 1 背景、槽 2 光标）；
+        // 无效槽或 `?` 查询不改变对应颜色，也不移动后续槽位。光标色不在样式跟踪范围内。
+        const slots = data.split(";");
+        for (let index = 0; index < slots.length && index < 3; index += 1) {
+          const slot = slots[index] ?? "";
+          if (slot === "?") continue;
+          const color = parseTerminalColor(slot);
+          if (!color) continue;
+          if (index === 0) this.foreground = color;
+          else if (index === 1) this.background = color;
+        }
         return false;
       })
     );
     this.listeners.push(
       this.terminal.parser.registerOscHandler(11, (data) => {
-        const color = parseColor(data.split(";")[0] ?? "");
+        // OSC 11 从背景起堆叠：只有第一槽是背景，后续槽位是光标色，不得改写前景/背景。
+        const slot = data.split(";")[0] ?? "";
+        if (slot === "?") return false;
+        const color = parseTerminalColor(slot);
         if (color) this.background = color;
         return false;
       })
     );
     this.listeners.push(
       this.terminal.parser.registerOscHandler(104, (data) => {
-        const slots = data ? data.split(";").map(Number) : BASE_PALETTE.map((_, index) => index);
-        for (const slot of slots) {
-          if (Number.isInteger(slot) && BASE_PALETTE[slot]) this.palette[slot] = BASE_PALETTE[slot]!;
+        if (!data) {
+          // 无参数（含 `OSC 104;`，解析后同为 ""）恢复全部 256 个槽到不可变的 xterm 默认色板。
+          for (let slot = 0; slot < DEFAULT_PALETTE.length; slot += 1) this.palette[slot] = DEFAULT_PALETTE[slot]!;
+          return false;
+        }
+        // 有参数时仅纯 ASCII 数字 0–255 有效；空段/非数字/空白/负数/小数/越界一律忽略，其他合法槽仍复位。
+        for (const raw of data.split(";")) {
+          const slot = parseOscColorIndex(raw);
+          if (slot !== undefined) this.palette[slot] = DEFAULT_PALETTE[slot]!;
         }
         return false;
       })
@@ -952,7 +963,11 @@ export class HeadlessTerminalCore {
       const cols = this.terminal.cols;
       const rows = this.terminal.rows;
       // OSC 10/11/110/111 已更新 this.foreground/background，主题必须反映当前默认色。
-      const theme = { foreground: this.foreground.toLowerCase(), background: this.background.toLowerCase() };
+      // 冻结内部主题：可被 session 帧历史长期持有，绝不能让返回值把它改写成后续 diff 的假 themeChanged。
+      const theme = Object.freeze({
+        foreground: this.foreground.toLowerCase(),
+        background: this.background.toLowerCase(),
+      });
       const defaultFg = hexToRgb(theme.foreground);
       const defaultBg = hexToRgb(theme.background);
       // 每次样式快照把 ≤256 项调色板转成数字色；OSC 4/104 修改后的值也随之生效。
@@ -1073,7 +1088,8 @@ export class HeadlessTerminalCore {
     const links = this.collectLinks();
     if (links.length) snapshot.links = links;
     if (styleGrid && styleRuns) {
-      snapshot.theme = styleGrid.theme;
+      // 对外返回独立副本：调用方修改 snapshot.theme 不得污染帧历史中的内部主题或后续 diff。
+      snapshot.theme = { ...styleGrid.theme };
       snapshot.baselineBackground = styleGrid.baselineBackground;
       snapshot.styles = styleRuns;
       if (stylesTruncated) snapshot.stylesTruncated = true;
