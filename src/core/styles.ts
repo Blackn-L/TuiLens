@@ -569,8 +569,10 @@ export function diffStyleGrids(
   targetCells?: readonly (readonly TerminalCell[])[],
   baseGlyphs?: readonly (readonly string[] | undefined)[]
 ): StyleGridDiff {
+  // cols/rows 只界定两帧重叠、参与打包样式比较的范围；目标字素的实际显示范围可越过 cols 到 target.cols。
   const cols = Math.min(base.cols, target.cols);
   const rows = Math.min(base.rows, target.rows);
+  const targetCols = target.cols;
   const baseTheme = base.theme;
   const targetTheme = target.theme;
   const baseBaseline = hexToRgb(lower(base.baselineBackground || base.theme.background));
@@ -593,18 +595,29 @@ export function diffStyleGrids(
   const isEmphasisFill = (bg: number, baseline: number): boolean => {
     return bg !== baseline && rgbChannelDiff(bg, baseline) >= MIN_FILL_CONTRAST;
   };
-  /** 从 span 向左右扩展，返回同一行中与 bg 相同的连续有效背景列数。 */
-  const fillExtent = (packed: Float64Array, rowOffset: number, bg: number, start: number, end: number): number => {
-    let left = start;
+  /**
+   * 从 span 向左右扩展，返回同一行中与 bg 相同的连续有效背景列数。
+   * 只在 [0, limit) 内读取 packed，且起止列先夹到 limit，避免把宽字素越出该帧可用列的续格或帧外列计成填充。
+   */
+  const fillExtent = (
+    packed: Float64Array,
+    rowOffset: number,
+    bg: number,
+    start: number,
+    end: number,
+    limit: number
+  ): number => {
+    let left = Math.min(start, limit);
     while (left > 0 && packedBackground(packed[rowOffset + left - 1]!) === bg) left -= 1;
-    let right = end;
-    while (right < cols && packedBackground(packed[rowOffset + right]!) === bg) right += 1;
+    let right = Math.min(end, limit);
+    while (right < limit && packedBackground(packed[rowOffset + right]!) === bg) right += 1;
     return right - left;
   };
   /**
    * 从 span 向左右扩展，返回同一行中连续块元素字形（U+2580–U+259F）且保持与边界列相同有效外观的列数。
    * 行未知返回 undefined。要求同一外观使 20 格亮蓝8/暗灰12 等同色进度段仍按完整游程计数，而每格颜色
    * 各异的真彩 █ 噪声每列只是宽 1 的孤立块，不会因相邻列恰好也是块字形而被误当成宽进度条。
+   * 只在 [0, limit) 内读取 glyphRow/packed（越界字形按 "" 视为非块），起止列先夹到 limit，返回值恒非负。
    */
   const blockExtent = (
     packed: Float64Array,
@@ -612,10 +625,11 @@ export function diffStyleGrids(
     appearance: number,
     glyphRow: readonly string[] | undefined,
     start: number,
-    end: number
+    end: number,
+    limit: number
   ): number | undefined => {
     if (!glyphRow) return undefined;
-    let left = start;
+    let left = Math.min(start, limit);
     while (
       left > 0 &&
       BLOCK_CHAR.test(glyphRow[left - 1] ?? "") &&
@@ -623,9 +637,9 @@ export function diffStyleGrids(
     ) {
       left -= 1;
     }
-    let right = end;
+    let right = Math.min(end, limit);
     while (
-      right < cols &&
+      right < limit &&
       BLOCK_CHAR.test(glyphRow[right] ?? "") &&
       visualAppearance(packed[rowOffset + right]!) === appearance
     ) {
@@ -647,10 +661,11 @@ export function diffStyleGrids(
     const row = targetCells?.[y];
     const baseGlyphRow = baseGlyphs?.[y];
     // 目标逐列字形（续格 ""）；行缺失时 undefined。用于块元素完整连续游程统计。
+    // 覆盖完整目标行（target.cols）而非仅重叠列：目标更宽时，越界宽字素的续格仍能按真实目标字形分类。
     let targetGlyphRow: readonly string[] | undefined;
     if (row) {
-      const glyphsRow = new Array<string>(cols);
-      for (let x = 0; x < cols; x += 1) {
+      const glyphsRow = new Array<string>(targetCols);
+      for (let x = 0; x < targetCols; x += 1) {
         const cell = row[x];
         glyphsRow[x] = cell ? (cell.width === 0 ? "" : cell.text) : "";
       }
@@ -664,7 +679,10 @@ export function diffStyleGrids(
       const targetText = candidate.glyphs;
       const targetTrim = asciiTrimmedText(targetText);
       const targetBlank = /^\s*$/u.test(targetTrim);
-      const baseText = baseGlyphRow ? baseGlyphRow.slice(candidate.start, candidate.end).join("") : targetText;
+      // 目标宽字素可越过重叠列延伸到新增列；基线字形只取基线帧真实拥有的列（<= base.cols）。
+      const baseText = baseGlyphRow
+        ? baseGlyphRow.slice(candidate.start, Math.min(candidate.end, base.cols)).join("")
+        : targetText;
       const baseTrim = asciiTrimmedText(baseText);
       const baseBlank = /^\s*$/u.test(baseTrim);
       const label = targetBlank ? "" : targetTrim;
@@ -683,9 +701,14 @@ export function diffStyleGrids(
           const beforeEmphasis = before.fg !== before.bg && isEmphasisFill(before.bg, baseBaseline);
           const afterEmphasis = after.fg !== after.bg && isEmphasisFill(after.bg, targetBaseline);
           if (!beforeEmphasis && !afterEmphasis) return;
+          // 两侧均按各自完整行分类，避免缩窄时把原本可读的填充截成低于阈值的短段。
           const fullWidth = Math.max(
-            beforeEmphasis ? fillExtent(basePacked, baseOffset, before.bg, candidate.start, candidate.end) : 0,
-            afterEmphasis ? fillExtent(targetPacked, targetOffset, after.bg, candidate.start, candidate.end) : 0
+            beforeEmphasis
+              ? fillExtent(basePacked, baseOffset, before.bg, candidate.start, candidate.end, base.cols)
+              : 0,
+            afterEmphasis
+              ? fillExtent(targetPacked, targetOffset, after.bg, candidate.start, candidate.end, targetCols)
+              : 0
           );
           if (fullWidth < MIN_FILL_WIDTH) return;
           high = true;
@@ -700,7 +723,8 @@ export function diffStyleGrids(
                   visualAppearance(candidate.beforeCode),
                   baseGlyphRow,
                   candidate.start,
-                  candidate.end
+                  candidate.end,
+                  base.cols
                 ) ?? spanWidth)
               : spanWidth;
           const afterWidth =
@@ -711,7 +735,8 @@ export function diffStyleGrids(
                   visualAppearance(candidate.afterCode),
                   targetGlyphRow,
                   candidate.start,
-                  candidate.end
+                  candidate.end,
+                  targetCols
                 ) ?? spanWidth)
               : spanWidth;
           const beforeClass = baseBlank
@@ -788,18 +813,24 @@ export function diffStyleGrids(
 
     let x = 0;
     while (x < cols) {
-      // 目标字素单位：有目标字符格时以 lead（width>0）为起点并一次跳过续格；否则回退逐列、glyph 未知。
+      // 目标字素单位：有目标字符格时以 lead（width>0）为起点并一次跳过整个字素；否则回退逐列、glyph 未知。
+      // end 是该字素在目标帧中的完整显示右界（受 target.cols 约束），决定输出段宽、文本与游程分类；
+      // compareEnd 是它与基线重叠、可做打包样式比较的右界（受 cols 约束）。
+      // 例如 base 4 列扩到 target 6 列后，x=3 的 2 列宽字素 end=5 而 compareEnd=4：只比较重叠列 x=3 检测变化，
+      // 但一旦判定变化，整段仍报告完整目标字素 width=2，不会截成 1 列或读取重叠区外的基线单元格。
       let end = x + 1;
+      let compareEnd = x + 1;
       let glyph: string | undefined;
       if (row) {
         const cell = row[x];
         if (cell && cell.width > 0) {
-          end = Math.min(cols, x + Math.max(1, cell.width));
+          end = Math.min(targetCols, x + Math.max(1, cell.width));
+          compareEnd = Math.min(cols, end);
           glyph = cell.text;
         }
       }
       let firstDiff = -1;
-      for (let column = x; column < end; column += 1) {
+      for (let column = x; column < compareEnd; column += 1) {
         const before = basePacked[baseOffset + column]!;
         const after = targetPacked[targetOffset + column]!;
         if (visualAppearance(before) !== visualAppearance(after)) {

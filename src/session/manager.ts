@@ -9,7 +9,9 @@ import { findText, regionFingerprint } from "../core/locator.js";
 import { clickTarget } from "../core/click-target.js";
 import { resolveExecutable } from "../core/executable.js";
 import type {
+  ClickTextDeliveryDetails,
   ClickTextResult,
+  ClickTextTarget,
   ClipboardState,
   ClickTextOptions,
   EngineFactory,
@@ -130,6 +132,52 @@ function screenshotInfo(
     ...(screenshot.region ? { region: screenshot.region } : {}),
     ...(screenshot.cursor ? { cursor: screenshot.cursor } : {}),
   };
+}
+
+function errorReason(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * 点击已送达后证据采集失败：保留原始失败的 code/双语消息及 details，
+ * 并附加 accepted、target 与失败前已完整取得的 evidence。
+ * 非 TuiLensError 与 errorRecord 的语义一致：INTERNAL、messageZh 为原始原因、
+ * messageEn 为固定英文内部错误；details.reason 保留原始原因供报告记录。
+ * annotationError 只记录主失败之后补做标注又失败的次要原因，不覆盖主错误。
+ */
+function clickTextDeliveryFailure(
+  error: unknown,
+  target: ClickTextTarget,
+  evidence: InteractionEvidence,
+  annotationError?: string
+): TuiLensError {
+  const delivery: ClickTextDeliveryDetails = {
+    accepted: true,
+    target,
+    evidence,
+    ...(annotationError === undefined ? {} : { annotationError }),
+  };
+  if (error instanceof TuiLensError) {
+    const originalDetails =
+      error.details !== null && typeof error.details === "object" && !Array.isArray(error.details)
+        ? (error.details as Record<string, unknown>)
+        : undefined;
+    return new TuiLensError(
+      error.code,
+      error.messageZh,
+      {
+        ...originalDetails,
+        ...(originalDetails === undefined && error.details !== undefined ? { causeDetails: error.details } : {}),
+        ...delivery,
+      },
+      error.messageEn,
+      { cause: error }
+    );
+  }
+  const reason = errorReason(error);
+  return new TuiLensError("INTERNAL", reason, { reason, ...delivery }, "An unexpected internal error occurred.", {
+    cause: error,
+  });
 }
 
 /**
@@ -817,7 +865,10 @@ export class SessionManager {
     if (matches.length !== 1) throw new TuiLensError("AMBIGUOUS_MATCH", "点击需要唯一匹配，或显式指定 nth");
     const match = matches[0]!;
     const target = clickTarget(match.region, observation.snapshot.cols, observation.snapshot.rows, options);
+    const clickTargetInfo: ClickTextTarget = { text, region: match.region, hitbox: target.hitbox, point: target.point };
     const evidenceOptions = evidenceEnabled(options.evidence) ? options.evidence : undefined;
+    // 证据按步骤暂存：只有完整取得的截图才写入 evidence，失败时随错误一起带回。
+    const evidence: InteractionEvidence = {};
     let beforeScreenshot: InteractionEvidence["beforeScreenshot"];
     if (evidenceOptions?.before === true || evidenceOptions?.annotateTarget === true) {
       beforeScreenshot = screenshotInfo(
@@ -828,6 +879,7 @@ export class SessionManager {
           )
         ).screenshot
       );
+      if (beforeScreenshot) evidence.beforeScreenshot = beforeScreenshot;
     }
     const clicked = await session.inputWithFrameOptions(
       {
@@ -841,40 +893,57 @@ export class SessionManager {
       control,
       { allowPendingFrame: allowPendingFrame ?? false }
     );
-    let afterScreenshot: InteractionEvidence["afterScreenshot"];
+    // 点击已经送达：保持成功路径的原始顺序，点击后立即采集 after，再生成标注，
+    // 避免标注的 PNG 解码/编码/写入耗时推迟瞬态点击后画面的截图。证据按步骤暂存。
     if (evidenceOptions?.after === true) {
-      afterScreenshot = screenshotInfo(
-        (
-          await session.observe(
-            { view: "compact", screenshot: true },
-            { timeoutMs: EVIDENCE_SCREENSHOT_TIMEOUT_MS, ...(control?.signal ? { signal: control.signal } : {}) }
-          )
-        ).screenshot
-      );
-    }
-    let annotatedScreenshot: InteractionEvidence["annotatedScreenshot"];
-    const clickTargetInfo = { text, region: match.region, hitbox: target.hitbox, point: target.point };
-    if (evidenceOptions?.annotateTarget === true && beforeScreenshot) {
-      annotatedScreenshot = await annotateTargetArtifact(
-        beforeScreenshot,
-        clickTargetInfo,
-        observation.snapshot.cols,
-        observation.snapshot.rows,
-        this.options.artifactDir
-      );
-    }
-    const evidence: InteractionEvidence | undefined =
-      beforeScreenshot || afterScreenshot || annotatedScreenshot
-        ? {
-            ...(beforeScreenshot ? { beforeScreenshot } : {}),
-            ...(afterScreenshot ? { afterScreenshot } : {}),
-            ...(annotatedScreenshot ? { annotatedScreenshot } : {}),
+      try {
+        const afterScreenshot = screenshotInfo(
+          (
+            await session.observe(
+              { view: "compact", screenshot: true },
+              { timeoutMs: EVIDENCE_SCREENSHOT_TIMEOUT_MS, ...(control?.signal ? { signal: control.signal } : {}) }
+            )
+          ).screenshot
+        );
+        if (afterScreenshot) evidence.afterScreenshot = afterScreenshot;
+      } catch (error) {
+        // after 失败是主错误。标注只依赖点击前截图与目标，若请求过则在失败路径尽力补做，
+        // 成功则并入部分证据；补做也失败只记录次要原因，绝不覆盖主错误的 code/消息。
+        let annotationError: string | undefined;
+        if (evidenceOptions.annotateTarget === true && beforeScreenshot) {
+          try {
+            evidence.annotatedScreenshot = await annotateTargetArtifact(
+              beforeScreenshot,
+              clickTargetInfo,
+              observation.snapshot.cols,
+              observation.snapshot.rows,
+              this.options.artifactDir
+            );
+          } catch (secondary) {
+            annotationError = errorReason(secondary);
           }
-        : undefined;
+        }
+        throw clickTextDeliveryFailure(error, clickTargetInfo, { ...evidence }, annotationError);
+      }
+    }
+    if (evidenceOptions?.annotateTarget === true && beforeScreenshot) {
+      try {
+        evidence.annotatedScreenshot = await annotateTargetArtifact(
+          beforeScreenshot,
+          clickTargetInfo,
+          observation.snapshot.cols,
+          observation.snapshot.rows,
+          this.options.artifactDir
+        );
+      } catch (error) {
+        // after 已完整取得；标注失败同样发生在点击送达之后，保留 before + after 与 accepted。
+        throw clickTextDeliveryFailure(error, clickTargetInfo, { ...evidence });
+      }
+    }
     return {
       ...clicked.session,
       target: clickTargetInfo,
-      ...(evidence ? { evidence } : {}),
+      ...(Object.keys(evidence).length ? { evidence } : {}),
     };
   }
 

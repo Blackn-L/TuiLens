@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.7
+
+### Fixed
+
+- Headless OSC color tracking now matches xterm 6 and the WebGL runtime: `#RGB` uses four-bit channels shifted into the high nibble, 9/12-digit hex is accepted, and `rgb:` requires equal channel widths. OSC 4 ignores invalid palette indexes, OSC 10 updates stacked foreground/background slots, OSC 11 leaves cursor slots alone, and OSC 104 restores the full immutable 256-color default palette for bare and listed valid slots. `styled` no longer reports old colors, and style-aware `diff` no longer returns `unchanged:true` after an extended palette slot visibly changes color. Returned `snapshot.theme` objects are isolated from frame history.
+- Style-aware diffs keep complete target grapheme geometry across resize. After widening, a wide glyph straddling the old right boundary is reported at its full target width in `styleChanges` and `changedRegion`. After narrowing, baseline fill and block runs are classified over the complete baseline row while only overlapping changed columns are reported.
+- `clickText` keeps evidence acquired before a post-click failure. If the after screenshot or target annotation fails after the click is delivered, the rejection keeps the primary error code and localized messages and adds `details.accepted:true`, `target` and the partial `evidence`. When the after capture fails, annotation is retried from the before image on that failure path; a secondary annotation failure is recorded in `details.annotationError` without replacing the primary error. Failed scenario steps retain recovered evidence and `{target,accepted:true}`, while successful calls keep their original capture order and result shape.
+- `watch` classifies pending frame observation failures consistently in `compact` and `events` modes. Normal `timeoutMs` expiry resolves with `{frames,timedOut:true}`, including for `mode:"events"` with `includeFrames:true`; `FRAME_PENDING` retries without bypassing the deadline, `PROCESS_EXITED` ends events watch promptly after flushing queued raw events, and external cancellation and session close keep `ABORTED` and `SESSION_CLOSED`.
+- WebGL renders no longer drop backgrounds when every viewport cell needs its own rectangle. The compatibility workaround for `@xterm/addon-webgl` 0.19.0 expands the background buffer only at its cell-count overflow and preserves alternating per-cell colors across screenshots and resize.
+
 ## 0.7.6
 
 ### Added

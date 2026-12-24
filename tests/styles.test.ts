@@ -1378,6 +1378,100 @@ test("diffStyleGrids：resize 时只比较重叠区域，越界部分不产生�
   assert.deepEqual(clipped, { changes: [], truncated: false });
 });
 
+test("diffStyleGrids：缩窄后按基线完整填充宽度分类，只报告可见部分的背景清除", () => {
+  const rows = blankRows(84, 1);
+  rows[0]!.fill(visual({ bg: "#0000ee" }), 76);
+  const diff = diffStyleGrids(gridFromRows(rows), gridOf(80, 1), textCells([" ".repeat(80)]));
+  assert.deepEqual(diff, {
+    changes: [{ y: 0, x: 76, width: 4, before: { bg: "#0000ee" }, after: {} }],
+    truncated: false,
+    region: { x: 76, y: 0, width: 4, height: 1 },
+  });
+});
+
+test("diffStyleGrids：缩窄后按基线完整块游程分类，只报告可见进度条的颜色变化", () => {
+  const rows = blankRows(84, 1);
+  rows[0]!.fill(visual({ fg: "#cd0000" }), 77);
+  const line = " ".repeat(77) + "█".repeat(7);
+  const diff = diffStyleGrids(gridFromRows(rows), gridOf(80, 1), textCells([line.slice(0, 80)]), [[...line]]);
+  assert.deepEqual(diff, {
+    changes: [{ y: 0, x: 77, width: 3, text: "███", before: { fg: "#cd0000" }, after: {} }],
+    truncated: false,
+    region: { x: 77, y: 0, width: 3, height: 1 },
+  });
+});
+
+test("diffStyleGrids：resize 变宽后跨重叠边界的宽字素仍按完整目标宽度报告", () => {
+  // 复现真实 4x2 → 6x2：基线 abcX，目标行 abc + 加粗「中」占 x=3..4（x=4 是新增列上的续格）。
+  const base = gridFromRows(blankRows(4, 2));
+  const baseGlyphs = [
+    ["a", "b", "c", "X"],
+    [" ", " ", " ", " "],
+  ];
+  const targetRows = blankRows(6, 2);
+  targetRows[0]![3] = visual({ bold: true });
+  targetRows[0]![4] = visual({ bold: true });
+  const cells = textCells(["abc中 ", "      "]);
+  assert.equal(cells[0]!.length, 6);
+  const widened = diffStyleGrids(base, gridFromRows(targetRows), cells, baseGlyphs);
+  // 只在重叠列 x=3 检测到变化，但输出段宽取完整目标字素 [3,5)，region 同步覆盖 2 列。
+  assert.deepEqual(widened, {
+    changes: [{ y: 0, x: 3, width: 2, text: "中", before: {}, after: { bold: true } }],
+    truncated: false,
+    region: { x: 3, y: 0, width: 2, height: 1 },
+  });
+
+  // targetCells 只给到重叠边界（较短的行）时也不越界：仍以 lead 的 width=2 输出完整段宽。
+  const truncatedCells = cells.map((row) => row.slice(0, 4));
+  assert.deepEqual(diffStyleGrids(base, gridFromRows(targetRows), truncatedCells, baseGlyphs), widened);
+
+  // 新增列上的纯内容不参与比较：目标在 x=4..5 才出现新的加粗宽字素，重叠区 0..3 完全一致 → 不报告。
+  const addedOnlyRows = blankRows(6, 2);
+  addedOnlyRows[0]![4] = visual({ bold: true });
+  addedOnlyRows[0]![5] = visual({ bold: true });
+  assert.deepEqual(diffStyleGrids(base, gridFromRows(addedOnlyRows), textCells(["abcd中", "      "]), baseGlyphs), {
+    changes: [],
+    truncated: false,
+  });
+
+  // 跨越边界的目标宽字素若在重叠列 x=3 的外观与基线相同，仅凭新增列上的字形/样式也不报告变化。
+  assert.deepEqual(diffStyleGrids(base, gridFromRows(blankRows(6, 2)), cells, baseGlyphs), {
+    changes: [],
+    truncated: false,
+  });
+});
+
+test("diffStyleGrids：变宽后目标越界宽字素的填充/块游程只在真实目标列内统计", () => {
+  // 4→6 列：基线 x=0..2 已是同款蓝底填充，x=3 由默认变蓝底，目标整行是蓝底强调填充，
+  // x=3 为宽空白 U+3000（续格落在新增列 x=4）。分类需读取完整目标帧（含 x=4..5）的真实单元格，
+  // 填充宽 6 才达到 MIN_FILL_WIDTH，按 x=3..4 整段宽 2 报告。
+  const BLUE = "#0000ee";
+  const baseRows = blankRows(4, 1);
+  for (let x = 0; x < 3; x += 1) baseRows[0]![x] = visual({ bg: BLUE });
+  const base = gridFromRows(baseRows);
+  const targetRows = blankRows(6, 1);
+  for (let x = 0; x < 6; x += 1) targetRows[0]![x] = visual({ bg: BLUE });
+  const filled = diffStyleGrids(base, gridFromRows(targetRows), textCells(["abc\u3000 "]), [["a", "b", "c", " "]]);
+  assert.deepEqual(filled, {
+    changes: [{ y: 0, x: 3, width: 2, before: {}, after: { bg: BLUE } }],
+    truncated: false,
+    region: { x: 3, y: 0, width: 2, height: 1 },
+  });
+
+  // 4→8 列，目标 x=3..7 是同一外观的彩色非实心块游程；x=3（重叠区最后一列）由默认变着色。
+  // blockExtent 需在完整目标字形行上统计到 5 列（>= MIN_BLOCK_WIDTH），只报告实际变化的 x=3 宽 1。
+  const blockRows = blankRows(8, 1);
+  for (let x = 3; x < 8; x += 1) blockRows[0]![x] = visual({ fg: "#0077ff" });
+  const blocks = diffStyleGrids(gridFromRows(blankRows(4, 1)), gridFromRows(blockRows), textCells(["abc█████"]), [
+    ["a", "b", "c", " "],
+  ]);
+  assert.deepEqual(blocks, {
+    changes: [{ y: 0, x: 3, width: 1, text: "█", before: {}, after: { fg: "#0077ff" } }],
+    truncated: false,
+    region: { x: 3, y: 0, width: 1, height: 1 },
+  });
+});
+
 test("diffStyleGrids：超过 128 段时截断输出但包围盒覆盖全部可读变化段", () => {
   // 每行交替差异：奇数列加粗、偶数列不变 → 每格独立成段。
   const exactCols = 256;

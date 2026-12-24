@@ -2,7 +2,7 @@
 
 [English](ROADMAP.md) · [简体中文](zh-CN/ROADMAP.md)
 
-Current package version **<!-- package-version -->0.7.6**.
+Current package version **<!-- package-version -->0.7.7**.
 
 ## Implemented
 
@@ -37,6 +37,12 @@ Current package version **<!-- package-version -->0.7.6**.
   `baselineChanged`, with per-session opt-in tracking (0.7.6).
 - WebGL-first screenshots and visual layer with DOM fallback, seamless block/box glyphs, contextual DOM fallback,
   Kitty WebGL compatibility and refreshed dependencies (0.7.6).
+- xterm-aligned Headless OSC colors, complete grapheme geometry in style-aware diffs, isolated theme
+  snapshots, evidence-preserving `clickText` failures and consistent `watch` timeout handling (0.7.7).
+
+## 0.7.7
+
+0.7.7 fixes correctness regressions in text-native observation and visual capture. Headless OSC color tracking and theme snapshots now agree with the browser runtime, style-aware diffs report complete wide glyphs across resize and preserve full baseline run classification, failed post-click evidence capture keeps delivery status and partial evidence, and bounded `watch` calls return normally on timeout. WebGL also preserves full-screen per-cell background rectangles at its buffer limit.
 
 ## 0.7.6
 

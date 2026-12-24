@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { errorRecord, TuiLensError } from "../core/errors.js";
 import type {
   ClickTextOptions,
+  ClickTextTarget,
   InteractionEvidence,
   InputAction,
   LaunchOptions,
@@ -202,19 +203,29 @@ async function runScenarioSingle(
             break;
           }
           case "clickText": {
-            const clicked = await manager.clickText(
-              id,
-              step.text,
-              step.region,
-              {
-                ...(step.options as ClickTextOptions | undefined),
-                ...(spec.evidenceOnFailure ? { evidence: { before: true, after: true, annotateTarget: true } } : {}),
-              },
-              signal ? { signal } : {}
-            );
-            if (clicked.evidence) {
-              record.evidence = clicked.evidence;
-              record.result = { target: clicked.target };
+            try {
+              const clicked = await manager.clickText(
+                id,
+                step.text,
+                step.region,
+                {
+                  ...(step.options as ClickTextOptions | undefined),
+                  ...(spec.evidenceOnFailure ? { evidence: { before: true, after: true, annotateTarget: true } } : {}),
+                },
+                signal ? { signal } : {}
+              );
+              if (clicked.evidence) {
+                record.evidence = clicked.evidence;
+                record.result = { target: clicked.target };
+              }
+            } catch (error) {
+              // clickText 已送达但后置证据失败：错误携带了部分证据与送达状态，失败报告必须保留它们。
+              const delivered = deliveredClick(error);
+              if (delivered) {
+                if (Object.keys(delivered.evidence).length) record.evidence = delivered.evidence;
+                record.result = { target: delivered.target, accepted: true };
+              }
+              throw error;
             }
             break;
           }
@@ -289,6 +300,21 @@ async function runScenarioSingle(
     await writeFile(result.reportPath, JSON.stringify(result, null, 2), { mode: 0o600 });
   }
   return result;
+}
+
+/**
+ * 仅从 TuiLensError.details 中读取 clickText 已送达的结构化失败信息；
+ * 不推断或补造任何未声明的证据。
+ */
+function deliveredClick(error: unknown): { target: ClickTextTarget; evidence: InteractionEvidence } | undefined {
+  if (!(error instanceof TuiLensError) || typeof error.details !== "object" || error.details === null) return undefined;
+  const details = error.details as Record<string, unknown>;
+  if (details.accepted !== true) return undefined;
+  if (typeof details.target !== "object" || details.target === null || Array.isArray(details.target)) return undefined;
+  if (typeof details.evidence !== "object" || details.evidence === null || Array.isArray(details.evidence)) {
+    return undefined;
+  }
+  return { target: details.target as ClickTextTarget, evidence: details.evidence as InteractionEvidence };
 }
 
 /** 证据截图是有界的尽力而为；失败不改变步骤结果，只省略对应字段。 */

@@ -296,6 +296,29 @@ export interface ClickTextResult extends SessionInfo {
   evidence?: InteractionEvidence;
 }
 
+/**
+ * `clickText` 点击已送达、但之后的证据采集（标注或点击后截图）失败时，
+ * `TuiLensError.details` 携带的结构。错误本身保留原始失败的 code 与双语消息；
+ * 普通非 TuiLensError 失败按 INTERNAL 包装，并在 details.reason 保留原始原因。
+ */
+export interface ClickTextDeliveryDetails {
+  /** 点击已写入 PTY；失败发生在送达之后的证据采集阶段。 */
+  accepted: true;
+  /** 与成功结果相同的点击目标元数据。 */
+  target: ClickTextTarget;
+  /** 失败前已完整取得的证据；只请求 after 且尚未取得任何截图时为空对象。 */
+  evidence: InteractionEvidence;
+  /** 非 TuiLensError 失败包装为 INTERNAL 时保留的原始消息。 */
+  reason?: string;
+  /** 原始 TuiLensError.details 为数组或标量时保留在此，避免丢失非对象形式的原始详情。 */
+  causeDetails?: unknown;
+  /**
+   * 点击后截图失败后尽力补做标注也失败时的次要原因。
+   * 此时错误仍保留点击后截图这一主失败的 code/消息，不会被次要标注错误替换。
+   */
+  annotationError?: string;
+}
+
 export interface InputGuard {
   frameId?: number;
   region?: { bounds: Region; fingerprint: string };

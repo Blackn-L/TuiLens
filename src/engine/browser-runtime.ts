@@ -59,6 +59,15 @@ export interface BrowserRuntime {
 }
 
 interface WebglAddonRuntime {
+  _renderer?: {
+    _canvas?: HTMLCanvasElement;
+    _rectangleRenderer?: {
+      value?: {
+        _vertices: { attributes: Float32Array; count: number };
+        updateBackgrounds(model: unknown): void;
+      };
+    };
+  };
   activate(terminal: Terminal): void;
   dispose(): void;
   onContextLoss(listener: () => void): unknown;
@@ -227,8 +236,28 @@ export async function initializeBrowserRuntime(options: RuntimeOptions): Promise
         fallbackToDom();
       });
       terminal.loadAddon(addon);
+      // @xterm/addon-webgl 0.19.0 的背景缓冲区上限为每格一个矩形，漏算了第 0 个清屏矩形。
+      // 仅在逐格异色铺满屏幕且实际容量不足时扩容，保留清屏矩形并在上传 GPU 前重建背景。
+      const rectangles = addon._renderer?._rectangleRenderer?.value;
+      if (
+        rectangles?._vertices?.attributes instanceof Float32Array &&
+        typeof rectangles.updateBackgrounds === "function"
+      ) {
+        const updateBackgrounds = rectangles.updateBackgrounds.bind(rectangles);
+        rectangles.updateBackgrounds = (model) => {
+          updateBackgrounds(model);
+          const vertices = rectangles._vertices;
+          const cells = terminal.cols * terminal.rows;
+          const floatsPerRectangle = 8; // 位置、尺寸各 2 个分量，RGBA 4 个分量
+          if (vertices.count !== cells + 1 || vertices.attributes.length !== cells * floatsPerRectangle) return;
+          const expanded = new Float32Array(vertices.count * floatsPerRectangle);
+          expanded.set(vertices.attributes.subarray(0, floatsPerRectangle));
+          vertices.attributes = expanded;
+          updateBackgrounds(model);
+        };
+      }
       const candidate =
-        (addon as unknown as { _renderer?: { _canvas?: HTMLCanvasElement } })._renderer?._canvas ??
+        addon._renderer?._canvas ??
         container.querySelector<HTMLCanvasElement>(
           ".xterm-screen canvas:not(.xterm-link-layer):not(.tuilens-kitty-layer):not(.xterm-image-layer)"
         ) ??

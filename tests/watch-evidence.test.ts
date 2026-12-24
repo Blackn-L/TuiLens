@@ -1,6 +1,6 @@
 import { privateInputs } from "./private-inputs.js";
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -9,7 +9,8 @@ import type { IPty } from "node-pty";
 import { SessionWatch } from "../src/session/watch.js";
 import { ManagedSession, type WatchEventName } from "../src/session/session.js";
 import { SessionManager } from "../src/session/manager.js";
-import type { TerminalEngine, TerminalSnapshot } from "../src/core/types.js";
+import { TuiLensError } from "../src/core/errors.js";
+import type { Observation, SessionInfo, TerminalEngine, TerminalSnapshot } from "../src/core/types.js";
 import { RecordingWriter } from "../src/recording/writer.js";
 
 function snapshot(text: string, frameId: number): TerminalSnapshot {
@@ -93,6 +94,268 @@ function engineFixture(current: () => string) {
   };
   return { engine, screenshots: () => screenshots, frame: () => frame };
 }
+
+function watchSessionInfo(): SessionInfo {
+  return {
+    id: "watch-stub",
+    pid: 1,
+    cols: 10,
+    rows: 2,
+    status: "running",
+    exitCode: null,
+    createdAt: "now",
+  };
+}
+
+function watchStub(observe: (control: { signal?: AbortSignal } | undefined) => Promise<Observation>) {
+  let disposed = 0;
+  const info = watchSessionInfo();
+  const session = {
+    info: () => info,
+    subscribe: () => ({
+      dispose: () => {
+        disposed += 1;
+      },
+    }),
+    observe: (_options: unknown, control?: { signal?: AbortSignal }) => observe(control),
+  } as unknown as Pick<ManagedSession, "info" | "subscribe" | "observe">;
+  return { session, info, disposed: () => disposed };
+}
+
+function pendingUntilAborted(control: { signal?: AbortSignal } | undefined): Promise<Observation> {
+  return new Promise<Observation>((_resolve, reject) => {
+    const signal = control?.signal;
+    if (!signal) {
+      reject(new Error("watch 没有传入可取消的 signal"));
+      return;
+    }
+    if (signal.aborted) {
+      reject(new TuiLensError("ABORTED", "操作已取消"));
+      return;
+    }
+    signal.addEventListener("abort", () => reject(new TuiLensError("ABORTED", "操作已取消")), { once: true });
+  });
+}
+
+test("watch events includeFrames 正常超时返回 timedOut 而不是 ABORTED", { timeout: 10000 }, async () => {
+  const close = new AbortController();
+  let observeCalls = 0;
+  const stub = watchStub((control) => {
+    observeCalls += 1;
+    return pendingUntilAborted(control);
+  });
+  const stream = new SessionWatch(stub.session, close.signal, () => 0);
+  const emitted: WatchEventName[] = [];
+  const result = await stream.watch(
+    50,
+    {},
+    (event) => {
+      emitted.push(event);
+    },
+    40,
+    { mode: "events", includeFrames: true }
+  );
+  assert.deepEqual(result, { frames: 0, timedOut: true });
+  assert.equal(observeCalls, 1);
+  assert.deepEqual(emitted, []);
+  assert.equal(stub.disposed(), 1, "timeout must dispose the watch subscription");
+});
+
+test("watch events includeFrames 外部取消与会话关闭仍分别报 ABORTED 和 SESSION_CLOSED", {
+  timeout: 10000,
+}, async () => {
+  for (const expected of ["ABORTED", "SESSION_CLOSED"] as const) {
+    const close = new AbortController();
+    const control = new AbortController();
+    let started!: () => void;
+    const observed = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const stub = watchStub((options) => {
+      started();
+      return pendingUntilAborted(options);
+    });
+    const stream = new SessionWatch(stub.session, close.signal, () => 0);
+    const watching = stream.watch(50, { signal: control.signal }, () => {}, 5000, {
+      mode: "events",
+      includeFrames: true,
+    });
+    await observed;
+    if (expected === "ABORTED") control.abort();
+    else close.abort();
+    await assert.rejects(watching, (error: unknown) => error instanceof TuiLensError && error.code === expected);
+    assert.equal(stub.disposed(), 1);
+  }
+});
+
+test("watch events includeFrames 在 FRAME_PENDING 重试等待期间正常超时", { timeout: 10000 }, async () => {
+  const close = new AbortController();
+  let observeCalls = 0;
+  const stub = watchStub(async () => {
+    observeCalls += 1;
+    throw new TuiLensError("FRAME_PENDING", "同步帧尚未结束");
+  });
+  const stream = new SessionWatch(stub.session, close.signal, () => 0);
+  const emitted: WatchEventName[] = [];
+  const result = await stream.watch(
+    50,
+    {},
+    (event) => {
+      emitted.push(event);
+    },
+    80,
+    { mode: "events", includeFrames: true }
+  );
+  assert.deepEqual(result, { frames: 0, timedOut: true });
+  assert.ok(observeCalls >= 2, `expected FRAME_PENDING retries, saw ${observeCalls} observation(s)`);
+  assert.deepEqual(emitted, []);
+  assert.equal(stub.disposed(), 1);
+});
+
+test("watch events includeFrames 从 FRAME_PENDING 恢复后推送 frame 并正常超时", { timeout: 10000 }, async () => {
+  const close = new AbortController();
+  let observeCalls = 0;
+  const observation: Observation = {
+    session: watchSessionInfo(),
+    snapshot: snapshot("READY", 1),
+    screenshot: null,
+  };
+  const stub = watchStub(async () => {
+    observeCalls += 1;
+    if (observeCalls <= 2) throw new TuiLensError("FRAME_PENDING", "同步帧尚未结束");
+    return observation;
+  });
+  const stream = new SessionWatch(stub.session, close.signal, () => 0);
+  const received: { event: WatchEventName; data: unknown }[] = [];
+  const result = await stream.watch(
+    50,
+    {},
+    (event, data) => {
+      received.push({ event, data });
+    },
+    200,
+    { mode: "events", includeFrames: true }
+  );
+  assert.deepEqual(result, { frames: 1, timedOut: true });
+  assert.equal(observeCalls, 3);
+  assert.deepEqual(received, [{ event: "frame", data: observation }]);
+  assert.equal(stub.disposed(), 1);
+});
+
+test("watch events includeFrames 的其它观察错误原样传播", { timeout: 10000 }, async () => {
+  const close = new AbortController();
+  const stub = watchStub(async () => {
+    throw new TuiLensError("ENGINE_FAILED", "终端引擎处理失败");
+  });
+  const stream = new SessionWatch(stub.session, close.signal, () => 0);
+  await assert.rejects(
+    stream.watch(50, {}, () => {}, 5000, { mode: "events", includeFrames: true }),
+    (error: unknown) => error instanceof TuiLensError && error.code === "ENGINE_FAILED"
+  );
+  assert.equal(stub.disposed(), 1);
+});
+
+test("watch events includeFrames 观察报 PROCESS_EXITED 时立即刷新已入队原始事件并正常结束", {
+  timeout: 10000,
+}, async () => {
+  const close = new AbortController();
+  const holder: { stream?: SessionWatch } = {};
+  let observeCalls = 0;
+  const stub = watchStub(async () => {
+    observeCalls += 1;
+    if (observeCalls === 1) holder.stream?.push({ type: "output", data: "BUFFERED_BEFORE_EXIT", atMs: 7 });
+    throw new TuiLensError("PROCESS_EXITED", "终端进程已经退出");
+  });
+  const stream = new SessionWatch(stub.session, close.signal, () => 0);
+  holder.stream = stream;
+  const received: { event: WatchEventName; data: unknown }[] = [];
+  const started = performance.now();
+  const result = await stream.watch(
+    50,
+    {},
+    (event, data) => {
+      received.push({ event, data });
+    },
+    1000,
+    { mode: "events", includeFrames: true }
+  );
+  const elapsed = performance.now() - started;
+  // 即使会话状态尚未翻转、也没有 exit 通知唤醒 waitForEvent，PROCESS_EXITED 也立即正常收尾。
+  assert.equal(stub.info.status, "running");
+  assert.deepEqual(result, { frames: 0, timedOut: false });
+  assert.ok(elapsed < 500, `PROCESS_EXITED must end watch promptly, took ${elapsed}ms`);
+  assert.equal(observeCalls, 1);
+  assert.deepEqual(received, [{ event: "output", data: { type: "output", data: "BUFFERED_BEFORE_EXIT", atMs: 7 } }]);
+  assert.equal(stub.disposed(), 1);
+});
+
+test("watch events includeFrames 观察直接报 SESSION_CLOSED 时立即以 SESSION_CLOSED 拒绝", {
+  timeout: 10000,
+}, async () => {
+  const close = new AbortController();
+  let observeCalls = 0;
+  const stub = watchStub(async () => {
+    observeCalls += 1;
+    throw new TuiLensError("SESSION_CLOSED", "会话已被对端关闭");
+  });
+  const stream = new SessionWatch(stub.session, close.signal, () => 0);
+  const started = performance.now();
+  await assert.rejects(
+    stream.watch(50, {}, () => {}, 1000, { mode: "events", includeFrames: true }),
+    (error: unknown) => error instanceof TuiLensError && error.code === "SESSION_CLOSED"
+  );
+  const elapsed = performance.now() - started;
+  assert.ok(elapsed < 500, `SESSION_CLOSED must reject promptly, took ${elapsed}ms`);
+  assert.equal(observeCalls, 1);
+  assert.equal(stub.disposed(), 1);
+});
+
+test("真实 PTY：events includeFrames 在同步输出未提交时正常超时而非 ABORTED", { timeout: 15000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-watch-events-sync-"));
+  const manager = new SessionManager({ artifactDir: directory });
+  // 先注册 stdin data 监听并恢复读取，等到下一个事件循环轮次（setImmediate）再输出 READY，
+  // 避免父进程在慢机器上提前写入的输入落入监听/底层读取尚未就绪的空窗。
+  const script = [
+    "process.stdin.setRawMode(true);",
+    'process.stdin.on("data", () => process.stdout.write("\\x1b[?2026hBUSY"));',
+    "process.stdin.resume();",
+    'setImmediate(() => process.stdout.write("READY\\r\\n"));',
+    "setInterval(() => {}, 1000);",
+  ].join("\n");
+  try {
+    const session = await manager.launch({ command: process.execPath, args: ["-e", script], cols: 20, rows: 4 });
+    await manager.wait(session.id, { conditions: [{ kind: "text", text: "READY" }], timeoutMs: 10000 });
+    let firstFrame!: () => void;
+    const observed = new Promise<void>((resolve) => {
+      firstFrame = resolve;
+    });
+    const received: { event: WatchEventName; data: unknown }[] = [];
+    const watching = manager.watch(
+      session.id,
+      50,
+      {},
+      (event, data) => {
+        received.push({ event, data });
+        if (event === "frame") firstFrame();
+      },
+      800,
+      { mode: "events", includeFrames: true }
+    );
+    await observed;
+    // 应用进入未提交的同步输出帧：后续 compact 观察会保持 FRAME_PENDING，直到 watch 超时中止 signal。
+    await manager.input(session.id, { type: "raw", data: "x" });
+    const result = await watching;
+    assert.deepEqual(result, { frames: 1, timedOut: true });
+    assert.ok(received.some((item) => item.event === "frame"));
+    assert.ok(
+      received.some((item) => item.event === "output" && (item.data as { data?: string }).data?.includes("BUSY")),
+      "raw output from the uncommitted frame is still delivered"
+    );
+  } finally {
+    await manager.closeAll();
+    await rm(directory, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
 
 test("watch 默认 compact 模式只推送 frame/exit，零回归", { timeout: 10000 }, async () => {
   const directory = await mkdtemp(join(tmpdir(), "tuilens-watch-compact-"));
@@ -333,13 +596,23 @@ test("watch events 慢消费端触发有界丢弃并收到 dropped", { timeout: 
   }
 });
 
-test("clickText 默认返回 target 且不截图；evidence 开启后产出三张图并高亮", { timeout: 20000 }, async () => {
+test("clickText 默认返回 target 且不截图；evidence 开启后按 before→after→标注顺序产出三张图并高亮", {
+  timeout: 20000,
+}, async () => {
   const directory = await mkdtemp(join(tmpdir(), "tuilens-click-evidence-"));
   const f = ptyFixture();
   let current = "  [ Run ]";
   const e = engineFixture(() => current);
+  let shots = 0;
+  let annotatedSeenDuringAfter: string[] | undefined;
   const engineWithCells: TerminalEngine = {
     ...e.engine,
+    screenshot: async (region, options) => {
+      shots += 1;
+      if (shots === 2)
+        annotatedSeenDuringAfter = (await readdir(directory)).filter((name) => name.endsWith("-annotated.png"));
+      return e.engine.screenshot(region, options);
+    },
     snapshot: async (frameId) => {
       const base = snapshot(current, frameId);
       const lines = [current];
@@ -382,6 +655,9 @@ test("clickText 默认返回 target 且不截图；evidence 开启后产出三�
     assert.ok(evidenced.evidence?.beforeScreenshot);
     assert.ok(evidenced.evidence?.afterScreenshot);
     assert.ok(evidenced.evidence?.annotatedScreenshot);
+    assert.equal(shots, 2);
+    // 成功路径保持原始顺序：点击后截图发生时，标注尚未开始写入任何 annotated PNG。
+    assert.deepEqual(annotatedSeenDuringAfter, [], "annotation work must not delay the after screenshot");
     const annotated = PNG.sync.read(await readFileSafe(evidenced.evidence!.annotatedScreenshot!.path));
     // 落点十字应在目标中心附近产生琥珀色像素。
     const cellWidth = annotated.width / 10;
