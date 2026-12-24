@@ -701,9 +701,11 @@ export function diffStyleGrids(
           const beforeEmphasis = before.fg !== before.bg && isEmphasisFill(before.bg, baseBaseline);
           const afterEmphasis = after.fg !== after.bg && isEmphasisFill(after.bg, targetBaseline);
           if (!beforeEmphasis && !afterEmphasis) return;
-          // 基线侧只统计重叠范围内的真实列（target 可能更窄）；目标侧使用完整目标帧范围。
+          // 两侧均按各自完整行分类，避免缩窄时把原本可读的填充截成低于阈值的短段。
           const fullWidth = Math.max(
-            beforeEmphasis ? fillExtent(basePacked, baseOffset, before.bg, candidate.start, candidate.end, cols) : 0,
+            beforeEmphasis
+              ? fillExtent(basePacked, baseOffset, before.bg, candidate.start, candidate.end, base.cols)
+              : 0,
             afterEmphasis
               ? fillExtent(targetPacked, targetOffset, after.bg, candidate.start, candidate.end, targetCols)
               : 0
@@ -722,7 +724,7 @@ export function diffStyleGrids(
                   baseGlyphRow,
                   candidate.start,
                   candidate.end,
-                  cols
+                  base.cols
                 ) ?? spanWidth)
               : spanWidth;
           const afterWidth =

@@ -1378,6 +1378,29 @@ test("diffStyleGrids：resize 时只比较重叠区域，越界部分不产生�
   assert.deepEqual(clipped, { changes: [], truncated: false });
 });
 
+test("diffStyleGrids：缩窄后按基线完整填充宽度分类，只报告可见部分的背景清除", () => {
+  const rows = blankRows(84, 1);
+  rows[0]!.fill(visual({ bg: "#0000ee" }), 76);
+  const diff = diffStyleGrids(gridFromRows(rows), gridOf(80, 1), textCells([" ".repeat(80)]));
+  assert.deepEqual(diff, {
+    changes: [{ y: 0, x: 76, width: 4, before: { bg: "#0000ee" }, after: {} }],
+    truncated: false,
+    region: { x: 76, y: 0, width: 4, height: 1 },
+  });
+});
+
+test("diffStyleGrids：缩窄后按基线完整块游程分类，只报告可见进度条的颜色变化", () => {
+  const rows = blankRows(84, 1);
+  rows[0]!.fill(visual({ fg: "#cd0000" }), 77);
+  const line = " ".repeat(77) + "█".repeat(7);
+  const diff = diffStyleGrids(gridFromRows(rows), gridOf(80, 1), textCells([line.slice(0, 80)]), [[...line]]);
+  assert.deepEqual(diff, {
+    changes: [{ y: 0, x: 77, width: 3, text: "███", before: { fg: "#cd0000" }, after: {} }],
+    truncated: false,
+    region: { x: 77, y: 0, width: 3, height: 1 },
+  });
+});
+
 test("diffStyleGrids：resize 变宽后跨重叠边界的宽字素仍按完整目标宽度报告", () => {
   // 复现真实 4x2 → 6x2：基线 abcX，目标行 abc + 加粗「中」占 x=3..4（x=4 是新增列上的续格）。
   const base = gridFromRows(blankRows(4, 2));
