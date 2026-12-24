@@ -313,11 +313,13 @@ test("watch events includeFrames 观察直接报 SESSION_CLOSED 时立即以 SES
 test("真实 PTY：events includeFrames 在同步输出未提交时正常超时而非 ABORTED", { timeout: 15000 }, async () => {
   const directory = await mkdtemp(join(tmpdir(), "tuilens-watch-events-sync-"));
   const manager = new SessionManager({ artifactDir: directory });
+  // 先注册 stdin data 监听并恢复读取，等到下一个事件循环轮次（setImmediate）再输出 READY，
+  // 避免父进程在慢机器上提前写入的输入落入监听/底层读取尚未就绪的空窗。
   const script = [
     "process.stdin.setRawMode(true);",
-    "process.stdin.resume();",
-    'process.stdout.write("READY\\r\\n");',
     'process.stdin.on("data", () => process.stdout.write("\\x1b[?2026hBUSY"));',
+    "process.stdin.resume();",
+    'setImmediate(() => process.stdout.write("READY\\r\\n"));',
     "setInterval(() => {}, 1000);",
   ].join("\n");
   try {

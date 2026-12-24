@@ -356,18 +356,34 @@ function clickEvidencePng(): Buffer {
 
 const CLICK_EVIDENCE_PNG = clickEvidencePng();
 
-/** 真实 Node 子进程：启用字符格 SGR 鼠标上报，收到左键按下后把 PTY 写入的落点写到 marker 文件。 */
+const CLICK_MARKER_FILE = "click-delivered.txt";
+
+/**
+ * 真实 Node 子进程：启用字符格 SGR 鼠标上报，收到左键按下后把 PTY 写入的落点写到 marker 文件。
+ * 必须先注册 stdin data 监听并恢复读取，等底层读取真正启动后的下一个事件循环轮次（setImmediate）
+ * 再向 stdout 宣告 READY；否则慢机器上父进程可能在子进程尚未开始派发 data 事件前就发送点击，
+ * 处于 flowing 切换空窗的输入会丢失。SGR 序列可能被 PTY 拆到多个 chunk，因此累积到 pending 后
+ * 再匹配，不丢弃已到达的数据。
+ */
 function clickMarkerFixture(directory: string): { marker: string; args: string[] } {
-  const marker = join(directory, "click-delivered.txt");
+  const marker = join(directory, CLICK_MARKER_FILE);
   const script = [
     'const fs = require("node:fs");',
-    "process.stdin.setRawMode(true);",
-    "process.stdin.resume();",
-    'process.stdout.write("\\x1b[?1003h\\x1b[?1006h\\x1b[2J\\x1b[HREADY  [ Run ]\\r\\n");',
     `const marker = ${JSON.stringify(marker)};`,
+    "process.stdin.setRawMode(true);",
+    "let pending = '';",
     'process.stdin.on("data", (chunk) => {',
-    '  const match = /\\x1b\\[<0;(\\d+);(\\d+)M/.exec(chunk.toString("utf8"));',
-    '  if (match) fs.writeFileSync(marker, match[1] + "," + match[2], "utf8");',
+    '  pending += chunk.toString("utf8");',
+    "  while (true) {",
+    "    const match = /\\x1b\\[<0;(\\d+);(\\d+)M/.exec(pending);",
+    "    if (!match) break;",
+    '    fs.writeFileSync(marker, match[1] + "," + match[2], "utf8");',
+    "    pending = pending.slice((match.index ?? 0) + match[0].length);",
+    "  }",
+    "});",
+    "process.stdin.resume();",
+    "setImmediate(() => {",
+    '  process.stdout.write("\\x1b[?1003h\\x1b[?1006h\\x1b[2J\\x1b[HREADY  [ Run ]\\r\\n");',
     "});",
     "setInterval(() => {}, 1000);",
   ].join("\n");
@@ -405,6 +421,9 @@ function clickEvidenceManager(directory: string, failure: ClickEvidenceFailure) 
         ...base,
         screenshot: async () => {
           screenshots += 1;
+          // 第 2 次起必为点击已送达后的截图：先等真实子进程消费 stdin 并写出 marker，再注入失败/返回 after，
+          // 避免场景随后关闭会话时子进程尚未处理输入造成的测试竞态；若点击未送达，这里会超时并使断言失败。
+          if (screenshots >= 2) await waitForClickMarker(join(directory, CLICK_MARKER_FILE));
           if (failure === "after-tuilens-error" && screenshots >= 2) {
             throw new TuiLensError(
               "SCREENSHOT_FAILED",
