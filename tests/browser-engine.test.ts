@@ -543,6 +543,36 @@ test("默认 headless；显式 DOM 与 WebGL 才会启动浏览器", { timeout: 
   }
 });
 
+test("WebGL 全屏逐格交替背景在首次截图和扩容后均保留每格颜色", { timeout: 60_000 }, async () => {
+  const engine = await createBrowserEngine({ cols: 16, rows: 16, onData() {} });
+  try {
+    for (const [cols, rows] of [
+      [16, 16],
+      [80, 24],
+    ] as const) {
+      if (cols !== 16) await engine.resize(cols, rows);
+      const pair = "\x1b[41m \x1b[44m ";
+      await engine.write("\x1b[?25l\x1b[0m\x1b[H\x1b[2J" + pair.repeat((cols * rows) / 2));
+      const png = PNG.sync.read((await engine.screenshot()).png);
+      assert.equal(engine.renderer, "webgl");
+      for (let y = 0; y < rows; y++) {
+        const py = Math.floor(((y + 0.5) * png.height) / rows);
+        for (let x = 0; x < cols; x++) {
+          const px = Math.floor(((x + 0.5) * png.width) / cols);
+          const offset = (py * png.width + px) * 4;
+          assert.equal(
+            png.data.readUIntBE(offset, 3),
+            x % 2 === 0 ? 0xcd0000 : 0x0000ee,
+            `${cols}x${rows} @ ${x},${y}`
+          );
+        }
+      }
+    }
+  } finally {
+    await engine.close();
+  }
+});
+
 test("selectVisualRenderer 仅显式 dom 保持 DOM，其余请求优先 WebGL，非法值报 INVALID_ARGUMENT", () => {
   assert.equal(selectVisualRenderer(), "webgl");
   assert.equal(selectVisualRenderer(undefined), "webgl");
