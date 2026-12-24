@@ -7,10 +7,15 @@ import type {
 } from "../core/types.js";
 import { TuiLensError } from "../core/errors.js";
 import { HeadlessTerminalCore } from "./headless-core.js";
-import { createVisualEngineFactory, LazyVisualRenderer, resolveBrowserExecutable } from "./visual-renderer.js";
+import {
+  aliasVisualEngineForTests,
+  createVisualEngineFactory,
+  LazyVisualRenderer,
+  resolveBrowserExecutable,
+} from "./visual-renderer.js";
 import { applyTerminalProfileOverrides, defaultTerminalProfile } from "../profiles/index.js";
 
-export { resolveBrowserExecutable } from "./visual-renderer.js";
+export { resolveBrowserExecutable, selectVisualRenderer } from "./visual-renderer.js";
 
 function assertDimensions(cols: number, rows: number): void {
   if (!Number.isInteger(cols) || !Number.isInteger(rows) || cols < 2 || rows < 2 || cols > 500 || rows > 250) {
@@ -78,10 +83,11 @@ async function createEngine(
   const activateVisual = async (): Promise<TerminalEngine> => {
     const active = await visual.activate(currentCols, currentRows);
     core.disableReplayBuffer();
+    // 仅用于测试辅助按外层引擎对象定位真实浏览器页面；不影响运行行为。
+    aliasVisualEngineForTests(engine, active);
     return active;
   };
   const eager = options.renderer === "dom" || options.renderer === "webgl" || graphicsEnabled({ ...options, profile });
-  if (eager) await activateVisual();
   let closed = false;
 
   const currentRenderer = (): RendererKind => visual.renderer ?? "headless";
@@ -149,6 +155,8 @@ async function createEngine(
       if (shutdownOnClose) await visualFactory.shutdown();
     },
   };
+  // eager 激活必须在 engine 对象创建之后：activateVisual 会把外层引擎关联到真实页面（测试辅助）。
+  if (eager) await activateVisual();
   return engine;
 }
 

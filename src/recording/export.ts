@@ -7,7 +7,7 @@ import { createRequire } from "node:module";
 import { basename, dirname, join, resolve } from "node:path";
 import { PNG } from "pngjs";
 import { DEFAULT_TERMINAL_THEME } from "../engine/theme.js";
-import { createBrowserEngine } from "../engine/browser-engine.js";
+import { createBrowserEngine, selectVisualRenderer } from "../engine/browser-engine.js";
 import { readBoundedFile } from "../core/bounded-file.js";
 import { TuiLensError } from "../core/errors.js";
 import type { BrowserEngineOptions, EngineFactory, InputAction, TerminalEngine } from "../core/types.js";
@@ -108,6 +108,8 @@ export interface FramesExportResult {
   outputDir: string;
   frames: { index: number; atMs: number; file: string; marker?: string; markers?: string[] }[];
   manifestPath: string;
+  /** 实际使用的可视化渲染器（取关闭引擎前的 engine.renderer；自定义引擎未回报时省略）。 */
+  renderer?: "dom" | "webgl";
   /** 实际导出的区间起点（毫秒，含）。 */
   startMs: number;
   /** 实际导出的区间终点（毫秒，含）。 */
@@ -127,12 +129,19 @@ export interface GifExportResult {
   /** GIF 实际播放时长，含停顿压缩和尾帧停留。 */
   durationMs: number;
   bytes: number;
+  /** 实际使用的可视化渲染器（取关闭引擎前的 engine.renderer；自定义引擎未回报时省略）。 */
+  renderer?: "dom" | "webgl";
   startMs: number;
   endMs: number;
   /** 是否因 maxFrames 采样上限或 maxBytes 字节上限触发（含最终帧编码后）。 */
   truncated: boolean;
   /** 源录制文件自身是否被标记为 truncated。 */
   sourceTruncated: boolean;
+}
+
+/** 仅回报真实的内置渲染后端；旧自定义引擎可能缺省或返回其它值，此时字段省略。 */
+function actualExportRenderer(engine: TerminalEngine): "dom" | "webgl" | undefined {
+  return engine.renderer === "dom" || engine.renderer === "webgl" ? engine.renderer : undefined;
 }
 
 type ParsedEvent = ParsedRecordingEvent;
@@ -258,13 +267,18 @@ async function createExportEngine(
   header: ParsedRecordingHeader,
   engineFactory?: EngineFactory
 ): Promise<TerminalEngine> {
+  // 录制时的 headless 无法截图，导出帧需要可视化层：显式 dom 的录制保持 DOM，
+  // headless/webgl 或缺失时优先 WebGL；WebGL 不可用由引擎回退 DOM。
+  const recorded =
+    header.renderer === "dom" || header.renderer === "webgl" || header.renderer === "headless"
+      ? header.renderer
+      : undefined;
   const options: BrowserEngineOptions = {
     cols: header.cols,
     rows: header.rows,
     onData: () => {},
     ...(header.profile ? { profile: header.profile as never } : {}),
-    // 录制时的 headless 无法截图；导出帧需要可视化层，统一升级为 dom。
-    renderer: header.renderer === "webgl" ? "webgl" : "dom",
+    renderer: selectVisualRenderer(recorded),
   };
   return engineFactory ? engineFactory(options) : createBrowserEngine(options);
 }
@@ -423,6 +437,7 @@ export async function exportRecordingFrames(
   }
   return stageExport(target, options.signal, async (save) => {
     const frames: FramesExportResult["frames"] = [];
+    let renderer: "dom" | "webgl" | undefined;
     const engine = await createExportEngine(header, options.engineFactory);
     try {
       let cursor = 0;
@@ -450,6 +465,8 @@ export async function exportRecordingFrames(
         checkExport(options.signal);
       }
     } finally {
+      // 在 close 之前读取实际后端：WebGL 上下文丢失回退后这里得到的是 dom。
+      renderer = actualExportRenderer(engine);
       await engine.close();
     }
     const truncatedByLimit = selected.length < times.size;
@@ -464,6 +481,7 @@ export async function exportRecordingFrames(
           startedAt: header.startedAt,
           everyMs: everyMs ?? null,
           atMarkers: options.atMarkers === true,
+          ...(renderer ? { renderer } : {}),
           startMs,
           endMs,
           truncated: truncatedByLimit,
@@ -478,6 +496,7 @@ export async function exportRecordingFrames(
       outputDir: target,
       frames,
       manifestPath,
+      ...(renderer ? { renderer } : {}),
       startMs,
       endMs,
       truncated: truncatedByLimit,
@@ -799,6 +818,7 @@ export async function exportRecordingToGif(
     const { GIFEncoder, quantize, applyPalette } = loadGifenc();
     const gif = GIFEncoder();
     const engine = await createExportEngine(header, options.engineFactory);
+    let renderer: "dom" | "webgl" | undefined;
     const background = themeBackgroundRgb();
     let cursor = 0;
     let clickCursor = 0;
@@ -926,6 +946,8 @@ export async function exportRecordingToGif(
           "First frame exceeds the GIF byte budget."
         );
       }
+      // 在 close 之前读取实际后端：WebGL 上下文丢失回退后这里得到的是 dom。
+      renderer = actualExportRenderer(engine);
       await save(basename(target), bytes);
       return {
         path: target,
@@ -934,12 +956,15 @@ export async function exportRecordingToGif(
         frames: framesWritten,
         durationMs,
         bytes: bytes.byteLength,
+        ...(renderer ? { renderer } : {}),
         startMs,
         endMs,
         truncated: truncatedByFrames || truncatedByBytes,
         sourceTruncated: truncated,
       };
     } finally {
+      // 在 close 之前读取实际后端：WebGL 上下文丢失回退后这里得到的是 dom。
+      renderer = actualExportRenderer(engine);
       await engine.close();
     }
   });

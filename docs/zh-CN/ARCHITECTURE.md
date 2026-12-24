@@ -7,8 +7,23 @@ TuiLens 提供面向 Agent 的终端运行环境。会话默认使用零浏览�
 
 `TerminalCore` 负责有序 VT 解析、帧状态、回滚区、文本探测与终端应答。`VisualRenderer`
 封装 Chromium、xterm.js DOM/WebGL 与图片插件，只在 launch 显式请求 `dom`/`webgl`、启用图片协议，
-或首次截图、视觉比较、paint 时创建。中途激活时会重放默认上限 4 MiB 的有界输出环，等待两帧绘制后
-继续双写；回放历史被截断时设置 `visualSyncDegraded`。实际 renderer 会随会话、观察和视觉元数据回传。
+或首次截图、视觉比较、paint 时创建。懒加载视觉层激活时，`selectVisualRenderer` 对缺省、`headless`
+与 `webgl` 请求一律优先 WebGL，只有显式 `dom` 强制 DOM。WebGL 对块字符与线框使用整格几何绘制，
+避免 DOM renderer 逐字形抗锯齿产生的格间暗缝；WebGL addon 缺失或上下文创建失败时自动回退 DOM。
+上下文丢失时，页面运行时监听真实 xterm WebGL 画布上的 `webglcontextlost` 并立即幂等释放 addon
+（`addon.onContextLoss` 只作兜底），不会留下“画布已损坏却仍报告 webgl”的数秒窗口；随后通过
+exposeFunction 回调通知 Node，引擎的 `renderer` 是实时 getter，Node 按 DOM 字符格几何重新设置
+viewport 并等待几何稳定，`screenshot()` 截图前会同步页面实际 renderer 并等待该恢复任务完成。
+DOM 同时保留为显式逃生口与回退后端。中途激活时会重放默认上限 4 MiB 的有界输出环，等待两帧
+绘制后继续双写；回放历史被截断时设置 `visualSyncDegraded`。实际 renderer 会随会话、观察和视觉元数据
+回传。截图隐藏光标与 Kitty 图片在两种后端下都可用：WebGL 通过临时失焦 `none` 光标样式隐藏光标，
+在字形栅格化前抑制 Kitty 占位符缺字框，并把负 z 的 Kitty 放置合成到 WebGL 画布内容之下。
+WebGL 占位符抑制依赖已验证的 `@xterm/xterm 6.0.0` / `@xterm/addon-webgl 0.19.0` 私有
+`GlyphRenderer.updateCell` 路径，升级任一依赖必须重跑 `tests/images.test.ts` 的虚拟占位符与负 z 回归
+（路径失效时补丁会静默跳过）。Kitty 绘制按脏标记逐帧合并，一次状态变化只合成一次；应用已用
+`DECSET ?25l` 隐藏光标的稳态截图既不改失焦光标样式/焦点，也不强制 xterm 重绘。光标可见时截图会临时
+隐藏并恢复光标（WebGL 通过失焦 `none` 样式），这会为隐藏光标触发必要重绘。公开 `screenshot()` 按引擎
+互斥串行，并发 hide/show/region 截图各自遵循自身光标选项。
 
 ## 分层
 
@@ -38,6 +53,8 @@ TuiLens 提供面向 Agent 的终端运行环境。会话默认使用零浏览�
 
 1. 对外坐标从 0 起算，以字符格计量。宽字符续格保留 width=0，定位不能按 JS 字符串长度计算列。
 2. 默认 renderer 是 `headless`；普通 observe/find/wait 不加载 Playwright、不启动 Chromium。
+   按需激活视觉层时优先 WebGL（不可用回退 DOM），只有显式 `renderer:"dom"` 强制 DOM。
+   `recording export` 遵循同一策略：显式 DOM 录制保持 DOM，`headless`/`webgl` 录制头导出 PNG 帧或 GIF 时请求 WebGL。
 3. 浏览器激活后，`TerminalCore` 仍是文字、字符格与指纹的唯一事实源；浏览器只补充绘制元数据。
 4. 可视化层懒加载时重放最多 4 MiB、8192 个输出/resize 事件；历史截断会设置 `visualSyncDegraded`。
 5. PTY 输出与用户操作按会话串行处理。观察在队列屏障内读取状态并截图，期间新输出排队。
@@ -72,9 +89,43 @@ TuiLens 提供面向 Agent 的终端运行环境。会话默认使用零浏览�
 23. inputAndWait 发送一次输入后等待可观测条件，不自动重发；超时保留已接收证据。
 24. `doctor` 只做本地诊断，不启动 daemon；`ping` 返回运行时长和活动会话计数；
     没有 daemon 时 `shutdown` 幂等成功。
-25. `observe` 默认 `view:"compact"`；`full` 不裁剪文本但不含字符格，`cells` 返回完整字符格，
-    `diff` 与 16 帧有界轻量缓存之一比较。所有视图默认不截图。区域文本/样式等待走引擎侧
-    `probeText`，不在未命中时传输整屏网格。
+25. `observe` 默认 `view:"compact"`；`full` 不裁剪文本但不含字符格，`cells` 返回完整字符格。
+    样式跟踪按会话按需开启，且只有调用方确实收到完整成功的 `view:"styled"` observation（snapshot、region 校验、可选
+    截图/落盘与取消检查全部通过）才提交。每次 observe 尝试有独立 `AbortController` 与调用方/关闭信号合并；controlled
+    等待失败、超时或调用方取消时立即 abort，pending 在截图/`writeFile` 等 await 后及提交 `styleTracking` 前再次检查，
+    因此引擎报错、非法 region、截图抛错、落盘窗口取消/超时与 `FRAME_PENDING` 重试都不会提前开启。首次成功 `styled` 之前
+    `compact`/`full`/`cells`/`diff` 不向引擎请求样式数据，保持旧开销、不产生样式字段；成功后该会话所有后续观察（含
+    `compact`、`wait`/`inputAndWait` 内部观察与 `watch` 帧）每帧都采集并保留样式表，也每帧持续付样式采集成本：常规屏
+    远低于 1 ms，但大屏或逐格/逐 run 真彩色最坏可达数十 ms/帧并有瞬态分配，长会话仅需文本时不要启用 `styled`。
+    `styled` 由 headless 核心返回 compact 文本、当前终端主题默认色（含 OSC 10/11 修改）、`baselineBackground` 与按
+    信号优先级选取的有界可读样式摘要，无需截图，零浏览器。主背景基线投票只计非反显格：可见非空白字形格计其有效 bg，
+    空白格仅在距 `theme.background` 通道差 < `MIN_FILL_CONTRAST`(24) 时计票；主题背景平票优先，否则取最先达到最大
+    票数的颜色，无票回退主题背景。采集为两遍流式：第一遍用数字色写 packed `Float64Array` 并投票，第二遍复用 packed
+    code 只再取 width/chars、在游程边界把打包整数直接喂给 `collector.pushPacked(code)`，不为每个游程解包 hex 对象
+    （只有最终入选的 ≤128 个候选在 finish 转 hex 描述符），也不缓存全屏 run 数组；每格一个打包整数
+    `((fg24*0x1000000+bg24)*16+flags)`（8 字节/格，无逐格字符串/调色板对象；500×250 单帧约 0.95 MiB，16 帧约
+    15.3 MiB）。共享分类过滤彩色线框/盲文、实心块、单格彩色非实心 `█`、装饰 ASCII 与显式星点/烟花 denylist
+    `DECORATIVE_SYMBOLS`（`✦ ✧ ✩ ✪ … ✨ ⭐ 🌟 💫 💥` 等，非反显/下划线时无论着色/bold/bg 均静默）。`WORDLIKE` 只匹配
+    字母/数字，emoji-only 走 symbol；完全默认样式的块艺术（fg=themeFg、bg=baseline、无 bold/italic）丢弃，显式着色或
+    强调的非实心块 width>=4 才保留（块固定 4–5 列 30、>=6 列 85）；非装饰 symbol-only（`● ○ ✓ ✗ ❯ → 🚀 ✅` 等）
+    仅前景色保留为 symbol 35，bgDiff/bold/italic 分别 90/80/60，无样式 priority0。强调填充必须非实心 `fg!==bg`。
+    评分：反显100、下划线95、bgDiff90、强调填充/宽彩色块85、加粗80（含 symbol）、斜体60（含 symbol）、仅前景
+    text 按色度 vivid55/muted45、低信号 symbol35/窄块30；每帧 `finish` 对低信号（kind=symbol 或 block 且 priority<=35）
+    最多接纳 `MAX_LOW_SIGNAL_RUNS`=24 条，超出跳过并截断；高优先级 text/选中/bold/italic/bg 符号与宽块不受限。`diff` 与
+    16 帧有界轻量缓存之一比较：可读 span 按目标字素对齐，`text` 同样只裁 ASCII 空格；纯空白非实心强调填充按所在帧完整
+    连续填充宽度判定（增长/收缩/平移仍报告实际变化列），`fg===bg` 实心渐变空格静默。块元素按完整连续块字形游程（同该侧
+    有效外观）分档：第四参 `baseGlyphs` 由 `diffSnapshots` 从基线帧 `lineCells`（复制补空格到 cols）、纯 ASCII 行回退或
+    非 ASCII 未知行 undefined 构造，目标行来自 targetCells；同字形亮/暗进度 8→9 与空格未填充进度增长/收缩/消失只报告
+    实际变化列，而每格不同真彩 `█` 每列宽 1 仍静默。准入分两档：先 row-major 接纳 high（反显/下划线、text、强调填充、
+    完整游程>=6 的宽彩色块、带背景高亮符号）至 128，再补 low（窄块、非强调符号）且最多
+    `min(剩余名额, MAX_LOW_SIGNAL_RUNS)`=24 条，未接纳即可读候选置 `styleChangesTruncated:true`，`changedRegion` 覆盖
+    全部 high 与被接纳 low；非装饰 symbol-only 前景变化（`●` 绿→红）可读为 low，星点 denylist/实心块/线框/暗渐变/
+    单格彩色 `█` 静默，宽进度条等保留类别按规则报告或降级。`diff.themeChanged:{before,after}` 报告 OSC 10/11 主题变化，
+    `diff.baselineChanged:{before,after}` 报告主背景基线变化，即使无 `styleChanges` 也使 `unchanged:false`；
+    `before`/`after` 均相对基线主题，`after` 为实际新有效色。未开启跟踪的旧帧或未填样式旁路的自定义引擎没有
+    styleChanges/themeChanged/baselineChanged；`styled` 仅在引擎自身返回 theme/baselineBackground/styles 时透传，否则
+    退化为无样式字段的 compact 文本。`compact`/`full`/`cells`/`diff` 剥离所有样式摘要字段。所有视图默认不截图；精确
+    逐格颜色用 `cells`，区域文本/样式等待走引擎侧 `probeText`，不在未命中时传输整屏网格。
 26. `snapshot.render` 记录绘制后端、字体/网格度量、与时间无关的指纹和最近一次 `paintMs`；
     `probe` 用固定字形样本比较实际落格宽度和圈码字阶。字体文件有大小上限，在 xterm 启动前
     以内联 `FontFace` 加载，并以 SHA-256 前缀进入渲染元数据；带 `unicode-range` 的符号字面只接管圈码，

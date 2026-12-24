@@ -2,9 +2,23 @@ import type { IBufferCell, IDisposable, IMarker, Terminal } from "@xterm/xterm";
 
 export interface KittyRuntime {
   write(data: string): Promise<void>;
+  /** 状态已变化：置脏并合并到下一帧重绘；无变化时不会重复合成。 */
+  markDirty(): void;
+  /** xterm 即将/已经产生新的绘制；onRender 到达前不要用旧画布合成。 */
+  expectPaint(): void;
+  /** 立即刷新挂起的状态；状态与几何均未变化时幂等返回。 */
   render(): void;
   dispose(): void;
   usage(): { images: number; bytes: number; placements: number; placementCells: number };
+}
+
+export interface KittyWebglBridge {
+  /** 当前页面是否仍在使用 WebGL renderer（上下文丢失回退 DOM 后为 false）。 */
+  active(): boolean;
+  /** WebGL 绘制画布；未激活时返回 undefined。 */
+  canvas(): HTMLCanvasElement | undefined;
+  /** 当前默认背景色（随 OSC 11/111 更新）。 */
+  backgroundColor(): string;
 }
 
 declare global {
@@ -12,7 +26,8 @@ declare global {
     __tuilensCreateKitty(
       terminal: Terminal,
       reply: (data: string) => void,
-      background: (cell: IBufferCell) => string
+      background: (cell: IBufferCell) => string,
+      webgl?: KittyWebglBridge
     ): KittyRuntime;
   }
 }
@@ -23,7 +38,7 @@ declare global {
  */
 export function installKittyRuntime(diacritics: number[]): void {
   const host = window;
-  host.__tuilensCreateKitty = (terminal, reply, background) => {
+  host.__tuilensCreateKitty = (terminal, reply, background, webgl) => {
     const MAX_PIXELS = 4 * 1024 * 1024;
     const MAX_PAYLOAD = 8 * 1024 * 1024;
     const MAX_STORAGE = 32 * 1024 * 1024;
@@ -58,6 +73,10 @@ export function installKittyRuntime(diacritics: number[]): void {
     let placementCells = 0;
     let bytes = 0;
     let closed = false;
+    let dirty = false;
+    let paintPending = false;
+    let scheduled = false;
+    let lastGeometryKey = "";
     let sequence = "";
     let mode: "text" | "esc" | "apc" | "apcEsc" | "string" | "stringEsc" = "text";
     let stringOsc = false;
@@ -83,6 +102,160 @@ export function installKittyRuntime(diacritics: number[]): void {
     const context = canvas.getContext("2d");
     const underlayContext = underlay.getContext("2d");
     if (!context || !underlayContext) throw new Error("无法创建图片画布");
+    // WebGL 负 z 图层合成用的离屏画布：读回 WebGL 当前帧并抠掉背景色。
+    const scratch = document.createElement("canvas");
+    const scratchContext = scratch.getContext("2d", { willReadFrequently: true });
+    interface PixelBounds {
+      left: number;
+      top: number;
+      right: number;
+      bottom: number;
+    }
+    interface GlyphRendererPatch {
+      updateCell?: (
+        x: number,
+        y: number,
+        code: number,
+        bg: number,
+        fg: number,
+        ext: number,
+        chars: string,
+        width: number,
+        lastBg: number
+      ) => void;
+      __tuilensPlaceholderPatch?: boolean;
+    }
+    /**
+     * WebGL renderer 直接从终端 buffer 光栅化字形，不会读取 DOM 文本，因此 DOM 路径里
+     * “把占位符 span 替换为空格”的做法对它无效。私用占位符（U+10EEEE + 组合标记）在
+     * WebGL 中会被画成缺字框且向右侧相邻格溢出；这里只对 WebGL 的 GlyphRenderer 实例
+     * 包装 updateCell，把占位符字素按空格绘制，buffer 本身保持原编码供定位、滚动与快照。
+     * 访问路径不可用（xterm 内部结构变化）时静默跳过，不影响其余渲染。
+     */
+    const ensureWebglPlaceholderPatch = (): void => {
+      if (!webgl?.active()) return;
+      const core = (
+        terminal as unknown as {
+          _core?: {
+            _renderService?: { _renderer?: { value?: { _glyphRenderer?: { value?: GlyphRendererPatch } } } };
+          };
+        }
+      )._core;
+      const glyph = core?._renderService?._renderer?.value?._glyphRenderer?.value;
+      if (!glyph || typeof glyph.updateCell !== "function" || glyph.__tuilensPlaceholderPatch) return;
+      const original = glyph.updateCell;
+      glyph.updateCell = function (x, y, code, bg, fg, ext, chars, width, lastBg) {
+        if (typeof chars === "string" && chars.includes(placeholder)) {
+          original.call(this, x, y, 32, bg, fg, ext, " ", width, lastBg);
+          return;
+        }
+        original.call(this, x, y, code, bg, fg, ext, chars, width, lastBg);
+      };
+      glyph.__tuilensPlaceholderPatch = true;
+    };
+    const backgroundRgb = (): [number, number, number] => {
+      const match = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(webgl?.backgroundColor() ?? "#101114");
+      return match
+        ? [Number.parseInt(match[1]!, 16), Number.parseInt(match[2]!, 16), Number.parseInt(match[3]!, 16)]
+        : [16, 17, 20];
+    };
+    /**
+     * WebGL 画布整屏绘制不透明背景，放在 .xterm-screen 之前的负 z 画布会被完全遮住。
+     * WebGL 模式下改为把负 z 图片画到上层 overlay 画布，再把 WebGL 当前帧（仅当 Kitty 图形
+     * 启用时运行时才保留绘制缓冲，可在此读回）中的非背景像素——字形、显式单元格背景、光标——
+     * 原样叠回图片之上，等价于“图片在文字之下”。
+     *
+     * 透明/不透明判定：像素颜色不等于当前默认背景色 → 不透明（字形、下划线、光标等）；
+     * 等于默认背景色的像素只有落在“默认背景且非反显”的字符格内才允许透明。显式 RGB/调色板
+     * 背景（含与主题默认色恰好同值的显式背景）与反显格整格不透明，否则负 z 图片会透出来。
+     * 这是像素级近似：抗锯齿字形边缘已与终端背景预混，叠在亮色图片上会带轻微描边色差。
+     */
+    const compositeWebglContent = (
+      target: CanvasRenderingContext2D,
+      source: HTMLCanvasElement,
+      bounds: PixelBounds,
+      width: number,
+      height: number,
+      cw: number,
+      ch: number
+    ): void => {
+      if (!scratchContext) return;
+      const left = Math.max(0, Math.floor(bounds.left));
+      const top = Math.max(0, Math.floor(bounds.top));
+      const right = Math.min(width, Math.ceil(bounds.right));
+      const bottom = Math.min(height, Math.ceil(bounds.bottom));
+      const w = right - left;
+      const h = bottom - top;
+      if (w <= 0 || h <= 0) return;
+      if (scratch.width < w) scratch.width = w;
+      if (scratch.height < h) scratch.height = h;
+      scratchContext.clearRect(0, 0, w, h);
+      try {
+        scratchContext.drawImage(source, left, top, w, h, 0, 0, w, h);
+      } catch {
+        return;
+      }
+      const image = scratchContext.getImageData(0, 0, w, h);
+      const [br, bg, bb] = backgroundRgb();
+      const data = image.data;
+      if (!(cw > 0) || !(ch > 0)) {
+        for (let index = 0; index < data.length; index += 4) {
+          data[index + 3] = data[index] === br && data[index + 1] === bg && data[index + 2] === bb ? 0 : 255;
+        }
+        scratchContext.putImageData(image, 0, 0);
+        target.drawImage(scratch, 0, 0, w, h, left, top, w, h);
+        return;
+      }
+      // 逐行找出整格不透明的字符格（显式背景或反显）；普通默认背景行不产生额外逐像素工作。
+      const buffer = terminal.buffer.active;
+      const reusable = buffer.getNullCell();
+      const firstCol = Math.max(0, Math.floor(left / cw));
+      const lastCol = Math.min(terminal.cols - 1, Math.floor((right - 1) / cw));
+      const columns = Math.max(0, lastCol - firstCol + 1);
+      const opaqueCols: number[] = [];
+      let cachedRow = -1;
+      const loadRow = (row: number): void => {
+        if (row === cachedRow) return;
+        cachedRow = row;
+        opaqueCols.length = 0;
+        if (row < 0 || row >= terminal.rows || columns === 0) return;
+        const line = buffer.getLine(buffer.viewportY + row);
+        if (!line) return;
+        for (let col = firstCol; col <= lastCol; col += 1) {
+          let cell = line.getCell(col, reusable);
+          // 宽字符续格（width=0）没有独立背景，沿用左侧基格的显式背景/反显属性。
+          if (cell && cell.getWidth() === 0 && col > 0) {
+            const base = line.getCell(col - 1, reusable);
+            if (base) cell = base;
+          }
+          if (cell && (!cell.isBgDefault() || cell.isInverse())) opaqueCols.push(col);
+        }
+      };
+      for (let py = top, offset = 0; py < bottom; py += 1) {
+        const row = Math.floor(py / ch);
+        const inGrid = row >= 0 && row < terminal.rows && columns > 0;
+        if (inGrid) loadRow(row);
+        const rowStart = offset;
+        // 第一遍：颜色等于当前默认背景的像素先视为透明（默认背景格的留白、行间空隙）。
+        for (let px = left; px < right; px += 1, offset += 4) {
+          data[offset + 3] = data[offset] === br && data[offset + 1] === bg && data[offset + 2] === bb ? 0 : 255;
+        }
+        // 第二遍：显式背景/反显字符格按格边界整格恢复不透明；格宽为整数时无逐像素取整开销。
+        if (inGrid) {
+          for (const col of opaqueCols) {
+            const x0 = Math.max(left, Math.ceil(col * cw));
+            const x1 = Math.min(right, Math.ceil((col + 1) * cw));
+            for (let px = x0; px < x1; px += 1) {
+              data[rowStart + (px - left) * 4 + 3] = 255;
+            }
+          }
+        }
+      }
+      scratchContext.putImageData(image, 0, 0);
+      target.drawImage(scratch, 0, 0, w, h, left, top, w, h);
+    };
+    // 首次绘制前就包装 GlyphRenderer.updateCell，避免第一帧把占位符画成缺字框。
+    ensureWebglPlaceholderPatch();
     const nativeWrite = (data: string): Promise<void> => new Promise((resolve) => terminal.write(data, resolve));
     const signature = (cell: IBufferCell | undefined): string =>
       cell
@@ -145,7 +318,7 @@ export function installKittyRuntime(diacritics: number[]): void {
       y: number,
       cw: number,
       ch: number
-    ): void => {
+    ): PixelBounds | undefined => {
       // 放置矩形保留源矩形纵横比，留白由占位字符原背景提供。
       const sourceX = placement.source?.x ?? 0;
       const sourceY = placement.source?.y ?? 0;
@@ -158,7 +331,7 @@ export function installKittyRuntime(diacritics: number[]): void {
       const sy = imageRow * ch;
       const width = Math.min(cw, imageWidth - sx);
       const height = Math.min(ch, imageHeight - sy);
-      if (width <= 0 || height <= 0) return;
+      if (width <= 0 || height <= 0) return undefined;
       // 字符像素宽可能为小数，分块直接绘制会在相邻边缘产生透明接缝。
       // 所有图块共用同一像素边界取整规则，避免每块分别产生半透明边。
       const left = Math.round(x * cw),
@@ -177,6 +350,7 @@ export function installKittyRuntime(diacritics: number[]): void {
         right - left,
         bottom - top
       );
+      return { left, top, right, bottom };
     };
     /** 沿相对父链解析最终绘制原点；父缺失、成环或超过深度上限时不绘制。 */
     const resolveOrigin = (placement: Placement): { x: number; y: number } | undefined => {
@@ -209,16 +383,26 @@ export function installKittyRuntime(diacritics: number[]): void {
         y: (current.marker?.line ?? current.absoluteY) - viewportY + offsetY,
       };
     };
-    const render = (): void => {
+    const render = (allowWhilePaintPending: boolean): void => {
       if (closed || terminal.modes.synchronizedOutputMode) return;
+      // xterm 的新一帧尚未画完时不要用旧 WebGL 画布合成，否则会把旧文字/光标叠在图片上并清掉脏标记。
+      if (dirty && paintPending && !allowWhilePaintPending) return;
+      const { width, height, cellWidth: cw, cellHeight: ch } = geometry();
+      const geometryKey = `${width}x${height}:${cw}x${ch}:${terminal.cols}x${terminal.rows}:${terminal.buffer.active.type}`;
+      // 幂等：没有状态变化且几何未变时直接返回，重复的 onRender/refresh/settle 不再触发合成。
+      if (!dirty && geometryKey === lastGeometryKey) return;
+      dirty = false;
+      paintPending = false;
+      lastGeometryKey = geometryKey;
       removePlacements((placement) => Boolean(placement.marker?.isDisposed));
+      ensureWebglPlaceholderPatch();
       // DOM renderer 的系统字体通常没有私用占位符，缺字字形可能溢出格宽。
       // 仅替换显示层的占位符字素为空格；终端 buffer 保留原编码供定位和滚动。
+      // WebGL renderer 不读这些 DOM 文本，由 ensureWebglPlaceholderPatch 在字形栅格化前替换。
       for (const span of terminal.element?.querySelectorAll(".xterm-rows span") ?? []) {
         const text = span.textContent ?? "";
         if (text.includes(placeholder)) span.textContent = text.replace(/\u{10eeee}\p{M}*/gu, " ");
       }
-      const { width, height, cellWidth: cw, cellHeight: ch } = geometry();
       if (canvas.width !== width) canvas.width = width;
       if (canvas.height !== height) canvas.height = height;
       context.clearRect(0, 0, width, height);
@@ -258,13 +442,18 @@ export function installKittyRuntime(diacritics: number[]): void {
         const origin = resolveOrigin(placement);
         if (origin) visible.push({ placement, origin });
       }
-      // 先整体绘制负 z 层到底层画布，再绘制文字之上的放置。
+      // 先整体绘制负 z 层，再绘制文字之上的放置。
+      // DOM renderer 的文字层透明：负 z 图片写入 .xterm-screen 之前的独立底层画布。
+      // WebGL renderer 的画布整屏不透明：负 z 图片改画到上层 overlay 画布，随后把 WebGL
+      // 当前帧的非背景像素叠回图片之上，等效于“图片在文字之下”。
+      const webglCanvas = webgl?.active() ? webgl.canvas() : undefined;
       for (const layer of ["under", "over"] as const) {
+        let underBounds: PixelBounds | undefined;
         for (const { placement, origin } of visible) {
           if ((placement.z < 0 ? "under" : "over") !== layer) continue;
           const image = images.get(placement.id)?.bitmap;
           if (!image) continue;
-          const target = layer === "under" ? underlayContext : context;
+          const target = layer === "under" && !webglCanvas ? underlayContext : context;
           const originY = origin.y;
           for (let row = 0; row < placement.rows; row += 1) {
             const y = originY + row;
@@ -273,9 +462,22 @@ export function installKittyRuntime(diacritics: number[]): void {
               const x = origin.x + col;
               if (x < 0 || x >= terminal.cols) continue;
               const key = `${col},${row}`;
-              if (!placement.damaged.has(key)) paintTile(target, image, placement, row, col, x, y, cw, ch);
+              if (placement.damaged.has(key)) continue;
+              const painted = paintTile(target, image, placement, row, col, x, y, cw, ch);
+              if (!painted || layer !== "under" || !webglCanvas) continue;
+              underBounds = underBounds
+                ? {
+                    left: Math.min(underBounds.left, painted.left),
+                    top: Math.min(underBounds.top, painted.top),
+                    right: Math.max(underBounds.right, painted.right),
+                    bottom: Math.max(underBounds.bottom, painted.bottom),
+                  }
+                : { ...painted };
             }
           }
+        }
+        if (layer === "under" && webglCanvas && underBounds) {
+          compositeWebglContent(context, webglCanvas, underBounds, width, height, cw, ch);
         }
       }
       // 虚拟放置由屏幕内真实字符格决定。正文覆盖占位符时自然消失，滚动时随格移动。
@@ -307,6 +509,23 @@ export function installKittyRuntime(diacritics: number[]): void {
           }
         }
       }
+    };
+    /** 合并到下一帧刷新：同一帧内多次 markDirty/onScroll/onResize 只触发一次重绘。 */
+    const schedule = (): void => {
+      if (scheduled || closed) return;
+      scheduled = true;
+      requestAnimationFrame(() => {
+        scheduled = false;
+        render(false);
+      });
+    };
+    const markDirty = (): void => {
+      if (closed) return;
+      dirty = true;
+      schedule();
+    };
+    const expectPaint = (): void => {
+      paintPending = true;
     };
     const place = async (keys: Record<string, string>, id: number): Promise<void> => {
       const image = images.get(id);
@@ -448,6 +667,7 @@ export function installKittyRuntime(diacritics: number[]): void {
       placementCells += columns * rows;
       if (!virtual && !relative && number(keys, "C", 0) !== 1) {
         // 放置完成后向下移动至图像末行，再停到右侧下一格；超出右缘时由终端处理。
+        expectPaint();
         await nativeWrite(`${"\n".repeat(rows - 1)}\x1b[${Math.min(terminal.cols, x + columns + 1)}G`);
       }
     };
@@ -579,13 +799,13 @@ export function installKittyRuntime(diacritics: number[]): void {
             removePlacements(
               (placement) => placement.id === id && (!keys.p || placement.placementId === number(keys, "p", 0))
             );
-          render();
+          markDirty();
           return;
         }
         if (action === "p") {
           await place(keys, id);
           respond(keys, "OK");
-          render();
+          markDirty();
           return;
         }
         if (!["t", "T", "q"].includes(action)) throw new Error("ENOTSUP:action");
@@ -622,15 +842,26 @@ export function installKittyRuntime(diacritics: number[]): void {
           reply("\x1b_G;EINVAL:control data\x1b\\");
         }
       }
-      render();
+      markDirty();
     };
     const listeners: IDisposable[] = [
-      terminal.onRender(render),
-      terminal.onScroll(render),
-      terminal.onResize(render),
+      terminal.onRender(() => {
+        // xterm 已完成一帧绘制：清除“等待绘制”标记；有真实变化时才合成，强制 refresh 的空绘制不重复合成。
+        paintPending = false;
+        render(false);
+      }),
+      terminal.onScroll(() => {
+        expectPaint();
+        markDirty();
+      }),
+      terminal.onResize(() => {
+        expectPaint();
+        markDirty();
+      }),
       terminal.buffer.onBufferChange(() => {
         removePlacements((p) => !p.virtual && p.buffer === "alternate");
-        render();
+        expectPaint();
+        markDirty();
       }),
       terminal.parser.registerEscHandler({ final: "c" }, () => {
         clear();
@@ -673,6 +904,8 @@ export function installKittyRuntime(diacritics: number[]): void {
           if (text) {
             const next = text;
             text = "";
+            // 交给 xterm 的正文会在下一帧绘制；等 onRender 到达后再合成，避免拿旧画布叠新文字。
+            expectPaint();
             await nativeWrite(next);
           }
         };
@@ -725,9 +958,12 @@ export function installKittyRuntime(diacritics: number[]): void {
           }
         }
         await flush();
-        render();
+        markDirty();
       },
-      render,
+      markDirty,
+      expectPaint,
+      // 外部显式刷新（settle 在等待绘制边界后调用）：即使 xterm 的 onRender 没有到达也强制合成最新状态。
+      render: () => render(true),
       usage: () => ({ images: images.size, bytes, placements: placements.length, placementCells }),
       dispose() {
         if (closed) return;

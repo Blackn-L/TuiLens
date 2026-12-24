@@ -10,8 +10,14 @@ Image capabilities come from a `terminalProfile` or explicit orthogonal `graphic
 ```
 
 Image protocols are off by default. Enabling any of them activates the lazy VisualRenderer and therefore
-requires Chrome/Chromium. Only enabled capabilities are advertised, and `all` is not a supported shorthand
-for claiming every extension. Character pixel dimensions come from the actual terminal canvas.
+requires Chrome/Chromium. The visual layer prefers WebGL and falls back to DOM if WebGL is unavailable;
+both backends support SIXEL, iTerm2 inline images, Kitty graphics (including virtual placeholders and
+negative-z placements) and region capture. If the WebGL context is lost, the runtime disposes the addon
+immediately and switches to DOM without waiting for xterm's delayed context-loss notification; the
+reported renderer, snapshot metadata and capture geometry follow the DOM backend from then on. Only enabled
+capabilities are advertised, and `all` is not a supported shorthand for claiming every extension. Character
+pixel dimensions come from the actual terminal canvas; WebGL's integer cell width can change capture
+dimensions relative to DOM.
 
 ## SIXEL
 
@@ -81,6 +87,35 @@ prevents missing-glyph boxes while preserving the terminal buffer.
 Direct placement uses line markers and content invalidation. EL 0/1/2 applies only to intersecting cells.
 Same-content redraw, complex scrolling regions and full layering semantics are not guaranteed;
 prefer virtual placement or explicit delete/reposition where appropriate.
+
+### WebGL negative-z compositing: pixel-level approximation
+
+The WebGL canvas paints an opaque background for the whole screen, so negative-z Kitty placements are drawn
+on the overlay canvas and the non-background pixels of the current WebGL frame are composited back on top.
+A pixel is transparent only when its color equals the current default background **and** it lies in a cell
+whose buffer attributes are default background and not inverse. Explicit RGB/palette backgrounds (even when
+their color happens to equal the theme background) and inverse cells are opaque as a whole, matching DOM.
+OSC 4/10/11/104/110/111 color updates are mirrored with the same `XParseColor` formats as xterm 6 (`#RGB`
+expands each nibble by `<< 4`, and 9/12-digit `#` forms keep the high 8 bits per channel), so background
+keying stays in sync after theme changes.
+
+This compositing is a **pixel-level approximation**, not per-pixel alpha blending:
+- Glyph antialiasing is already premixed with the terminal background inside the WebGL frame. Glyph edges
+  copied over a bright image can therefore carry a slight dark/colored fringe (a matte) compared with DOM,
+  where glyph alpha is blended directly over the image.
+- Solid block characters, explicit cell backgrounds and whole-cell fills are exact; text-shaped edges on
+  photos or bright images are approximate.
+- Keying is based on pixel color plus cell attributes, not glyph alpha. Explicit foreground glyph pixels or
+  cursor emphasis pixels whose color happens to equal the current default background can therefore also be
+  keyed out as background and let the negative-z image show through (for example, after OSC 11 sets a pure
+  black background, same-colored explicit foreground text or block-cursor emphasis pixels).
+- For pixel-exact comparisons over images, run with explicit `renderer: "dom"`.
+
+WebGL Kitty placeholder suppression depends on the private `GlyphRenderer.updateCell` path of the verified
+`@xterm/xterm 6.0.0` + `@xterm/addon-webgl 0.19.0` pair. Upgrading either package requires re-running the
+virtual-placeholder and negative-z regressions in `tests/images.test.ts`. If the internal path disappears,
+the placeholder patch is skipped silently to keep the rest of rendering working, and missing-glyph boxes can
+reappear.
 
 Compressed transfers reuse the same pixel, format and storage bounds as plain transfers; the
 compressed payload itself is also limited to 8 MiB. Only `o=z` is accepted; other compression

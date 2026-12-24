@@ -103,7 +103,7 @@ test("取消其他控制字符串后下一条 IIP 仍被归一化", () => {
   }
 });
 
-test("IIP 内联 PNG 首张立即可截图；隔离模式不宣告 SIXEL", { timeout: 30000 }, async () => {
+test("IIP 内联 PNG 首张立即可截图；隔离模式不宣告 SIXEL", { timeout: 60000 }, async () => {
   const responses: string[] = [];
   const image = picture();
   const sequence = osc(`File=inline=1;size=${image.length};width=16px;height=12px:${image.toString("base64")}`);
@@ -136,7 +136,7 @@ test("IIP 内联 PNG 首张立即可截图；隔离模式不宣告 SIXEL", { tim
   }
 });
 
-test("IIP 分段图像支持缩放、区域截图、resize 与清屏", { timeout: 20000 }, async () => {
+test("IIP 分段图像支持缩放、区域截图、resize 与清屏", { timeout: 60000 }, async () => {
   const engine = await createBrowserEngine({ cols: 30, rows: 10, graphics: graphicsFor("iterm"), onData() {} });
   try {
     const encoded = picture().toString("base64");
@@ -165,7 +165,7 @@ test("IIP 分段图像支持缩放、区域截图、resize 与清屏", { timeout
   }
 });
 
-test("IIP 百分比与字符格尺寸按实际画布计算；GIF 使用首帧", { timeout: 30000 }, async () => {
+test("IIP 百分比与字符格尺寸按实际画布计算；GIF 使用首帧", { timeout: 60000 }, async () => {
   const engine = await createBrowserEngine({ cols: 30, rows: 10, graphics: graphicsFor("iterm"), onData() {} });
   try {
     await engine.write(`${ESC}[?25l`);
@@ -184,7 +184,7 @@ test("IIP 百分比与字符格尺寸按实际画布计算；GIF 使用首帧", 
   }
 });
 
-test("IIP 保持比例同时约束宽高，取消控制字符串后可渲染", { timeout: 15000 }, async () => {
+test("IIP 保持比例同时约束宽高，取消控制字符串后可渲染", { timeout: 60000 }, async () => {
   const engine = await createBrowserEngine({ cols: 30, rows: 10, graphics: graphicsFor("iterm"), onData() {} });
   try {
     for (const prefix of [`${ESC}]0;title\x18`, `${ESC}Pqcancel\x1a`, ESC]) {
@@ -200,7 +200,7 @@ test("IIP 保持比例同时约束宽高，取消控制字符串后可渲染", {
   }
 });
 
-test("all 模式在取消字符串后仍能处理 IIP 与 Kitty", { timeout: 15000 }, async () => {
+test("all 模式在取消字符串后仍能处理 IIP 与 Kitty", { timeout: 60000 }, async () => {
   const replies: string[] = [];
   const engine = await createBrowserEngine({
     cols: 30,
@@ -218,7 +218,7 @@ test("all 模式在取消字符串后仍能处理 IIP 与 Kitty", { timeout: 150
   }
 });
 
-test("IIP JPEG 解码并进入截图，损坏的同尺寸 JPEG 不阻塞终端", { timeout: 20000 }, async () => {
+test("IIP JPEG 解码并进入截图，损坏的同尺寸 JPEG 不阻塞终端", { timeout: 60000 }, async () => {
   const executablePath = resolveBrowserExecutable();
   const browser = await chromium.launch({ headless: true, ...(executablePath ? { executablePath } : {}) });
   let jpeg: string;
@@ -256,7 +256,7 @@ test("IIP JPEG 解码并进入截图，损坏的同尺寸 JPEG 不阻塞终端",
   }
 });
 
-test("IIP 损坏数据、下载和其他扩展不阻塞后续合法图片", { timeout: 15000 }, async () => {
+test("IIP 损坏数据、下载和其他扩展不阻塞后续合法图片", { timeout: 60000 }, async () => {
   const engine = await createBrowserEngine({ cols: 30, rows: 10, graphics: graphicsFor("all"), onData() {} });
   try {
     await engine.write(`${ESC}[?25l` + osc("File=inline=1;size=16:R0lGODlhAQABAIAAAAAAAA=="));
@@ -271,7 +271,7 @@ test("IIP 损坏数据、下载和其他扩展不阻塞后续合法图片", { ti
   }
 });
 
-test("IIP 经真实 PTY、启动协议与录制回放保持图片像素", { timeout: 30000 }, async () => {
+test("IIP 经真实 PTY、启动协议与录制回放保持图片像素", { timeout: 60000 }, async () => {
   launchOptions({ command: process.execPath, graphics: graphicsFor("iterm") });
   launchOptions({ command: process.execPath, renderer: "webgl" });
   assert.deepEqual(launchSchema.parse({ command: process.execPath, graphics: graphicsFor("iterm") }).graphics, {

@@ -275,8 +275,9 @@ export function registerMcpPrompts(server: McpServer): void {
                   `Issue: ${description}`,
                   command ? `Target command: ${command}` : "Launch the application in TuiLens.",
                   expected ? `Expected result: ${expected}` : "",
-                  'Use terminal_launch, then terminal_observe with view:"compact" and keep snapshot.frameId.',
-                  'Drive the minimum input with terminal_inputAndWait, then call terminal_observe with view:"diff" and that frameId.',
+                  'Use terminal_launch. If screenshots are unreliable for you, start with terminal_observe(view:"styled") and keep THAT snapshot.frameId as the style-diff baseline (a compact frame observed before the first styled has no style data); otherwise start with terminal_observe(view:"compact") and keep its snapshot.frameId.',
+                  "The styled observation turns on style tracking for the rest of the session and returns a style summary; if stylesTruncated is true, use cells, find/wait style conditions, or a region screenshot. Later diff.styleChanges reports style changes, including style-only changes such as selection highlights (diff.baselineChanged reports main-background changes).",
+                  'Drive the minimum input with terminal_inputAndWait, then call terminal_observe(view:"diff") with the frameId you kept (for style diffs it must be the styled frame or a later tracked frame, such as the inputAndWait observation).',
                   "Request screenshot:true only when visual evidence is needed. Finish with terminal_close.",
                   "Report reproducible steps, frame IDs, the observed diff, and the likely root cause.",
                 ]
@@ -287,8 +288,9 @@ export function registerMcpPrompts(server: McpServer): void {
                   `问题：${description}`,
                   command ? `目标命令：${command}` : "在 TuiLens 中启动该应用。",
                   expected ? `预期结果：${expected}` : "",
-                  '先用 terminal_launch 启动，再用 terminal_observe(view:"compact") 观察并保存 snapshot.frameId。',
-                  '用 terminal_inputAndWait 执行最小必要输入，然后带上面的 frameId 调用 terminal_observe(view:"diff")。',
+                  '先用 terminal_launch 启动。如果无法可靠查看截图，首次观察请用 terminal_observe(view:"styled")，并把这次 styled 的 snapshot.frameId 作为样式 diff 基线保存（首次 styled 之前观察的 compact 帧没有样式数据）；否则用 terminal_observe(view:"compact") 观察并保存它的 snapshot.frameId。',
+                  "styled 观察会开启该会话后续的样式跟踪并返回样式摘要；若 stylesTruncated:true，改用 cells、find/wait 样式条件或区域截图。之后的 diff.styleChanges 会报告样式变化，包括选中高亮移动等仅样式变化（diff.baselineChanged 报告主背景基线变化）。",
+                  '用 terminal_inputAndWait 执行最小必要输入，然后带你保存的 frameId（若走 styled 分支，必须是 styled 帧或更晚的已跟踪帧，例如 inputAndWait 返回的观察）调用 terminal_observe(view:"diff")。',
                   "仅在需要视觉证据时传 screenshot:true，结束时调用 terminal_close。",
                   "报告可复现步骤、frameId、观察到的 diff，以及可能的根因。",
                 ]

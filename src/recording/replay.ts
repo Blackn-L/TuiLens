@@ -212,6 +212,8 @@ export async function replayRecording(
     ...(manager.fontFile ? { fontFile: manager.fontFile } : {}),
   };
   // screenshot:false 走纯无头核心：不启动 Chromium，也不允许后续截图兜底。
+  // 录制头里的 renderer 原样交给引擎：显式 dom 保持 DOM；headless/webgl 或缺失时
+  // LazyVisualRenderer 按统一策略优先 WebGL，不可用自动回退 DOM，结果见 engine.renderer。
   const engine = captureScreenshot
     ? await (manager.engineFactory ?? createBrowserEngine)({ ...engineOptions, renderer: start.renderer })
     : await createHeadlessEngine(coreOptions);

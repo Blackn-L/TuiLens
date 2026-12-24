@@ -99,7 +99,12 @@ frames. The start must not be later than the end; otherwise the method fails wit
 Only `cast` accepts `noInputMarkers` and `includeInputText`. Use `everyMs`, `atMarkers` and `maxFrames` only with `frames` or `gif`.
 For `frames`, specify an interval, `atMarkers: true` or both. For GIF, `strictMaxBytes: true` rejects an oversized first frame with `EXPORT_FAILED`. Otherwise the exporter keeps it and sets `truncated`.
 
-The response mirrors the SDK result and adds `format`. `truncated` reports frame/byte limits; `sourceTruncated`
+The response mirrors the SDK result and adds `format`. `frames` and `gif` results (and `frames.json`) also carry
+`renderer` (`"dom"` or `"webgl"`) when the engine reports one: it is the actual backend observed at the end of the
+export, read before the engine closes. If the WebGL context is lost and falls back to DOM mid-export, the field
+shows `"dom"` even though frames captured earlier may still use WebGL geometry (GIF keeps its canvas at the
+first-frame size); re-export in a stable environment or use explicit `renderer: "dom"` when every frame must share
+one backend. `truncated` reports frame/byte limits; `sourceTruncated`
 reports the source recording independently. GIF export replays once from t=0 internally when the window starts later,
 preserving earlier text and inline-image state. See [Recording](RECORDING.md#gif).
 
@@ -209,8 +214,17 @@ the resolved name in `terminalProfile`. `graphics` overrides individual image pr
 `dom`/`webgl`, an enabled image protocol, or the first screenshot/visual comparison activates the visual
 layer. The returned session always reflects live state, so it can start as `headless` and later report
 `dom`/`webgl`. `visualSyncDegraded: true` means the bounded replay window was truncated during lazy attach.
-WebGL failure falls back to DOM and returns `dom`. WebGL may use integer cell widths, so screenshot
-dimensions can change; re-record visual baselines when switching renderers.
+
+Whenever the visual layer is activated on demand (first screenshot, visual comparison, paint, glyph probe or
+image protocol) by a session whose renderer is omitted, `headless` or `webgl`, it requests WebGL first.
+Explicit `dom` forces the DOM renderer, which remains the escape hatch for reproducing legacy DOM baselines;
+explicit `webgl` tries WebGL immediately. If the WebGL addon is missing, context creation fails or the
+context is lost, the runtime falls back to DOM. On context loss the page runtime disposes the WebGL addon
+immediately (not after xterm's delayed notice) and notifies Node so `engine.renderer`, session info and
+capture geometry switch to DOM together. Always read the actual backend from the returned session and
+`snapshot.render.renderer` (`dom` after fallback). WebGL uses integer cell widths, so screenshot dimensions
+and render fingerprints can differ from DOM. Re-record visual baselines captured with the old default DOM
+renderer, or set `renderer: "dom"` to keep the old rendering.
 
 ## Keyboard protocols
 
@@ -329,17 +343,226 @@ A requested screenshot uses a separate bounded capture budget, so a successful w
 
 A cursor condition can combine `x`, `y`, `visible`, `style` and `blink` with AND semantics.
 `observe`/`compare` accept `cursor: "hide"` (default) or `"show"`; snapshots always include cursor metadata.
-`observe.view` is one of `compact`, `full`, `cells` or `diff` (default `compact`). `compact` trims line
+`observe.view` is one of `compact`, `full`, `cells`, `styled` or `diff` (default `compact`). `compact` trims line
 ends and omits cells, `full` skips compact trimming while omitting cells, and `cells` includes the terminal grid.
-`diff` requires `fromFrameId` and returns `diff.changedLines`, `diff.changedRegion` and cursor/mode/resize
-flags while omitting the full snapshot text. Frames older than the retained 16-frame ring fall back to a
-compact full observation with `diff.fallbackFull:true`. Screenshots require `screenshot:true` for every view.
+`diff` requires `fromFrameId` and returns `diff.changedLines`, `diff.changedRegion`, `diff.themeChanged` and
+`diff.styleChanges` together with cursor/mode/resize flags while omitting the full snapshot text. Frames older than the
+retained 16-frame ring fall back to a compact full observation with `diff.fallbackFull:true`. Screenshots require
+`screenshot:true` for every view.
 When a line insertion or deletion changes its display width, `changedRegion` extends through the shifted
 suffix to the end of the wider line. An explicitly requested `scrollback` is retained when a diff is
 available; otherwise the snapshot omits viewport text and cells.
 Regional text/style waits are evaluated in the engine before a light observation is returned.
 The built-in engine uses the terminal's cell widths for Unicode diff regions. When a custom engine
 supplies text alone, a changed row with uncertain Unicode widths is included in full.
+Empty `cells` arrays are omitted on the wire: CLI/MCP transport projects every view except `cells` without the
+`cells` field (direct SDK `observe` calls return `cells: []` for `compact`, `full`, `styled` and `diff`).
+
+### Style tracking and `view:"styled"`
+
+Style tracking is opt-in per session and is committed only when a `view:"styled"` observation completes
+successfully — snapshot, region validation, optional screenshot/artifact writes and cancellation checks must all pass.
+The caller's promise can time out or be aborted while the queued observation is still writing artifacts; each observe
+attempt has its own abort scope that is aborted when the controlled wait fails, and the pending work re-checks it before
+committing `styleTracking`. A failed styled call (engine snapshot error, invalid region, screenshot throw, cancellation
+during screenshot or during PNG/JSON `writeFile`, timeout during artifact writes, cancellation or `FRAME_PENDING`
+timeout/retry) must not enable tracking for later observations; only a caller that actually receives a successful
+styled observation enables it. Before the first successful `styled` observation, `compact`,
+`full`, `cells` and `diff` request no style data from the engine: they keep the old output and pay no style-collection
+cost. Once enabled, every later observation of that session — direct `compact`/`full`/`cells`/`diff` calls, internal
+`wait`/`inputAndWait` observations used as `diff` baselines, and `watch` frames — collects and retains the effective
+style grid with its frame and keeps paying style-collection cost on every frame. Typical screens add well under a
+millisecond, but large screens or per-cell/per-run truecolor (high-cardinality gradients or block noise) can cost tens
+of milliseconds per frame and create transient allocations, so long sessions that only need text should not enable
+`styled`. Retained grid memory stays one packed 8-byte value per cell (500×250 ≈ 0.95 MiB per frame; the 16-frame
+history ≈ 15.3 MiB). To use `diff.styleChanges`, start with a `styled` observation (or use a later tracked frame as
+baseline). Frames observed before the first successful `styled` were never tracked and carry no style grid: a diff
+based on one degrades to the previous text-only comparison and reports no `styleChanges`, `themeChanged` or
+`baselineChanged`. An untracked `diff` also keeps the old lightweight path: the engine is asked for `cells:false` and
+text diffs rely on the in-process `lineCells` layout; only a `diff` after tracking is on requests the target cell grid
+needed for target-grapheme alignment and `text` labels.
+
+`observe.view:"styled"` returns the compact-trimmed text (`lines`/`text`; direct SDK calls return `cells: []`, wire
+transport omits the empty `cells` field), `snapshot.theme` (`{foreground, background}`, the terminal's current default
+colors including OSC 10/11 overrides), `snapshot.baselineBackground` (lowercase hex of the voted main-background
+baseline that summary `fg`/`bg` descriptors are compared against) and `snapshot.styles`: a bounded, prioritized
+summary of readable style runs collected in the headless core without starting a browser. `theme`, `baselineBackground`,
+`styles` and `stylesTruncated` are exposed only by `styled`; `compact`, `full`, `cells` and `diff` strip all of them.
+Each run is `{y, x, width, text, ...descriptor}`; `width` is display columns (wide CJK/emoji cells count as 2) and
+`text` only trims ASCII spaces (U+0020). Non-ASCII whitespace such as U+3000 or NBSP stays in `text` for retained runs
+that mix it with visible text, and its columns stay in `x`/`width`, so text and geometry remain consistent. Pure
+whitespace runs that are retained (inverse, underline or emphasis fill) always have `text: ""`. Runs are emitted in
+row-major order.
+
+Main-background voting selects `baselineBackground`: inverse cells never vote. Among non-inverse cells, a cell with a
+visible non-whitespace glyph (`chars.trim() !== ""`) votes for its effective background; a blank cell votes only when
+its effective background differs from `theme.background` by less than `MIN_FILL_CONTRAST` (24) in every RGB channel
+(max-channel difference), so high-contrast blank fills can never hijack the baseline. The colour with most votes
+wins, but if `theme.background` ties for the maximum, the theme background wins; otherwise the first colour reaching
+the maximum (Map insertion order) wins, and no votes fall back to `theme.background`. Thus 12 blue fill columns plus
+8 default blanks, a 6/6 vote tie, three rows of inverse blanks plus one default row, a whole screen of red blank fill
+and a white app background with default text all keep or select the intended main background rather than an
+emphasis fill; an app-drawn `#0f0f17` background that appears in both text and near-theme blank cells still wins.
+
+Descriptors are relative to an effective baseline: the theme's foreground paired with `baselineBackground`.
+`fg`/`bg` are lowercase hex effective display colors with inverse already folded in; `bold`, `italic`, `underline`
+and `inverse: true` are boolean flags. An app-wide custom background is therefore not repeated on every text run;
+only runs whose background differs from the baseline report `bg`. A plain inverse of the real terminal theme defaults
+(effective fg = theme background, effective bg = theme foreground) reports only its flags, e.g. `{inverse:true}`,
+even when the viewport baseline differs from `snapshot.theme.background`.
+
+Filtering uses one shared classification before scoring so decorative animation cannot crowd out signals.
+`inverse` and `underline` runs are always kept first (including over whitespace, punctuation, line art or solid
+blocks). For other runs:
+
+- Line-art/braille (box drawing U+2500–U+257F, braille U+2800–U+28FF, whitespace) is dropped regardless of color.
+- Solid-block decoration (`fg === bg` with only whitespace, box drawing, block elements U+2580–U+259F or braille) is
+  dropped.
+- Block-only runs (`BLOCK_ONLY`: only block elements U+2580–U+259F and whitespace) are kept only as **explicitly
+  colored or emphasized non-solid blocks**: `fg !== bg`, `width >= MIN_BLOCK_WIDTH` (4 columns) and at least one of
+  `fg !== themeFg`, `bg !== baseline`, `bold`, `italic`. These are `block` runs. Width 4–5 is a low-priority
+  decoration/small block (30); width `>= MIN_FILL_WIDTH` (6) is a wide colored block/progress bar (85). Width < 4
+  (single-cell colored `█` noise) is dropped, and completely default-styled block art (`████████` with theme fg,
+  baseline bg and no bold/italic) is dropped even when wide. Block scores are fixed 85/30 (not "highest applicable").
+- Only pure decorative ASCII (`. - + * = # ~ _ | / \`, optionally separated by whitespace, e.g. `. + #`) is noise and
+  dropped. Other printable ASCII punctuation (`! ? $ > % : , ; @ & ( ) [ ] { } < " '`) is text.
+- `WORDLIKE` matches only letters and numbers (`/[\p{L}\p{N}]/u`); emoji-only text is not `text`. Non-ASCII
+  symbol-only runs (`!WORDLIKE && !SEMANTIC_ASCII`: `● ○ ◉ ◆ ▲ ★ ☆ ✓ ✗ ✘ ❯ →`, fullwidth `！。`, `✔ ✖ ⚠`, emoji-only
+  `🚀 ✅`, etc.) first check an explicit decorative star/firework denylist `DECORATIVE_SYMBOLS`
+  (`✦✧✩✪✫✬✭✮✯✰✶✷✸✹✺✻✼✽✾✿❀❁❂❃❇✳✴✨⭐🌟💫💥`): non-emphasized matches are dropped as noise regardless of foreground,
+  background or bold (inverse/underline are kept by the caller's higher-priority rule). All other non-decorative
+  symbol-only runs with foreground-only styling are kept as `symbol` runs with priority **35** (including single
+  glyphs `● ✓ ✗ 🚀`); a non-baseline background highlight gives 90, bold 80, italic 60; with no styling at all the
+  priority is 0 (summary ignores it; diff can still classify it). Mixed text containing letters/digits such as
+  `✅ PASS` and `ERROR` remains `text`.
+- Everything else containing letters/numbers or non-decorative ASCII punctuation is `text`, kept only when it has at
+  least one of bold, italic, foreground != theme foreground, or background != baseline.
+- Pure-whitespace runs without inverse/underline are kept only as emphasis fills and must be **non-solid**
+  (`fg !== bg`): background different from the viewport baseline, `width >= MIN_FILL_WIDTH` (6 columns) and maximum RGB
+  channel difference from the baseline at least `MIN_FILL_CONTRAST` (24, 0–255). This keeps bar/key-hint fills such as
+  10 spaces on `#0000ee`, 12 on `#005f87` or a wide `#0077ff` block, while dark padding/gradients close to the
+  baseline, narrow colored blocks and `fg === bg` solid gradient spaces are dropped. Small colored blocks/gradients
+  below the thresholds and denylisted stars are graphics: use a screenshot when their exact shape matters; exact
+  per-cell colors use `view:"cells"`.
+
+Runs with background, inverse or underline keep their full raw column span (including surrounding spaces); other
+runs trim leading/trailing ASCII space columns. `text` is the ASCII-space-trimmed text for non-blank runs, or `""`
+for pure-whitespace kept runs.
+
+Selection is a bounded priority Top-K. Scores are category-based (not "highest applicable" across unrelated kinds):
+inverse 100, underline 95, background highlight relative to the main background (`bgDiff`) 90 for text/symbols,
+emphasis fill or wide colored block (`>= MIN_FILL_WIDTH`) 85, bold 80 (including symbols), italic 60 (including
+symbols), foreground-only `text` vivid 55 or muted 45, and low-signal foreground-only `symbol` or narrow 4–5 column
+colored block 30/35 (`symbol` 35, narrow block 30). For foreground-only text, chroma is `max(r,g,b) - min(r,g,b)` of
+its effective fg colour: `chroma >= 64` is vivid (55) and lower is muted (45), so red/green status words outrank grey
+gutter/line numbers. A min-heap of capacity `MAX_STYLE_RUNS` (128) keeps the highest-scoring runs; ties keep the
+earlier row-major run. Once full, every further qualified run sets `snapshot.stylesTruncated:true`, and only a
+strictly higher score replaces the current worst run, so late highlights, blue fills, wide progress blocks, badges or
+bold titles replace earlier low-value foreground runs. At `finish`, the retained runs are admitted under
+`MAX_STYLE_TEXT_CHARS` (4096 UTF-16 code units, counted on emitted `text`) in descending priority (earlier first on
+ties): a run that does not fit is skipped with truncation recorded, without blocking later shorter runs that still
+fit. Low-signal runs (`kind === "symbol"` or `kind === "block"` with priority `<= 35`) are additionally capped at
+`MAX_LOW_SIGNAL_RUNS` (24) per frame; further low-signal runs are skipped with `stylesTruncated:true`, while
+bold/italic/background-highlighted symbols (80/60/90) and wide blocks (85) are not limited by this cap. Thus an emoji
+flood beyond the denylist can occupy at most 24 low-value summary entries and can never evict STATUS/selection
+signals. Finally the admitted runs are emitted in original row-major order. An exact fit (128 runs, 4096 characters)
+is not truncation. When `stylesTruncated:true`, the summary is lossy: use `view:"cells"` for the exact per-cell colors
+and flags, use `find` or a `wait` text condition with `style` to target specific text (CLI: raw JSON find/wait style
+condition via `--json`), or take a region screenshot (`region` + `screenshot:true`). Pixel-level glyph shapes, inline
+images and small graphics below the fill/block thresholds still require an explicit screenshot. `compact`, `full`,
+`cells` and `diff` never include `theme`, `baselineBackground`, `styles` or `stylesTruncated` in their output, even
+after tracking is enabled.
+
+### Style diffs
+
+Style diffs compare only frames that both carry a retained effective style grid. Each entry
+`{y, x, width, before, after, text?}` describes a run of target grapheme units whose effective display appearance
+(fg, bg, bold, italic, underline; inverse is folded into fg/bg so the inverse flag alone is not a change) changed.
+When target cells are available for the row, units start at target cells with `width > 0` and cover
+`[x, x+width)`: a wide character and its width-0 continuation cells are one indivisible unit and only the lead
+cell's glyph is emitted. A unit changes if any of its columns changed appearance; `before` is taken from the first
+differing base column and `after` from the target lead cell. Adjacent changed units with identical before/after
+appearance merge into one raw span (`width = end - start`, lead glyphs concatenated without continuation cells).
+Without target cells or for a missing row, comparison falls back to exact per-column, glyph-unknown units.
+
+Labels use the same ASCII-only trimming as `styled`: `asciiTrimmed = glyphs.replace(/^ +| +$/gu, "")` and
+`blankLike = /^\s*$/u.test(asciiTrimmed)`. Non-blank spans emit `text = asciiTrimmed` (so `\u3000` and NBSP around
+visible text are preserved, e.g. `"　中　"`), while blank-like spans emit no `text`. Diff `text` therefore only trims
+ASCII spaces and matches the summary's treatment of non-ASCII whitespace.
+
+Raw spans with known target glyphs pass the shared `classifyRun` readability/classification filter before they count
+as changes, region, truncation or `unchanged`; spans with unknown glyphs are kept conservatively as high priority.
+Inverse/underline in `before` or `after` is always high priority. Otherwise `before` and `after` attributes are each
+classified relative to their own frame's theme foreground and baseline: if both sides are unreadable the span is
+dropped. Line-art/braille and decorative ASCII (ignoring whitespace) are dropped; the decorative star/firework
+denylist `DECORATIVE_SYMBOLS` (`✦ ✧ ✨ ⭐ 🌟 💫 💥` etc.) is dropped on either side regardless of foreground, background
+or bold, while inverse/underline still wins. Non-decorative symbol-only foreground changes such as `●` green→red are
+readable `symbol` runs of kind low (35); symbols with a non-baseline background highlight (`bgDiff`, e.g. DevKit `❯`)
+are high, bold/italic-only symbols remain low. Mixed text (`ERROR`, `✅ PASS`) stays `text` and high. Block-only spans
+follow the summary rule: a side is a `block` only when its glyphs are block elements, `fg !== bg`, the complete block
+run is at least `MIN_BLOCK_WIDTH`, and the style is explicitly colored/emphasized (`fg !== themeFg`, `bg !== baseline`,
+bold or italic); solid `fg === bg` and completely default-styled block art are unreadable. A non-blank span is `high`
+when it is `text`, an emphasized inverse/underline span, a `block` whose complete run is `>= MIN_FILL_WIDTH`, or a
+`symbol` with `bgDiff`; a narrow colored block (4–5 columns) or a non-emphasized symbol is `low`.
+
+Block-element spans are graded by their **complete contiguous block run**, not by the changed increment width. The
+optional fourth argument `baseGlyphs?: readonly (readonly string[] | undefined)[]` supplies base-frame per-column
+glyphs (continuation `""`, unknown row `undefined`). `diffSnapshots` builds it from the base `SnapshotFrame`:
+`frame.lineCells?.get(y)` first (copied and padded with spaces to `cols`), otherwise a row whose `lines[y]` contains
+non-ASCII stays `undefined`, and pure-ASCII rows are split per character and padded with spaces. Target glyph rows come
+from `targetCells[y]` (`width === 0` → `""`, otherwise `text`). For each block side, the extent helper expands left and
+right over columns whose single glyph is a block element U+2580–U+259F and whose effective appearance in that frame's
+packed row equals the boundary column's appearance (same-style bright/dark progress segments count as full runs;
+per-cell multicolor `█` noise stays width 1); when the glyph row or `baseGlyphs` is unknown it returns `undefined` and
+the span width is used as a fallback (before-side classification then falls back to target glyphs). Same-glyph bright
+blue 8 / dark gray 12 progress updated to 8→9 reports only the changed boundary column `x=8,width:1` with before/after
+foreground colours, and the reverse reports the inverse; spaces-unfilled progress 8→9 and 9→10 report the newly filled
+column, 12→8 shrink reports the four vacated columns, and 8→0 disappearance reports the eight removed columns (their
+before side is readable only when base glyphs identify the run). Default-styled block art is silent.
+
+Pure-whitespace spans use baseline-relative emphasis fills only for non-solid backgrounds: `before.fg !== before.bg`
+and `before.bg !== baseBaseline` (or the same for `after` against `targetBaseline`) with max RGB channel difference
+`>= MIN_FILL_CONTRAST`. Solid `fg === bg` gradient spaces are ignored even when wide and high-contrast. Otherwise a
+span whose `before` or `after` is a non-solid emphasis fill is expanded within its row in that frame to count the full
+contiguous run of the same effective background (`fullWidthBefore` on the base row, `fullWidthAfter` on the target row,
+including the span). The blank span is readable only if `max(fullWidthBefore, fullWidthAfter) >= MIN_FILL_WIDTH`; it
+is then high priority. Reported `changes` still cover only the columns that actually changed: growing 8→12 columns
+reports the new `x=8..11` four columns as `before:{} → after:{bg}`, shrinking 12→8 reports those columns as
+`{bg} → {}`, a one-column shift reports one column on each side, and a whole-fill colour change reports the full
+fill. Blank fills below the full-width threshold, dark gradients, solid gradient spaces and non-emphasis background
+changes remain silent.
+
+Admission is two-tier to keep low-value noise from consuming the 128-entry budget. All readable raw spans are
+classified `high` or `low`; `high` candidates are admitted first in row-major order up to `MAX_STYLE_CHANGES` (128),
+then any remaining slots admit `low` candidates in row-major order, capped at
+`min(remaining, MAX_LOW_SIGNAL_RUNS)` = at most 24 low runs. Any readable candidate not admitted sets
+`diff.styleChangesTruncated:true`. Final `changes` are emitted in original row-major order. `diff.changedRegion` covers
+every `high` candidate (even when highs themselves overflow the budget) plus the admitted `low` candidates; low
+candidates rejected by the budget (including those beyond the 24-run low cap) do not contribute to `region`. Without
+overflow this is equivalent to emitting all readable spans as before. Per-cell multicolor `█` gradients, `. + #`
+starfields, denylisted `✦/✨/⭐` stars (even bold/bg), solid blocks, line-art and dark gradients are unreadable and
+completely silent; non-decorative symbol-only foreground changes (`●` green→red) remain readable as low, admitted up to
+24 when no highs consume the budget; wide colored progress bars are high, and narrow 4–5 column colored blocks or
+non-emphasized symbols remain as low priority that cannot displace later selection/status highlights.
+
+`before` and `after` descriptors are both relative to the base frame's theme (`base.theme`) and are always present
+(`{}` means default). When the terminal theme changed (OSC 10/11) so the two frames' themes differ in foreground or
+background, the diff adds `themeChanged: {before: {foreground, background}, after: {...}}`; this alone makes
+`unchanged:false` even when there are no readable cell changes. `after` then shows the actual new effective colors
+relative to the old theme, e.g. `{}` → `{bg:"#fdf6e3"}` for default text on a lightened background, and an inverse
+theme change is distinguishable from its `{inverse:true}` before-descriptor. When both frames carry style grids and
+their `baselineBackground` values differ (lowercase comparison), the diff adds
+`baselineChanged: {before, after}` and marks `unchanged:false` even if there are no `styleChanges` — so a whole-screen
+or app-wide self-painted background switch (`#0f0f17` → `#202020`) is always visible. `styleChanges` reports style
+changes, including style-only changes such as a moved highlight or a color-only status toggle; when text and style
+change together the same area may appear in both `changedLines` and `styleChanges`. Text-only changes with unchanged
+appearance (for example default-styled text) produce no `styleChanges`. Only the overlapping area of the two frames
+is scanned, so resize never reads out of bounds. `styleChanges` is present only when non-empty and
+`styleChangesTruncated` only when truncated. Custom engines that do not fill the in-process `snapshotStyleGrid` bypass
+with a packed grid have no style diff data: they produce no `styleChanges`, `themeChanged` or `baselineChanged`, and
+`diff` degrades to the previous text-only comparison. For `styled`, such engines pass through `theme`,
+`baselineBackground`, `styles` and `stylesTruncated` only if the engine itself returns them (legacy summary engines
+keep their old passthrough behavior); otherwise `styled` degrades to plain compact text without style fields.
 
 ## MCP resources and prompts
 

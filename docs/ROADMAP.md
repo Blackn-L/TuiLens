@@ -2,7 +2,7 @@
 
 [English](ROADMAP.md) · [简体中文](zh-CN/ROADMAP.md)
 
-Current package version **<!-- package-version -->0.7.5**.
+Current package version **<!-- package-version -->0.7.6**.
 
 ## Implemented
 
@@ -33,6 +33,16 @@ Current package version **<!-- package-version -->0.7.5**.
   GIF export (`--show-clicks`) (0.7.3).
 - Shared bounded recording parser, faster snapshot/locator/grid/pixel paths, GIF byte-budget rollback, and an
   import-boundary gate in `npm run check` (0.7.4).
+- `observe.view:"styled"` text-native style summaries and style-aware `diff.styleChanges`, `themeChanged` and
+  `baselineChanged`, with per-session opt-in tracking (0.7.6).
+- WebGL-first screenshots and visual layer with DOM fallback, seamless block/box glyphs, contextual DOM fallback,
+  Kitty WebGL compatibility and refreshed dependencies (0.7.6).
+
+## 0.7.6
+
+`observe.view:"styled"` adds a bounded, prioritized text summary of colors, emphasis, highlights and inverse selection without screenshots or a browser. `diff.styleChanges` reports readable style-only changes including selection moves, color-only status changes and progress updates, with `themeChanged` and `baselineChanged` for global changes. Style collection is opt-in per session after the first fully successful `styled` observation.
+
+Screenshots and the visual layer now prefer WebGL when available and fall back to DOM; explicit `renderer:"dom"` keeps legacy DOM. WebGL renders block and box-drawing glyphs without per-cell antialiasing seams and supports cursor-hidden captures, serialized concurrent screenshots, immediate DOM fallback on context loss, aligned OSC color handling and Kitty virtual/negative-`z` layers. Re-record DOM visual and performance baselines or run with `renderer:"dom"`; old `headless` recordings replay and export with WebGL first. Dependencies were refreshed within declared ranges and the low-severity `hono` advisory was resolved.
 
 ## 0.7.5
 

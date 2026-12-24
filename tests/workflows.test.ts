@@ -8,6 +8,9 @@ import { SessionManager } from "../src/session/manager.js";
 import { RecordingWriter } from "../src/recording/writer.js";
 import { replayRecording } from "../src/recording/replay.js";
 import { isScenarioMatrixResult } from "../src/reporting/bundle.js";
+import { createBrowserEngine } from "../src/engine/browser-engine.js";
+import { forceWebglContextLossForTests } from "../src/engine/visual-renderer.js";
+import type { TerminalEngine } from "../src/core/types.js";
 
 const fixture = fileURLToPath(new URL("./fixtures/sample-tui.js", import.meta.url));
 test("真实终端：区域截图、比较、精确定位、过期保护、输入与离线回放", { timeout: 60000 }, async () => {
@@ -79,7 +82,7 @@ test("真实终端：区域截图、比较、精确定位、过期保护、输�
     await manager.input(session.id, { type: "key", key: "Ctrl+q" });
     const final = await manager.wait(session.id, { conditions: [{ kind: "exited" }] });
     const replay = await manager.replay(session.recordingPath!);
-    assert.equal(replay.renderer, "dom");
+    assert.equal(replay.renderer, "webgl");
     assert.equal(replay.snapshot.text, final.observation.snapshot.text);
     assert.match(replay.snapshot.text, /RECORD_FINAL/);
     assert.equal(replay.snapshot.cols, 50);
@@ -128,7 +131,7 @@ test("场景执行保留失败证据，成功和失败都关闭会话", { timeou
     });
     assert.ok(!("matrix" in passed));
     assert.equal(passed.pass, true);
-    assert.equal(passed.renderer, "dom");
+    assert.equal(passed.renderer, "webgl");
     assert.deepEqual(manager.list(), []);
     const failed = await manager.scenario({
       version: 1,
@@ -140,7 +143,7 @@ test("场景执行保留失败证据，成功和失败都关闭会话", { timeou
     });
     assert.ok(!("matrix" in failed));
     assert.equal(failed.pass, false);
-    assert.equal(failed.renderer, "dom");
+    assert.equal(failed.renderer, "webgl");
     assert.ok(failed.failureScreenshot);
     assert.ok((await stat(failed.reportPath)).size > 0);
     assert.deepEqual(manager.list(), []);
@@ -357,4 +360,69 @@ test("the quick-start sample clears the old drag status when exiting", async (t)
     conditions: [{ kind: "exited" }],
   });
   assert.match(final.observation.snapshot.text, /^EXIT_OK\s*$/mu);
+});
+
+test("真实会话 WebGL 上下文丢失回退后 observe、session 信息与 compare 元数据一致报告 dom", {
+  timeout: 90_000,
+}, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-workflow-fallback-"));
+  const engines: TerminalEngine[] = [];
+  const manager = new SessionManager({
+    artifactDir: directory,
+    engineFactory: async (options) => {
+      const engine = await createBrowserEngine(options);
+      engines.push(engine);
+      return engine;
+    },
+  });
+  try {
+    const session = await manager.launch({
+      command: process.execPath,
+      args: [fixture],
+      cols: 40,
+      rows: 10,
+      recording: {},
+    });
+    assert.equal(session.renderer, "headless");
+    await manager.wait(session.id, {
+      conditions: [
+        { kind: "text", text: "READY" },
+        { kind: "text", text: "COLLAPSE" },
+      ],
+    });
+    const before = await manager.observe(session.id, { screenshot: true });
+    assert.equal(before.session.renderer, "webgl");
+    assert.equal(engines.length, 1);
+    assert.equal(engines[0]!.renderer, "webgl");
+    // 首次 observe 在截图激活视觉层前采集的 snapshot 尚无 render 元数据；激活后再观察即带实际 webgl。
+    const active = await manager.observe(session.id);
+    assert.equal(active.session.renderer, "webgl");
+    assert.equal(active.snapshot.render?.renderer, "webgl");
+
+    await forceWebglContextLossForTests(engines[0]!);
+    const deadline = performance.now() + 1500;
+    while ((engines[0]!.renderer as string) !== "dom" && performance.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.equal(engines[0]!.renderer, "dom");
+
+    const after = await manager.observe(session.id, { screenshot: true });
+    assert.equal(after.session.renderer, "dom");
+    assert.equal(after.snapshot.render?.renderer, "dom");
+    assert.equal(manager.list().find((item) => item.id === session.id)?.renderer, "dom");
+    // 回退后截图为完整 DOM 尺寸且可继续作为视觉比较基线；比较元数据同样报告实际 dom。
+    assert.ok(after.screenshot!.width > 0 && after.screenshot!.height > 0);
+    const compared = await manager.compare(session.id, { baseline: after.screenshot!.path });
+    assert.equal(compared.pass, true);
+    assert.equal(compared.renderer, "dom");
+    // 回退后输入仍能驱动真实 PTY 应用并正常退出。
+    await manager.input(session.id, { type: "text", text: "g" });
+    await manager.wait(session.id, { conditions: [{ kind: "text", text: "UPDATED" }] });
+    await manager.input(session.id, { type: "key", key: "Ctrl+q" });
+    await manager.wait(session.id, { conditions: [{ kind: "exited" }] });
+    assert.equal(manager.list().find((item) => item.id === session.id)?.renderer, "dom");
+  } finally {
+    await manager.closeAll();
+    await rm(directory, { recursive: true, force: true, maxRetries: 5 });
+  }
 });

@@ -70,6 +70,38 @@ npm run benchmark:overhead -- --frames 120 --repeats 3 --pace-ms 1 `
 - `tuilens-dom`：夹具启动前激活 DOM 渲染器。
 - `tuilens-webgl`：夹具启动前激活 WebGL；上下文不可用时回退 DOM。
 
+以上对照模式均为显式 eager 激活，行为不变。普通会话仍从 `headless` 开始；首次截图、视觉比较、paint、
+字形探针或图片协议按需激活视觉层时优先请求 WebGL，仅当 WebGL 不可用时回退 DOM；显式
+`renderer:"dom"` 保持 DOM。
+
+### 软件 GL（SwiftShader）环境下的 WebGL 默认开销
+
+WebGL 作为默认视觉层是为了用整格几何消除块字符的逐字形抗锯齿暗缝。在没有硬件 GPU 的 headless、
+容器或 CI 环境中，Chromium 通过 SwiftShader 渲染 WebGL，首次截图与稳态截图都可能明显慢于 DOM。
+本机实测（headless Edge/Chromium、ANGLE SwiftShader、160×50、无图形协议；3 次冷启动与 5–8 个稳态
+样本的中位数）：
+
+| 操作 | WebGL（默认） | DOM（显式 `renderer:"dom"`） |
+| --- | --- | --- |
+| 含浏览器启动的首次截图 | ~0.95–1.0 s | ~0.84 s |
+| 预热后的稳态截图 | ~0.18–0.25 s | ~0.12–0.15 s |
+| 小写入 + 绘制边界 | ~0.03 s | ~0.03 s |
+| 仅小写入 | ~0.016 s | ~0.016 s |
+
+评审在负载更高的机器上观测到 WebGL 单次截图最高约 0.63 s（DOM 约 0.20 s）、小写入约 0.1 s
+（DOM 约 0.01 s）；绝对值随负载和字体波动。这部分是软件 WebGL 的固有开销，不会通过按 GPU 自动
+切换后端来掩盖：默认仍优先 WebGL。若可接受块字符暗缝且更看重大吞吐或 CI 稳定性，请显式传入
+`renderer:"dom"` 换回旧渲染器与吞吐特性。
+
+Kitty 负 z 合成按脏标记逐帧合并。整屏宽度负 z 图片（160×50 终端中占 160×24 格）场景下，
+10 次带 paint 边界的写入在修复前产生 20 次 Kitty render / 20 次合成，修复后为 10 次 / 10 次；
+10 次连续快速写入从 20/20 降到 7–9 次合成（取决于同帧合并）。同一画面连续 3 次稳态截图修复前
+共 24 次合成（每次 8 次），修复后在光标已被 `DECSET ?25l` 隐藏时为 0 次；光标可见时每次截图最多
+2 次合成（隐藏与恢复光标各一次）。10 次带绘制边界的写入，合成 CPU 总耗时（`getImageData` + alpha
+处理 + `putImageData` + overlay 绘制）修复前约 44 ms、修复后约 32 ms；同一画面 3 次稳态截图的合成
+CPU 从约 61 ms 降到约 0 ms，墙钟从每次约 0.34 s 降到每次约 0.19 s。合成仍只覆盖负 z 实际绘制边界，
+且仅在存在可见负 z 放置时执行。
+
 每轮使用独立进程，交替执行顺序；最后读取一次画面检查完成标记，
 这次读取不计入主测量窗口。
 
@@ -113,11 +145,12 @@ npm run benchmark:overhead -- --frames 120 --repeats 3 --pace-ms 1 `
 
 `snapshot.render.paintMs` 记录最近一次写入到两次动画帧完成的间隔。renderer 指纹不包含该计时值，
 因此字体/网格身份不会随每次绘制变化。引擎支持时，`perf` 会等待绘制边界并输出 `paintMs`。
-默认情况下，每个正式轮次都会在执行阶段准备动作和首次计时输入前就绪视觉渲染器。将
-`launch.renderer` 设为 `headless` 可测量纯文本模式，此时省略 `paintMs`。启用图形协议的
-profile 使用已激活的视觉渲染器。报告与基线记录采样期间的实际渲染器。早期 0.6.0 的运行可能将
-headless 与 DOM 的混合样本记为 `headless`。请重新生成这类基线，或在确需跨渲染器比较时使用
-`--allow-env-mismatch`。
+默认情况下，每个正式轮次都会在执行阶段准备动作和首次计时输入前就绪视觉渲染器；该按需视觉层优先
+使用 WebGL，WebGL 不可用时回退 DOM。将 `launch.renderer` 设为 `headless` 可测量纯文本模式，此时省略
+`paintMs`。启用图形协议的 profile 使用已激活的视觉渲染器（同样优先 WebGL）。报告与基线记录采样期间
+的实际渲染器。早期 0.6.0 的运行可能将 headless 与 DOM 的混合样本记为 `headless`。默认按需渲染器仍为
+DOM 时写出的基线记录 `renderer: "dom"`，不会与新的 `webgl` 运行匹配；请重新生成这类基线，或在确需
+跨渲染器比较时使用 `--allow-env-mismatch`。
 
 可运行有界 soak：
 

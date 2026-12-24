@@ -124,6 +124,73 @@ export function resolveBrowserExecutable(explicit?: string): string | undefined 
   return candidates.find((path) => existsSync(path));
 }
 
+/**
+ * 视觉层渲染器选择策略：显式 `dom` 是强制 DOM / 复现旧 DOM 基准的逃生口；
+ * 其余请求（缺省、`headless`、`webgl`）一律优先尝试 WebGL。
+ * WebGL addon 缺失、上下文创建失败或上下文丢失时由页面运行时回退 DOM；
+ * 实际 renderer 始终以 `engine.renderer` / `snapshot.render.renderer` 为准。
+ */
+export function selectVisualRenderer(requested?: RendererKind): VisualRendererKind {
+  if (requested !== undefined && requested !== "headless" && requested !== "dom" && requested !== "webgl") {
+    throw new TuiLensError("INVALID_ARGUMENT", "renderer 必须是 headless、dom 或 webgl");
+  }
+  return requested === "dom" ? "dom" : "webgl";
+}
+
+/**
+ * 仅内部测试/诊断使用：记录引擎对象对应的浏览器页面，供 `forceWebglContextLossForTests`
+ * 在真实画布上触发 `WEBGL_lose_context`。不加入公共 index API。
+ */
+const visualPages = new WeakMap<object, Page>();
+
+/** 把外层组合引擎（createBrowserEngine 返回对象）关联到实际可视化引擎的页面。 */
+export function aliasVisualEngineForTests(alias: object, visualEngine: TerminalEngine): void {
+  const page = visualPages.get(visualEngine);
+  if (page) visualPages.set(alias, page);
+}
+
+/**
+ * 测试辅助：对真实 WebGL 画布调用 `WEBGL_lose_context.loseContext()`，模拟 GPU 上下文丢失。
+ * 取的是画布上已存在的 webgl2 上下文（不会新建），不经过任何 stub。
+ */
+export async function forceWebglContextLossForTests(engine: TerminalEngine): Promise<void> {
+  const page = visualPages.get(engine);
+  if (!page) throw new Error("forceWebglContextLossForTests 需要由真实浏览器引擎创建的引擎对象");
+  const result = await page.evaluate(() => {
+    const canvases = [...document.querySelectorAll<HTMLCanvasElement>("#terminal .xterm-screen canvas")];
+    const canvas = canvases.find((candidate) => {
+      try {
+        return candidate.getContext("webgl2") !== null;
+      } catch {
+        return false;
+      }
+    });
+    if (!canvas) return "missing-canvas";
+    const gl = canvas.getContext("webgl2");
+    const extension = gl?.getExtension("WEBGL_lose_context");
+    if (!extension) return "missing-extension";
+    extension.loseContext();
+    return "ok";
+  });
+  if (result !== "ok") throw new Error(`无法触发 WebGL 上下文丢失: ${result}`);
+}
+
+/** 测试辅助：读取页面运行时镜像的当前有效前景/背景/调色板（不经过公共 index API）。 */
+export async function runtimeThemeColorsForTests(
+  engine: TerminalEngine
+): Promise<{ foreground: string; background: string; palette: string[] }> {
+  const page = visualPages.get(engine);
+  if (!page) throw new Error("runtimeThemeColorsForTests 需要由真实浏览器引擎创建的引擎对象");
+  return page.evaluate(() => window.__tuilens.themeColors());
+}
+
+/** 测试辅助：读取页面 xterm 已完成的 onRender 次数，用于断言稳态截图不触发额外重绘。 */
+export async function runtimeRenderCountForTests(engine: TerminalEngine): Promise<number> {
+  const page = visualPages.get(engine);
+  if (!page) throw new Error("runtimeRenderCountForTests 需要由真实浏览器引擎创建的引擎对象");
+  return page.evaluate(() => window.__tuilens.renderCount());
+}
+
 function assertDimensions(cols: number, rows: number): void {
   if (!Number.isInteger(cols) || !Number.isInteger(rows) || cols < 2 || rows < 2 || cols > 500 || rows > 250) {
     throw new TuiLensError("INVALID_SIZE", "终端尺寸必须为 2–500 列、2–250 行的整数");
@@ -158,10 +225,15 @@ export function createVisualEngineFactory(executablePath?: string) {
 async function createEngine(options: BrowserEngineOptions, shared?: BrowserHost): Promise<TerminalEngine> {
   assertDimensions(options.cols, options.rows);
   const fontSize = options.fontSize ?? 16;
-  const renderer = options.renderer ?? "dom";
-  if (renderer !== "dom" && renderer !== "webgl") {
-    throw new TuiLensError("INVALID_ARGUMENT", "renderer 必须是 dom 或 webgl");
+  if (
+    options.renderer !== undefined &&
+    options.renderer !== "headless" &&
+    options.renderer !== "dom" &&
+    options.renderer !== "webgl"
+  ) {
+    throw new TuiLensError("INVALID_ARGUMENT", "renderer 必须是 headless、dom 或 webgl");
   }
+  const renderer = selectVisualRenderer(options.renderer);
   const profile = applyTerminalProfileOverrides(options.profile ?? defaultTerminalProfile(), {
     ...(options.graphics === undefined ? {} : { graphics: options.graphics }),
     ...(options.scrollback === undefined ? {} : { scrollback: options.scrollback }),
@@ -192,6 +264,10 @@ async function createEngine(options: BrowserEngineOptions, shared?: BrowserHost)
   let closed = false;
   let crashed = false;
   let actualRenderer: VisualRendererKind = "dom";
+  let currentCols = options.cols;
+  let currentRows = options.rows;
+  /** 后端切换后的 viewport/几何恢复任务；截图开始前必须等待它完成。 */
+  let rendererRecovery: Promise<void> = Promise.resolve();
   try {
     browser = await host.acquire();
     context = await browser.newContext({
@@ -208,6 +284,10 @@ async function createEngine(options: BrowserEngineOptions, shared?: BrowserHost)
     page.setDefaultTimeout(10_000);
     await page.exposeFunction("__tuilensData", (data: unknown) => {
       if (!closed && typeof data === "string") options.onData(data);
+    });
+    // 页面运行时在 WebGL 上下文丢失并回退 DOM 时立即回调；Node 侧据此更新实际后端并重设 viewport。
+    await page.exposeFunction("__tuilensRendererChange", (kind: unknown) => {
+      if (!closed && !crashed) handleRendererChange(kind);
     });
     await page.setContent(
       "<!doctype html><html><head><meta charset='utf-8'></head><body><div id='terminal'></div></body></html>"
@@ -365,13 +445,46 @@ async function createEngine(options: BrowserEngineOptions, shared?: BrowserHost)
     iip?.setGeometry({ cols: current.cols, rows: current.rows, ...rectangle });
   }
 
-  async function screenshot(region: Region | undefined, options: { cursor?: "hide" | "show" } = {}) {
+  /**
+   * 实际后端变化（目前为 WebGL 上下文丢失回退 DOM）：立即更新 Node 侧真值，并串行安排
+   * viewport/几何恢复。WebGL 的整数格宽（如 180px）与 DOM 的小数格宽（如 188px）不同，
+   * 不重设 viewport 时截图 clip 会被旧 viewport 裁切并连续报尺寸不一致。
+   */
+  function handleRendererChange(next: unknown): void {
+    if (next !== "dom" && next !== "webgl") return;
+    if (next === actualRenderer) return;
+    actualRenderer = next;
+    if (closed || crashed) return;
+    rendererRecovery = rendererRecovery
+      .catch(() => undefined)
+      .then(async () => {
+        if (closed || crashed) return;
+        try {
+          await resizeViewport({ cols: currentCols, rows: currentRows });
+        } catch {
+          /* 恢复失败由后续截图同步/几何校验暴露；这里不产生未处理的拒绝。 */
+        }
+      });
+  }
+
+  /** 截图前与页面同步实际 renderer（避免 exposeFunction 回调尚未到达 Node 的竞态），并等待恢复完成。 */
+  async function syncRenderer(): Promise<void> {
+    assertOpen();
+    const reported = await page.evaluate(() => window.__tuilens.renderer());
+    if (reported === "dom" || reported === "webgl") handleRendererChange(reported);
+    await rendererRecovery;
+  }
+
+  async function captureScreenshot(region: Region | undefined, options: { cursor?: "hide" | "show" } = {}) {
     assertOpen();
     await assertFrameReady();
     const hideCursor = options.cursor !== "show";
     try {
       for (let attempt = 0; attempt < 3; attempt += 1) {
+        await syncRenderer();
         await settle();
+        // settle 期间也可能发生上下文丢失：再次同步实际后端并等待 viewport 恢复后再量几何。
+        await syncRenderer();
         const { rectangle, current } = await waitForGeometry();
         let clip = rectangle;
         if (region) {
@@ -394,7 +507,26 @@ async function createEngine(options: BrowserEngineOptions, shared?: BrowserHost)
         }
         // 放在 settle 之后，避免重绘重新生成带光标类的节点。
         await setScreenshotCursorHidden(hideCursor);
+        const beforeCapture = await page.evaluate(() => window.__tuilens.renderer());
+        if (beforeCapture !== actualRenderer) {
+          // 光标隐藏期间后端切换：按新后端重新 settle、量几何并重新隐藏光标。
+          handleRendererChange(beforeCapture);
+          await rendererRecovery;
+          continue;
+        }
         const png = await page.screenshot({ type: "png", animations: "disabled", caret: "initial", clip });
+        const afterCapture = await page.evaluate(() => window.__tuilens.renderer());
+        if (afterCapture !== beforeCapture) {
+          // 截到一半页面后端发生变化：丢弃损坏/旧后端帧，等恢复后按新后端重截。
+          handleRendererChange(afterCapture);
+          await rendererRecovery;
+          continue;
+        }
+        if (actualRenderer !== beforeCapture) {
+          // Node 已收到回退回调（实际后端已改变），但刚截到的是旧后端帧：等恢复后重截。
+          await rendererRecovery;
+          continue;
+        }
         const width = png.readUInt32BE(16);
         const height = png.readUInt32BE(20);
         if (width === clip.width && height === clip.height) return { png, width, height };
@@ -405,10 +537,26 @@ async function createEngine(options: BrowserEngineOptions, shared?: BrowserHost)
     }
   }
 
-  /** xterm 把光标格字符画在 `.xterm-cursor` span 上；只隐藏该元素会连字符一起
-   *  隐藏，露出终端底色。截图时摘掉光标类、保留 span 自身的字符与配色，截完恢复。 */
+  // 每引擎互斥队列：公开引擎可能被 Promise.all 并发调用，hide/show/region 必须依次执行，
+  // 每张遵循自己的 cursor 选项；单次失败只拒绝该调用，不阻塞后续截图。
+  let screenshotQueue: Promise<void> = Promise.resolve();
+  function screenshot(
+    region: Region | undefined,
+    options: { cursor?: "hide" | "show" } = {}
+  ): Promise<{ png: Buffer; width: number; height: number }> {
+    const result = screenshotQueue.then(() => captureScreenshot(region, options));
+    screenshotQueue = result.then(
+      () => undefined,
+      () => undefined
+    );
+    return result;
+  }
+
+  /** 截图默认隐藏光标：DOM renderer 把光标格字符画在 `.xterm-cursor` span 上，只隐藏该元素
+   *  会连字符一起隐藏、露出终端底色，因此摘掉光标类、保留 span 自身的字符与配色，截完恢复；
+   *  WebGL renderer 把光标画在 canvas 上，交给运行时临时切换失焦光标样式并在截完恢复。 */
   async function setScreenshotCursorHidden(hidden: boolean): Promise<void> {
-    await page.evaluate((hide) => {
+    await page.evaluate(async (hide) => {
       if (hide) {
         for (const element of document.querySelectorAll<HTMLElement>(".xterm-cursor")) {
           if (element.dataset.tuilensCursorClass === undefined) {
@@ -416,16 +564,21 @@ async function createEngine(options: BrowserEngineOptions, shared?: BrowserHost)
           }
           element.classList.remove("xterm-cursor");
         }
-        return;
+      } else {
+        for (const element of document.querySelectorAll<HTMLElement>("[data-tuilens-cursor-class]")) {
+          element.className = element.dataset.tuilensCursorClass ?? "";
+          delete element.dataset.tuilensCursorClass;
+        }
       }
-      for (const element of document.querySelectorAll<HTMLElement>("[data-tuilens-cursor-class]")) {
-        element.className = element.dataset.tuilensCursorClass ?? "";
-        delete element.dataset.tuilensCursorClass;
-      }
+      await window.__tuilens.setCaptureCursorHidden(hide);
     }, hidden);
   }
 
-  return {
+  const engine: TerminalEngine = {
+    /** 动态反映实际后端：WebGL 上下文丢失回退 DOM 后立即返回 dom，而非启动时的快照。 */
+    get renderer() {
+      return actualRenderer;
+    },
     async write(data): Promise<void> {
       assertOpen();
       const normalized = iip ? iip.write(data) : data;
@@ -434,6 +587,8 @@ async function createEngine(options: BrowserEngineOptions, shared?: BrowserHost)
     async resize(cols, rows): Promise<void> {
       assertOpen();
       assertDimensions(cols, rows);
+      currentCols = cols;
+      currentRows = rows;
       await page.evaluate(({ cols: width, rows: height }) => window.__tuilens.resize(width, height), { cols, rows });
       await resizeViewport({ cols, rows });
     },
@@ -479,6 +634,10 @@ async function createEngine(options: BrowserEngineOptions, shared?: BrowserHost)
         ({ id, grid, scrollback }) => window.__tuilens.snapshot(id, grid, scrollback),
         { id: frameId, grid: includeGrid, scrollback: options?.scrollback ?? 0 }
       );
+      // 页面快照里的 renderer 是实际后端；若回退回调尚未到达 Node，这里顺手同步真值并触发恢复。
+      if (packed.render?.renderer === "dom" || packed.render?.renderer === "webgl") {
+        handleRendererChange(packed.render.renderer);
+      }
       return {
         frameId: packed.frameId,
         capturedAt: packed.capturedAt,
@@ -495,7 +654,6 @@ async function createEngine(options: BrowserEngineOptions, shared?: BrowserHost)
       };
     },
     screenshot,
-    renderer: actualRenderer,
     async close(): Promise<void> {
       if (closed) return;
       closed = true;
@@ -513,6 +671,8 @@ async function createEngine(options: BrowserEngineOptions, shared?: BrowserHost)
       }
     },
   };
+  visualPages.set(engine, page);
+  return engine;
 }
 
 /**
@@ -554,7 +714,9 @@ export class LazyVisualRenderer {
   }
 
   private async start(cols: number, rows: number): Promise<TerminalEngine> {
-    const renderer = this.options.renderer === "webgl" ? "webgl" : "dom";
+    // 缺省 / headless 会话首次需要视觉层时优先 WebGL；显式 dom 保持 DOM。
+    // WebGL 不可用时由 createEngine 内的页面运行时回退 DOM，实际值见 visual.renderer。
+    const renderer = selectVisualRenderer(this.options.renderer);
     const visual = await this.createVisual({
       ...this.options,
       cols,

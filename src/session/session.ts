@@ -7,6 +7,7 @@ import type { IDisposable } from "node-pty";
 import { TuiLensError } from "../core/errors.js";
 import { compactSnapshot } from "../core/compact.js";
 import { diffSnapshots, snapshotLineCells } from "../core/diff.js";
+import { snapshotStyleGrid } from "../core/styles.js";
 import { encodeInput, encodeScrollBatches } from "../core/input.js";
 import { splitGraphemes } from "../core/graphemes.js";
 import { MAX_INPUT_BYTES } from "../core/limits.js";
@@ -21,6 +22,7 @@ import type {
   SessionInfo,
   SnapshotDiff,
   SnapshotFrame,
+  StyleGrid,
   TerminalEngine,
   TerminalSnapshot,
   TerminalState,
@@ -187,6 +189,12 @@ export class ManagedSession {
   private readonly subscribers = new Set<SubscriberState>();
   private readonly frameHistory = new Map<number, SnapshotFrame>();
   private exitPublished = false;
+  /**
+   * 会话级样式跟踪开关：默认关闭，observe 不采集任何样式，旧路径零额外开销。
+   * 只有 view:"styled" 会开启；开启后本会话后续所有 observe（compact/full/cells/diff、wait/
+   * inputAndWait 内部观察）都采集并随帧历史保留样式表，使 diff.styleChanges 可用。
+   */
+  private styleTracking = false;
   private readonly closeController = new AbortController();
   private readonly watchers = new SessionWatch(this, this.closeController.signal, () => this.currentAtMs());
   private readonly exitController = new AbortController();
@@ -313,7 +321,35 @@ export class ManagedSession {
     return this.engine.setClipboardState(text, selection);
   }
 
-  private rememberFrame(snapshot: TerminalSnapshot, lineCells: Map<number, readonly string[]>): SnapshotFrame {
+  /** 剥离仅属于 styled 视图的样式摘要，保持旧视图输出与之前完全一致。 */
+  private withoutStyleSummary(snapshot: TerminalSnapshot): TerminalSnapshot {
+    const {
+      theme: _theme,
+      baselineBackground: _baselineBackground,
+      styles: _styles,
+      stylesTruncated: _stylesTruncated,
+      ...rest
+    } = snapshot;
+    return rest;
+  }
+
+  /** styled 视图：保留 compact 裁剪后的文本，透传引擎采集的主题、主背景基线与有界样式摘要。 */
+  private styledSnapshot(snapshot: TerminalSnapshot): TerminalSnapshot {
+    const compact = compactSnapshot(snapshot);
+    return {
+      ...compact,
+      ...(snapshot.theme === undefined ? {} : { theme: snapshot.theme }),
+      ...(snapshot.baselineBackground === undefined ? {} : { baselineBackground: snapshot.baselineBackground }),
+      ...(snapshot.styles === undefined ? {} : { styles: snapshot.styles }),
+      ...(snapshot.stylesTruncated === true ? { stylesTruncated: true as const } : {}),
+    };
+  }
+
+  private rememberFrame(
+    snapshot: TerminalSnapshot,
+    lineCells: Map<number, readonly string[]>,
+    styleGrid?: StyleGrid
+  ): SnapshotFrame {
     const lines = snapshot.lines.map((line) => line.replace(/[ \t]+$/u, ""));
     // Custom engines may already supply a grid; retain only the text columns required for Unicode diffs.
     for (const [y, row] of snapshot.cells.entries()) {
@@ -328,6 +364,7 @@ export class ManagedSession {
       rows: snapshot.rows,
       lines,
       ...(lineCells.size ? { lineCells } : {}),
+      ...(styleGrid ? { styleGrid } : {}),
       cursor: { ...snapshot.cursor },
       modes: {
         ...snapshot.modes,
@@ -609,8 +646,8 @@ export class ManagedSession {
     frame: FrameAccessOptions = {}
   ): Promise<Observation> {
     const view: ObserveView = options.view ?? "compact";
-    if (!["compact", "diff", "full", "cells"].includes(view)) {
-      throw new TuiLensError("INVALID_ARGUMENT", "observe.view 必须是 compact、diff、full 或 cells");
+    if (!["compact", "diff", "full", "cells", "styled"].includes(view)) {
+      throw new TuiLensError("INVALID_ARGUMENT", "observe.view 必须是 compact、diff、full、cells 或 styled");
     }
     if (view === "diff" && options.fromFrameId === undefined) {
       throw new TuiLensError("INVALID_ARGUMENT", "observe view=diff 需要 fromFrameId");
@@ -628,38 +665,57 @@ export class ManagedSession {
       if (signal.aborted) throw new TuiLensError("ABORTED", "操作已取消");
       this.sealBatch();
       let cancelled = false;
+      // 单次尝试的取消域：controlled 超时/取消只拒绝对调用方的等待，pending 仍可能继续执行；
+      // catch 中立即 attempt.abort()，pending 在截图/落盘等 await 之后的检查点识别并停止提交（含 styled 跟踪开关）。
+      const attempt = new AbortController();
+      const attemptSignal = AbortSignal.any([signal, attempt.signal]);
       const pending = this.enqueue(async () => {
         this.assertUsable();
-        if (cancelled || signal.aborted) throw new TuiLensError("ABORTED", "观察已取消");
+        if (cancelled || attemptSignal.aborted) throw new TuiLensError("ABORTED", "观察已取消");
         const lineCells = new Map<number, readonly string[]>();
+        // 按需开启样式跟踪：默认路径不请求 styles，引擎零样式开销；首次 styled 成功后整个会话持续跟踪。
+        // 这里只计算本次是否请求样式；提交 this.styleTracking 必须等本次观察完整成功（见返回 observation 前）。
+        const trackStyles = this.styleTracking || view === "styled";
         const frameOptions: FrameAccessOptions = {
           ...frame,
-          cells: view === "cells",
+          // 只有 cells 视图、以及已开启样式跟踪后的 diff 才采集字符格：后者用于把样式变化对齐到目标字素并附带
+          // 目标文本。从未 styled 的默认 diff 保持旧轻量路径（cells:false，仅靠 lineCells 旁路做文本 diff）。
+          cells: view === "cells" || (view === "diff" && trackStyles),
+          styles: trackStyles,
           ...(options.scrollback === undefined ? {} : { scrollback: options.scrollback }),
         };
         snapshotLineCells.set(frameOptions, lineCells);
         let snapshot: TerminalSnapshot;
+        let styleGrid: StyleGrid | undefined;
         try {
           snapshot = await this.engine.snapshot(this.frameId, frameOptions);
+          // 只有引擎实际写了旁路（内置引擎且请求了 styles）才保留样式表；旧 compact 帧没有 styleGrid。
+          styleGrid = trackStyles ? snapshotStyleGrid.get(frameOptions) : undefined;
         } finally {
           snapshotLineCells.delete(frameOptions);
+          snapshotStyleGrid.delete(frameOptions);
         }
         if (options.region) regionWithin(options.region, snapshot.cols, snapshot.rows);
         const base = view === "diff" ? this.frameHistory.get(options.fromFrameId!) : undefined;
-        const target = this.rememberFrame(snapshot, lineCells);
-        let visible = snapshot;
+        const target = this.rememberFrame(snapshot, lineCells, styleGrid);
+        let visible: TerminalSnapshot;
         let diff: SnapshotDiff | undefined;
         if (view === "compact") {
           visible = compactSnapshot(snapshot);
+        } else if (view === "styled") {
+          visible = this.styledSnapshot(snapshot);
         } else if (view === "full") {
-          visible = { ...snapshot, cells: [] };
-        } else if (view === "diff") {
+          visible = { ...this.withoutStyleSummary(snapshot), cells: [] };
+        } else if (view === "cells") {
+          visible = this.withoutStyleSummary(snapshot);
+        } else {
+          // diff
           if (base) {
             diff = {
-              ...diffSnapshots(base, target),
+              ...diffSnapshots(base, target, snapshot.cells),
               omittedSnapshotText: true,
             };
-            visible = { ...snapshot, text: "", lines: [], cells: [] };
+            visible = { ...this.withoutStyleSummary(snapshot), text: "", lines: [], cells: [] };
           } else {
             diff = {
               baseFrameId: options.fromFrameId!,
@@ -677,10 +733,10 @@ export class ManagedSession {
           screenshot: null,
           ...(diff ? { diff } : {}),
         };
-        if (cancelled || signal.aborted) throw new TuiLensError("ABORTED", "观察已取消");
+        if (cancelled || attemptSignal.aborted) throw new TuiLensError("ABORTED", "观察已取消");
         if (options.screenshot === true) {
           const capture = await this.engine.screenshot(options.region, { cursor: options.cursor ?? "hide" });
-          if (cancelled || signal.aborted) throw new TuiLensError("ABORTED", "观察已取消");
+          if (cancelled || attemptSignal.aborted) throw new TuiLensError("ABORTED", "观察已取消");
           const prefix = join(this.artifactDir, `${this.details.id}-${this.frameId}-${++this.observationId}`);
           await mkdir(this.artifactDir, { recursive: true, mode: 0o700 });
           const path = `${prefix}.png`;
@@ -697,15 +753,21 @@ export class ManagedSession {
           observation.session = this.info();
           await writeFile(`${prefix}.json`, JSON.stringify(observation, null, 2), { mode: 0o600 });
         }
+        // 只有完整成功的 styled 观察（snapshot、region 校验、截图/落盘与取消检查全部通过）才提交跟踪开关；
+        // 抛错、取消、超时、FRAME_PENDING 重试都不会提前开启后续观察的样式采集成本。
+        if (cancelled || attemptSignal.aborted) throw new TuiLensError("ABORTED", "观察已取消");
+        if (view === "styled") this.styleTracking = true;
         return observation;
       });
       try {
         return await controlled(pending, {
-          signal,
+          signal: attemptSignal,
           timeoutMs: Math.max(1, deadline - performance.now()),
         });
       } catch (error) {
         cancelled = true;
+        // 调用方超时/取消或本次尝试失败：立即中止本次尝试，pending 后续检查点不再提交任何状态。
+        attempt.abort();
         if (this.closing) throw new TuiLensError("SESSION_CLOSED", "会话已关闭");
         if (!(error instanceof TuiLensError) || error.code !== "FRAME_PENDING") throw error;
         if (frame.allowPendingFrame !== true) lastError = error;

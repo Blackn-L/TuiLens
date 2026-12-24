@@ -75,6 +75,77 @@ export interface TerminalState {
   cursor: CursorState;
 }
 
+/** 终端当前默认前景色/背景色；OSC 10/11 修改后反映修改值。 */
+export interface StyleTheme {
+  foreground: string;
+  background: string;
+}
+
+/** 只含偏离主题默认值的字段；颜色为实际显示色（反显已折算）。 */
+export interface StyleDescriptor {
+  fg?: string;
+  bg?: string;
+  bold?: true;
+  italic?: true;
+  underline?: true;
+  inverse?: true;
+}
+
+/** 一段同有效样式的可读文本；width 为显示列数（宽字符占 2 列）。 */
+export interface StyleRun extends StyleDescriptor {
+  y: number;
+  x: number;
+  width: number;
+  text: string;
+}
+
+/** 单格的有效显示样式；fg/bg 已折算反显，inverse 保留语义。 */
+export interface CellVisualStyle {
+  fg: string;
+  bg: string;
+  bold: boolean;
+  italic: boolean;
+  underline: boolean;
+  inverse: boolean;
+}
+
+/**
+ * 用于样式摘要与样式 diff 的每格有效样式表。外观按数字打包存于固定宽度的 Float64Array，
+ * 没有每格字符串或调色板对象；行优先、长度 cols*rows。
+ */
+export interface StyleGrid {
+  cols: number;
+  rows: number;
+  /**
+   * 每格打包的有效显示外观，行优先长度 cols*rows：`((fg24 * 0x1000000 + bg24) * 16 + flags)`。
+   * fg24/bg24 为反显折算后的 0xRRGGBB 整数；flags：bold=1、italic=2、underline=4、inverse=8。
+   * 最坏值 2^52-1，Number 精确。用 packVisualStyle/unpackVisualStyle 转换。
+   */
+  packed: Float64Array;
+  /** 终端当前默认前景/背景色（含 OSC 10/11 修改），不是 app 自绘的主背景。 */
+  theme: StyleTheme;
+  /**
+   * 视口有效主背景基线（小写 hex）：只对非反显格投票——有可见非空白字形的格计其有效 bg，
+   * 空白格仅在有效 bg 距 theme.background 的通道差 < MIN_FILL_CONTRAST 时计入；平票优先主题背景。
+   * 摘要描述符以此为背景参照。
+   */
+  baselineBackground: string;
+}
+
+/**
+ * 一段有效显示外观发生变化的字符列（按目标字素的 lead/续格对齐）。
+ * before/after 都相对基线帧的终端主题；主题变化时 after 给出相对旧主题的实际新有效色。
+ * 文字与样式同时变化时可能同时出现在 changedLines 与 styleChanges。
+ */
+export interface StyleChange {
+  y: number;
+  x: number;
+  width: number;
+  text?: string;
+  before: StyleDescriptor;
+  after: StyleDescriptor;
+}
+
 export interface TerminalSnapshot {
   frameId: number;
   capturedAt: string;
@@ -85,6 +156,16 @@ export interface TerminalSnapshot {
   cells: TerminalCell[][];
   cursor: CursorState;
   modes: TerminalModes;
+  /** 仅当引擎采集了有效样式时出现：当前默认前景色/背景色。 */
+  theme?: StyleTheme;
+  /**
+   * 仅当引擎采集了有效样式时出现：视口主背景基线（小写 hex）。摘要的 bg 描述符相对它而不是相对主题背景；
+   * 仅 `observe.view:"styled"` 对外返回，compact/full/cells/diff 均剥离。
+   */
+  baselineBackground?: string;
+  /** 有界的可读样式摘要；仅 `observe.view:"styled"` 对外返回。 */
+  styles?: StyleRun[];
+  stylesTruncated?: boolean;
   /**
    * 视口上方、仍保留在终端回滚区中的行（从旧到新）。
    * 仅在请求了 `scrollback` 时出现；不含字符格。
@@ -295,8 +376,9 @@ export interface LaunchOptions {
   rows?: number;
   colorMode?: "truecolor" | "ansi256" | "none";
   /**
-   * 绘制后端；缺省 headless。显式 dom/webgl 会立即激活
-   * VisualRenderer；WebGL 不可用时回退 dom。
+   * 绘制后端；缺省 headless。显式 dom 强制 DOM 并立即激活 VisualRenderer；
+   * 显式 webgl 立即尝试 WebGL，不可用时回退 dom。缺省/headless 的按需视觉层
+   * 同样优先 WebGL 并自动回退 dom；实际值以 TerminalEngine.renderer 为准。
    */
   renderer?: RendererKind;
   /** 正交的图片协议覆盖。 */
@@ -343,7 +425,7 @@ export interface Observation {
   };
 }
 
-export type ObserveView = "compact" | "diff" | "full" | "cells";
+export type ObserveView = "compact" | "diff" | "full" | "cells" | "styled";
 
 export interface SnapshotFrame {
   frameId: number;
@@ -352,6 +434,8 @@ export interface SnapshotFrame {
   lines: string[];
   /** Exact column layout for non-ASCII rows when supplied by the engine. */
   lineCells?: ReadonlyMap<number, readonly string[]>;
+  /** 引擎采集的有效显示样式表；仅保留在进程内帧历史，不进入输出。 */
+  styleGrid?: StyleGrid;
   cursor: CursorState;
   modes: TerminalModes;
 }
@@ -371,6 +455,21 @@ export interface SnapshotDiff {
   modesChanged?: boolean;
   changedLines: SnapshotLineChange[];
   changedRegion?: Region;
+  /** 仅当基线与目标都带样式表且终端主题变化时出现；即使没有任何可读单元格变化也使 unchanged=false。 */
+  themeChanged?: { before: StyleTheme; after: StyleTheme };
+  /**
+   * 仅当基线与目标都带样式表且视口主背景基线（小写比较）不同时出现。
+   * 整屏/app 统一自绘底色的切换即使没有 styleChanges 也会报告，并使 unchanged=false。
+   */
+  baselineChanged?: { before: string; after: string };
+  /**
+   * 可读样式变化段：含选中高亮移动等仅样式变化，文字同时变化时也可能与 changedLines 重叠。
+   * 过滤装饰动画并按目标字素对齐后，先按 row-major 准入 high（反显/下划线、文本、强调填充、宽彩色块、
+   * 带背景高亮的符号），再用剩余名额准入 low（4–5 列彩色块、非强调符号）；最终按 row-major 输出，最多 128 段。
+   */
+  styleChanges?: StyleChange[];
+  /** 有可读变化段（high 或 low）因 128 段预算未被接纳时为 true。 */
+  styleChangesTruncated?: true;
   fallbackFull?: boolean;
   omittedSnapshotText?: boolean;
 }
@@ -432,6 +531,13 @@ export interface FrameAccessOptions {
    */
   cells?: boolean;
   /**
+   * 为 true 时引擎采集视口每个字符格的有效显示样式（含反显折算），写成打包 Float64Array
+   * 存入进程内旁路 `snapshotStyleGrid` 并在快照返回 `theme`/`styles` 摘要。
+   * 默认 false：不遍历样式、不分配样式表、不产生额外字段。只有 `view:"styled"` 开启的会话级
+   * 样式跟踪才会让后续 observe 传入 true。
+   */
+  styles?: boolean;
+  /**
    * 同时返回视口上方的回滚行（1–5000 行，从旧到新）。
    * 只包含文本，不包含字符格；用于断言已经滚出屏幕的历史内容。
    */
@@ -463,7 +569,10 @@ export interface BrowserEngineOptions {
   /** 显式字体文件；会被嵌入页面并优先于 fontFamily。 */
   fontFile?: string;
   fontSize?: number;
-  /** 请求的绘制后端；缺省 headless，dom/webgl 表示启动时即激活可视化层。 */
+  /**
+   * 请求的绘制后端；缺省 headless，显式 dom/webgl 表示启动时即激活可视化层
+   * （dom 强制 DOM；webgl 不可用回退 dom）。按需视觉层优先 WebGL。
+   */
   renderer?: RendererKind;
   graphics?: TerminalGraphicsCapabilities;
   profile?: ResolvedTerminalProfile;
