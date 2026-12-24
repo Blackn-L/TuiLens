@@ -66,7 +66,7 @@ test("invalid report flags never launch a process or print a preliminary success
     });
   t.after(async () => {
     run("shutdown");
-    await rm(home, { recursive: true, force: true, maxRetries: 4 });
+    await rm(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
   });
   for (const flag of ["--html", "--junit"]) {
     const result = run("launch", flag, join(home, "out"), "--", process.execPath, "-e", "console.log(1)");
@@ -89,7 +89,7 @@ test("--frame must preserve the JSON guard region", async (t) => {
     );
   t.after(async () => {
     run("shutdown");
-    await rm(home, { recursive: true, force: true, maxRetries: 4 });
+    await rm(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
   });
   const { id } = run(
     "launch",
@@ -122,7 +122,7 @@ test("report write failures produce one final JSON error", async (t) => {
     });
   t.after(async () => {
     run("shutdown");
-    await rm(home, { recursive: true, force: true, maxRetries: 4 });
+    await rm(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
   });
   const spec = {
     version: 1,
@@ -163,7 +163,7 @@ test("launch --json validates the virtual clipboard policy and rejects conflicts
     );
   t.after(async () => {
     run("shutdown");
-    await rm(home, { recursive: true, force: true, maxRetries: 4 });
+    await rm(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
   });
   const spec = {
     command: process.execPath,
