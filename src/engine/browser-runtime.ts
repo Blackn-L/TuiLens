@@ -48,6 +48,7 @@ export interface BrowserRuntime {
   paint(): Promise<{ paintMs: number }>;
   size(): { width: number; height: number };
   renderer(): VisualRendererKind;
+  renderMetadata(): Omit<RenderMetadata, "fingerprint">;
   /** 截图期间临时隐藏/恢复光标；WebGL 把光标画在 canvas 上，不能靠 DOM 类名隐藏。 */
   setCaptureCursorHidden(hidden: boolean): Promise<void>;
   /** 运行时镜像的当前有效主题色（随 OSC 4/10/11/104/110/111 更新）；用于合成与诊断。 */
@@ -914,6 +915,26 @@ export async function initializeBrowserRuntime(options: RuntimeOptions): Promise
     // DOM renderer 的光标由 .xterm-cursor 类标记：Node 侧摘除/恢复类名后不能再 refresh，
     // 否则 xterm 会重新生成带光标类的节点；此处不做 settle。
   };
+  const screenRect = () => {
+    const element = container.querySelector<HTMLElement>(".xterm-screen");
+    if (!element) throw new Error("Terminal screen is missing");
+    return element.getBoundingClientRect();
+  };
+  const renderMetadata = (): Omit<RenderMetadata, "fingerprint"> => {
+    const rectangle = screenRect();
+    return {
+      renderer: rendererKind,
+      fontFamily: options.fontFamily,
+      ...(options.fontHash ? { fontHash: options.fontHash } : {}),
+      fontSize: options.fontSize,
+      cols: terminal.cols,
+      rows: terminal.rows,
+      cellWidth: Math.round((rectangle.width / terminal.cols) * 100) / 100,
+      cellHeight: Math.round((rectangle.height / terminal.rows) * 100) / 100,
+      deviceScaleFactor: window.devicePixelRatio,
+      ...(lastPaintMs === undefined ? {} : { paintMs: Math.round(lastPaintMs * 100) / 100 }),
+    };
+  };
   host.__tuilens = {
     write: async (data) => {
       const serial = ++paintSerial;
@@ -953,12 +974,11 @@ export async function initializeBrowserRuntime(options: RuntimeOptions): Promise
     glyphMetrics,
     paint: async () => ({ paintMs: await (lastPaint ?? Promise.resolve(lastPaintMs ?? 0)) }),
     size: () => {
-      const element = container.querySelector<HTMLElement>(".xterm-screen");
-      if (!element) throw new Error("Terminal screen is missing");
-      const rectangle = element.getBoundingClientRect();
+      const rectangle = screenRect();
       return { width: Math.ceil(rectangle.width), height: Math.ceil(rectangle.height) };
     },
     renderer: () => rendererKind,
+    renderMetadata,
     setCaptureCursorHidden,
     themeColors: () => ({ foreground, background, palette: [...palette] }),
     renderCount: () => renderCount,
@@ -1061,23 +1081,8 @@ export async function initializeBrowserRuntime(options: RuntimeOptions): Promise
         lines,
         cursor: cursorState(),
         modes: state().modes,
+        render: renderMetadata(),
       };
-      const screen = container.querySelector<HTMLElement>(".xterm-screen");
-      const rectangle = screen?.getBoundingClientRect();
-      if (rectangle) {
-        snapshot.render = {
-          renderer: rendererKind,
-          fontFamily: options.fontFamily,
-          ...(options.fontHash ? { fontHash: options.fontHash } : {}),
-          fontSize: options.fontSize,
-          cols: terminal.cols,
-          rows: terminal.rows,
-          cellWidth: Math.round((rectangle.width / terminal.cols) * 100) / 100,
-          cellHeight: Math.round((rectangle.height / terminal.rows) * 100) / 100,
-          deviceScaleFactor: window.devicePixelRatio,
-          ...(lastPaintMs === undefined ? {} : { paintMs: Math.round(lastPaintMs * 100) / 100 }),
-        };
-      }
       if (includeGrid) snapshot.grid = { text: textRows.join("\n"), style: styleRows.join("\n") };
       if (scrollback) {
         snapshot.scrollback = scrollback;

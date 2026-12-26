@@ -90,6 +90,21 @@ async function createEngine(
   const eager = options.renderer === "dom" || options.renderer === "webgl" || graphicsEnabled({ ...options, profile });
   let closed = false;
 
+  // 公开引擎允许并发调用。历史回放、切换到双写和截图必须与写入/缩放按提交顺序执行，
+  // 否则挂载期间的输出可能既被回放又被转发，或两边都遗漏。
+  let tail = Promise.resolve();
+  function enqueue<T>(operation: () => Promise<T>): Promise<T> {
+    const result = tail.then(() => {
+      if (closed) throw new TuiLensError("ENGINE_CLOSED", "终端引擎已关闭");
+      return operation();
+    });
+    tail = result.then(
+      () => {},
+      () => {}
+    );
+    return result;
+  }
+
   const currentRenderer = (): RendererKind => visual.renderer ?? "headless";
 
   const engine: TerminalEngine = {
@@ -99,32 +114,31 @@ async function createEngine(
     get visualSyncDegraded() {
       return visual.visualSyncDegraded;
     },
-    async write(data): Promise<void> {
-      if (closed) throw new TuiLensError("ENGINE_CLOSED", "终端引擎已关闭");
-      await core.write(data);
-      const active = visual.active;
-      if (active) await active.write(data);
-    },
-    async resize(cols, rows): Promise<void> {
-      if (closed) throw new TuiLensError("ENGINE_CLOSED", "终端引擎已关闭");
-      await core.resize(cols, rows);
-      currentCols = cols;
-      currentRows = rows;
-      const active = visual.active;
-      if (active) await active.resize(cols, rows);
-    },
+    write: (data) =>
+      enqueue(async () => {
+        await core.write(data);
+        await visual.active?.write(data);
+      }),
+    resize: (cols, rows) =>
+      enqueue(async () => {
+        await core.resize(cols, rows);
+        currentCols = cols;
+        currentRows = rows;
+        await visual.active?.resize(cols, rows);
+      }),
     state: async () => core.state(),
     hasText: async (text) => core.hasText(text),
     probeText: async (text, region, style) => core.probeText(text, region, style),
-    async glyphMetrics(texts) {
-      const active = await activateVisual();
-      if (!active.glyphMetrics) return [];
-      return active.glyphMetrics(texts);
-    },
-    async paint() {
-      const active = await activateVisual();
-      return active.paint ? active.paint() : { paintMs: 0 };
-    },
+    glyphMetrics: (texts) =>
+      enqueue(async () => {
+        const active = await activateVisual();
+        return active.glyphMetrics ? active.glyphMetrics(texts) : [];
+      }),
+    paint: () =>
+      enqueue(async () => {
+        const active = await activateVisual();
+        return active.paint ? active.paint() : { paintMs: 0 };
+      }),
     async snapshot(frameId, frame = {}): Promise<TerminalSnapshot> {
       if (frame.allowPendingFrame !== true && core.state().modes.synchronizedOutput) {
         throw new TuiLensError("FRAME_PENDING", "应用的同步输出帧尚未结束");
@@ -142,10 +156,11 @@ async function createEngine(
       }
       return snapshot;
     },
-    async screenshot(region, screenshotOptions) {
-      const active = await activateVisual();
-      return active.screenshot(region, screenshotOptions);
-    },
+    screenshot: (region, screenshotOptions) =>
+      enqueue(async () => {
+        const active = await activateVisual();
+        return active.screenshot(region, screenshotOptions);
+      }),
     clipboardState: (selection) => Promise.resolve(core.clipboardState(selection)),
     setClipboardState: (text, selection) => Promise.resolve(core.setClipboardState(text, selection)),
     async close(): Promise<void> {
