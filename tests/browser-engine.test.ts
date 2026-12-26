@@ -543,6 +543,64 @@ test("默认 headless；显式 DOM 与 WebGL 才会启动浏览器", { timeout: 
   }
 });
 
+test("WebGL 半块和象限块的边界在字形图集重建前后均为纯色", { timeout: 60_000 }, async () => {
+  const engine = await createBrowserEngine({
+    cols: 3,
+    rows: 2,
+    renderer: "webgl",
+    // 16px Menlo 在 macOS 上可复现 9×19 的奇数格宽高，断言按实际字体度量计算。
+    fontFamily: "Menlo, 'DejaVu Sans Mono', Consolas, monospace",
+    onData() {},
+  });
+  try {
+    const background = 0x1c1c2a;
+    const colors = [0x0077ff, 0x4a88ff, 0x32bee1];
+    const blocks =
+      "\x1b[?25l\x1b[48;2;28;28;42m\x1b[38;2;0;119;255m▄\x1b[38;2;74;136;255m▄\x1b[38;2;50;190;225m▄\r\n▛▛▛";
+    // OSC 4 令 xterm 更换字形图集，已写入的真彩色块应保持原色。
+    for (const data of [blocks, "\x1b]4;1;#abcdef\x07"]) {
+      await engine.write(data);
+      const png = PNG.sync.read((await engine.screenshot()).png);
+      assert.equal(engine.renderer, "webgl");
+      const cellWidth = png.width / 3;
+      const cellHeight = png.height / 2;
+      for (let y = 0; y < png.height; y++) {
+        const upper = y % cellHeight < Math.round(cellHeight / 2);
+        for (let x = 0; x < png.width; x++) {
+          const pixel = png.data.readUIntBE((y * png.width + x) * 4, 3);
+          if (y < cellHeight) {
+            const color = colors[Math.floor(x / cellWidth)];
+            assert.equal(pixel, upper ? background : color, `▄ @ ${x},${y}`);
+          } else {
+            const left = x % cellWidth < Math.round(cellWidth / 2);
+            assert.equal(pixel, upper || left ? 0x32bee1 : background, `▛ @ ${x},${y}`);
+          }
+        }
+      }
+    }
+  } finally {
+    await engine.close();
+  }
+});
+
+test("WebGL 窄格内的 ▉ 和 ▕ 各自可见且互补", { timeout: 30_000 }, async () => {
+  const engine = await createBrowserEngine({ cols: 2, rows: 2, fontSize: 8, onData() {} });
+  try {
+    await engine.write("\x1b[?25l\x1b[48;2;28;28;42m\x1b[38;2;0;119;255m▉▕");
+    const png = PNG.sync.read((await engine.screenshot()).png);
+    assert.equal(engine.renderer, "webgl");
+    const cellWidth = png.width / 2;
+    const boundary = Math.min(cellWidth - 1, Math.round((cellWidth * 7) / 8));
+    for (let x = 0; x < cellWidth; x++) {
+      const last = x >= boundary;
+      assert.equal(png.data.readUIntBE(x * 4, 3), last ? 0x1c1c2a : 0x0077ff, `▉ @ ${x}`);
+      assert.equal(png.data.readUIntBE((cellWidth + x) * 4, 3), last ? 0x0077ff : 0x1c1c2a, `▕ @ ${x}`);
+    }
+  } finally {
+    await engine.close();
+  }
+});
+
 test("WebGL 全屏逐格交替背景在首次截图和扩容后均保留每格颜色", { timeout: 60_000 }, async () => {
   const engine = await createBrowserEngine({ cols: 16, rows: 16, onData() {} });
   try {
