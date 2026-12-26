@@ -143,6 +143,9 @@ test("withTerminal 成功时释放会话，失败时自动产出单文件 HTML �
     assert.match(html, /boom from test body/u);
     // 单文件报告内联了失败时刻截图。
     assert.match(html, /data:image\/png;base64,/u);
+    const manifest = html.match(/id="evidence-manifest">(.+?)<\/script>/u);
+    assert.ok(manifest?.[1]);
+    assert.match(JSON.parse(manifest[1]).environment.renderer, /^(webgl|dom)$/u);
   } finally {
     await rm(directory, { recursive: true, force: true, maxRetries: 5 });
   }

@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import test from "node:test";
 import { PNG } from "pngjs";
+import { createBrowserEngine } from "../src/engine/browser-engine.js";
 import { replayRecording } from "../src/recording/replay.js";
 import { RecordingWriter } from "../src/recording/writer.js";
 import { exportRecordingFrames, exportRecordingToCast, exportRecordingToGif } from "../src/recording/export.js";
@@ -538,6 +539,28 @@ test("untilMs/untilEvent/screenshot 非法值在创建引擎前拒绝", async ()
   }
 });
 
+test("完整回放截图保留超出懒加载历史窗口的早期输出", { timeout: 30_000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-replay-history-"));
+  try {
+    const path = await recording(directory, [
+      { type: "output", data: "\x1b[48;2;255;0;0m \x1b[0m", atMs: 0 },
+      { type: "output", data: "\x1b[2;1HSECOND ROW", atMs: 10 },
+      { type: "end", truncated: false, atMs: 20 },
+    ]);
+    const result = await replayRecording(path, {
+      artifactDir: directory,
+      engineFactory: (options) => createBrowserEngine({ ...options, maxVisualReplayBytes: 24 }),
+    });
+    assert.equal(result.truncated, false);
+    assert.equal(result.snapshot.cells[0]![0]!.bg, "#ff0000");
+    const png = PNG.sync.read(await readFile(result.screenshot!.path));
+    assert.equal(png.data.readUIntBE(0, 3), 0xff0000);
+    assert.equal(result.snapshot.render?.renderer, result.renderer);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("--no-screenshot 不调用浏览器引擎工厂、不产出 PNG，只写含定位元数据的 JSON", async () => {
   const directory = await mkdtemp(join(tmpdir(), "tuilens-replay-no-screenshot-"));
   let browserFactories = 0;
@@ -741,6 +764,53 @@ test(".cast 导出使用共享 16 色 theme，默认脱敏 text/paste，显式�
     const noInput = await exportRecordingToCast(source, noInputPath, { includeInputMarkers: false });
     assert.equal(noInput.markers, 1);
     assert.doesNotMatch(await readFile(noInputPath, "utf8"), /secret-token|\(12 chars\)/u);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test(".cast 分块和输入预览在截断边界保留完整的 Unicode 码点", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-cast-unicode-"));
+  try {
+    const data = "a".repeat(1024 * 1024 - 1) + "😀!";
+    const prefix = "b".repeat(78);
+    const source = await recording(directory, [
+      { type: "output", data, atMs: 0 },
+      { type: "input", action: { type: "text", text: prefix + "😀!" }, atMs: 10 },
+      { type: "end", truncated: false, atMs: 20 },
+    ]);
+    const path = join(directory, "session.cast");
+    await exportRecordingToCast(source, path, { includeInputText: true });
+    const events = (await readFile(path, "utf8"))
+      .trim()
+      .split("\n")
+      .slice(1)
+      .map((line) => JSON.parse(line));
+    assert.equal(events[1][2], "😀!");
+    assert.equal(events[0][2] + events[1][2], data);
+    assert.equal(events[2][2], `text "${prefix}…"`);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("PNG 和 GIF 导出窗口可从最后一次输出与 end 之间开始", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-export-tail-"));
+  try {
+    const source = await recording(directory, [
+      { type: "output", data: "READY", atMs: 0 },
+      { type: "end", truncated: false, atMs: 400 },
+    ]);
+    const options = { fromMs: 200, everyMs: 100, engineFactory: stubExportEngineFactory() };
+    const frames = await exportRecordingFrames(source, join(directory, "frames"), options);
+    assert.equal(frames.endMs, 400);
+    assert.deepEqual(
+      frames.frames.map((frame) => frame.atMs),
+      [200, 300, 400]
+    );
+    const gif = await exportRecordingToGif(source, join(directory, "tail.gif"), options);
+    assert.equal(gif.endMs, 400);
+    assert.equal(gif.frames, 1);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

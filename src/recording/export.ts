@@ -10,6 +10,7 @@ import { DEFAULT_TERMINAL_THEME } from "../engine/theme.js";
 import { createBrowserEngine, selectVisualRenderer } from "../engine/browser-engine.js";
 import { readBoundedFile } from "../core/bounded-file.js";
 import { TuiLensError } from "../core/errors.js";
+import { sliceUtf16 } from "../core/graphemes.js";
 import type { BrowserEngineOptions, EngineFactory, InputAction, TerminalEngine } from "../core/types.js";
 import { parseRecordingJsonl, type ParsedRecordingEvent, type ParsedRecordingHeader } from "./parser.js";
 
@@ -146,11 +147,7 @@ function actualExportRenderer(engine: TerminalEngine): "dom" | "webgl" | undefin
 
 type ParsedEvent = ParsedRecordingEvent;
 
-function parseRecordingFile(text: string): {
-  header: ParsedRecordingHeader;
-  events: ParsedEvent[];
-  truncated: boolean;
-} {
+function parseRecordingFile(text: string) {
   // 崩溃或强杀可能让录制停在缺少 end 的位置；导出仍需尽量产出可用证据，并标记 sourceTruncated。
   // end 之后若还有记录仍按损坏输入拒绝（与 replay/report 一致）；只有头部、既无事件又无 end 的
   // 文件无法产出任何证据，保持与旧行为一致按不完整录制拒绝。
@@ -158,7 +155,7 @@ function parseRecordingFile(text: string): {
   if (!parsed.complete && parsed.events.length === 0) {
     throw new TuiLensError("INCOMPLETE_RECORDING", "录制未包含结尾");
   }
-  return { header: parsed.header, events: parsed.events, truncated: parsed.truncated };
+  return parsed;
 }
 type MarkerEvent = Extract<ParsedEvent, { type: "marker" }>;
 
@@ -209,7 +206,8 @@ function assertMarkerQuery(value: string | undefined, field: "fromMarker" | "toM
  */
 export function resolveExportWindow(
   events: ParsedEvent[],
-  options: ExportRangeOptions = {}
+  options: ExportRangeOptions = {},
+  durationMs = events.at(-1)?.atMs ?? 0
 ): { startMs: number; endMs: number } {
   assertRangeMs(options.fromMs, "fromMs");
   assertRangeMs(options.toMs, "toMs");
@@ -248,10 +246,9 @@ export function resolveExportWindow(
     );
   };
   const startMs = options.fromMarker !== undefined ? resolveMarker(options.fromMarker) : (options.fromMs ?? 0);
+  // 解析器默认不把 end 放入事件数组，最后一次输出之后仍可能有一段静止画面。
   const endMs =
-    options.toMarker !== undefined
-      ? resolveMarker(options.toMarker, startMs)
-      : (options.toMs ?? events.at(-1)?.atMs ?? 0);
+    options.toMarker !== undefined ? resolveMarker(options.toMarker, startMs) : (options.toMs ?? durationMs);
   if (startMs > endMs) {
     throw new TuiLensError(
       "INVALID_ARGUMENT",
@@ -290,7 +287,7 @@ export function previewText(text: string, max = 80): string {
     .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/gu, "")
     .replace(/[\x00-\x08\x0b-\x1f\x7f]/gu, "");
   const single = stripped.replace(/[\r\n\t]+/gu, " ").trim();
-  return single.length <= max ? single : `${single.slice(0, max - 1)}…`;
+  return single.length <= max ? single : `${sliceUtf16(single, 0, max - 1)}…`;
 }
 
 function inputMarkerLabel(value: InputAction, includeInputText: boolean): string {
@@ -360,9 +357,9 @@ export async function exportRecordingToCast(
       // 单条 output 事件过大时按 1 MiB 分块，避免外部播放器一次性分配过大的字符串。
       let offset = 0;
       do {
-        const chunk = event.data.slice(offset, offset + MAX_CAST_DATA_CHARS);
+        const chunk = sliceUtf16(event.data, offset, offset + MAX_CAST_DATA_CHARS);
         lines.push(JSON.stringify([Number((event.atMs / 1000).toFixed(6)), "o", chunk]));
-        offset += MAX_CAST_DATA_CHARS;
+        offset += chunk.length;
       } while (offset < event.data.length);
     } else if (event.type === "resize") {
       lines.push(JSON.stringify([Number((event.atMs / 1000).toFixed(6)), "r", `${event.cols}x${event.rows}`]));
@@ -394,7 +391,7 @@ export async function exportRecordingFrames(
   checkExport(options.signal);
   await assertDistinctFiles(source, target);
   const text = (await readBoundedFile(source, 64 * 1024 * 1024)).toString("utf8");
-  const { header, events, truncated } = parseRecordingFile(text);
+  const { header, events, truncated, durationMs } = parseRecordingFile(text);
   const maxFrames = options.maxFrames ?? MAX_EXPORT_FRAMES;
   if (!Number.isInteger(maxFrames) || maxFrames < 1 || maxFrames > MAX_EXPORT_FRAMES) {
     throw new TuiLensError("INVALID_ARGUMENT", `maxFrames 须为 1–${MAX_EXPORT_FRAMES} 的整数`);
@@ -406,7 +403,7 @@ export async function exportRecordingFrames(
   if (!everyMs && !options.atMarkers) {
     throw new TuiLensError("INVALID_ARGUMENT", "frames 导出需要 everyMs 或 atMarkers");
   }
-  const { startMs, endMs } = resolveExportWindow(events, options);
+  const { startMs, endMs } = resolveExportWindow(events, options, durationMs);
   const markerTimes = markerEvents(events)
     .filter((event) => event.atMs >= startMs && event.atMs <= endMs)
     .map((event) => ({ atMs: event.atMs, name: event.label ?? event.name }));
@@ -787,8 +784,8 @@ export async function exportRecordingToGif(
   const maxBytes = integerOption(options.maxBytes, MAX_GIF_BYTES, MIN_GIF_MAX_BYTES, MAX_GIF_BYTES, "maxBytes");
   const loop = integerOption(options.loop, 0, -1, MAX_GIF_LOOP, "loop");
   const text = (await readBoundedFile(source, 64 * 1024 * 1024)).toString("utf8");
-  const { header, events, truncated } = parseRecordingFile(text);
-  const { startMs, endMs } = resolveExportWindow(events, options);
+  const { header, events, truncated, durationMs: sourceDurationMs } = parseRecordingFile(text);
+  const { startMs, endMs } = resolveExportWindow(events, options, sourceDurationMs);
   const showClicks = options.showClicks === true;
   // 只叠画窗口内的点击；窗口之前的点击发生在导出区间之外，不属于任何一帧。
   const clicks = showClicks

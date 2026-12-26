@@ -48,6 +48,7 @@ export interface BrowserRuntime {
   paint(): Promise<{ paintMs: number }>;
   size(): { width: number; height: number };
   renderer(): VisualRendererKind;
+  renderMetadata(): Omit<RenderMetadata, "fingerprint">;
   /** 截图期间临时隐藏/恢复光标；WebGL 把光标画在 canvas 上，不能靠 DOM 类名隐藏。 */
   setCaptureCursorHidden(hidden: boolean): Promise<void>;
   /** 运行时镜像的当前有效主题色（随 OSC 4/10/11/104/110/111 更新）；用于合成与诊断。 */
@@ -61,6 +62,10 @@ export interface BrowserRuntime {
 interface WebglAddonRuntime {
   _renderer?: {
     _canvas?: HTMLCanvasElement;
+    _charAtlas?: {
+      _tmpCtx?: CanvasRenderingContext2D;
+      _config?: { deviceCellWidth: number; deviceCellHeight: number };
+    };
     _rectangleRenderer?: {
       value?: {
         _vertices: { attributes: Float32Array; count: number };
@@ -71,6 +76,7 @@ interface WebglAddonRuntime {
   activate(terminal: Terminal): void;
   dispose(): void;
   onContextLoss(listener: () => void): unknown;
+  onChangeTextureAtlas?(listener: () => void): unknown;
 }
 
 interface RuntimeWindow extends Window {
@@ -236,6 +242,37 @@ export async function initializeBrowserRuntime(options: RuntimeOptions): Promise
         fallbackToDom();
       });
       terminal.loadAddon(addon);
+
+      // @xterm/addon-webgl 0.19.0 在图集的临时画布上按 1/8 格绘制块字符。奇数格高时
+      // ▄ 的上沿落在半像素，▛ 等相邻矩形也会留下混色缝。按设备像素对齐两端，共用同一边界。
+      const snapSpan = (start: number, size: number, cellSize: number): [number, number] => {
+        const first = Math.round(start);
+        const pixels = Math.round(start + size) - first;
+        // 窄格的 1/8 可能不足一个像素。▕ 至少留一列前景，互补的 ▉ 至少留一列背景。
+        if (pixels === 0 && size > 0) return [Math.floor(start + size / 2), 1];
+        if (pixels === cellSize && size < cellSize && cellSize > 1) return [Math.ceil(start), cellSize - 1];
+        return [first, pixels];
+      };
+      const alignBlockEdges = (): void => {
+        const atlas = addon._renderer?._charAtlas;
+        const context = atlas?._tmpCtx;
+        if (!atlas?._config || !(context instanceof CanvasRenderingContext2D) || Object.hasOwn(context, "fillRect")) {
+          return;
+        }
+        const { deviceCellWidth, deviceCellHeight } = atlas._config;
+        const fillRect = context.fillRect.bind(context);
+        context.fillRect = (x, y, width, height) => {
+          // 跳过整张临时画布的清屏和整格填充。
+          if (width >= deviceCellWidth && height >= deviceCellHeight) return fillRect(x, y, width, height);
+          const [left, pixelWidth] = snapSpan(x, width, deviceCellWidth);
+          const [top, pixelHeight] = snapSpan(y, height, deviceCellHeight);
+          fillRect(left, top, pixelWidth, pixelHeight);
+        };
+      };
+      alignBlockEdges();
+      // 调色板等变化会重建图集，addon 在赋值 _charAtlas 之前发出事件。
+      addon.onChangeTextureAtlas?.(() => queueMicrotask(alignBlockEdges));
+
       // @xterm/addon-webgl 0.19.0 的背景缓冲区上限为每格一个矩形，漏算了第 0 个清屏矩形。
       // 仅在逐格异色铺满屏幕且实际容量不足时扩容，保留清屏矩形并在上传 GPU 前重建背景。
       const rectangles = addon._renderer?._rectangleRenderer?.value;
@@ -878,6 +915,26 @@ export async function initializeBrowserRuntime(options: RuntimeOptions): Promise
     // DOM renderer 的光标由 .xterm-cursor 类标记：Node 侧摘除/恢复类名后不能再 refresh，
     // 否则 xterm 会重新生成带光标类的节点；此处不做 settle。
   };
+  const screenRect = () => {
+    const element = container.querySelector<HTMLElement>(".xterm-screen");
+    if (!element) throw new Error("Terminal screen is missing");
+    return element.getBoundingClientRect();
+  };
+  const renderMetadata = (): Omit<RenderMetadata, "fingerprint"> => {
+    const rectangle = screenRect();
+    return {
+      renderer: rendererKind,
+      fontFamily: options.fontFamily,
+      ...(options.fontHash ? { fontHash: options.fontHash } : {}),
+      fontSize: options.fontSize,
+      cols: terminal.cols,
+      rows: terminal.rows,
+      cellWidth: Math.round((rectangle.width / terminal.cols) * 100) / 100,
+      cellHeight: Math.round((rectangle.height / terminal.rows) * 100) / 100,
+      deviceScaleFactor: window.devicePixelRatio,
+      ...(lastPaintMs === undefined ? {} : { paintMs: Math.round(lastPaintMs * 100) / 100 }),
+    };
+  };
   host.__tuilens = {
     write: async (data) => {
       const serial = ++paintSerial;
@@ -917,12 +974,11 @@ export async function initializeBrowserRuntime(options: RuntimeOptions): Promise
     glyphMetrics,
     paint: async () => ({ paintMs: await (lastPaint ?? Promise.resolve(lastPaintMs ?? 0)) }),
     size: () => {
-      const element = container.querySelector<HTMLElement>(".xterm-screen");
-      if (!element) throw new Error("Terminal screen is missing");
-      const rectangle = element.getBoundingClientRect();
+      const rectangle = screenRect();
       return { width: Math.ceil(rectangle.width), height: Math.ceil(rectangle.height) };
     },
     renderer: () => rendererKind,
+    renderMetadata,
     setCaptureCursorHidden,
     themeColors: () => ({ foreground, background, palette: [...palette] }),
     renderCount: () => renderCount,
@@ -1025,23 +1081,8 @@ export async function initializeBrowserRuntime(options: RuntimeOptions): Promise
         lines,
         cursor: cursorState(),
         modes: state().modes,
+        render: renderMetadata(),
       };
-      const screen = container.querySelector<HTMLElement>(".xterm-screen");
-      const rectangle = screen?.getBoundingClientRect();
-      if (rectangle) {
-        snapshot.render = {
-          renderer: rendererKind,
-          fontFamily: options.fontFamily,
-          ...(options.fontHash ? { fontHash: options.fontHash } : {}),
-          fontSize: options.fontSize,
-          cols: terminal.cols,
-          rows: terminal.rows,
-          cellWidth: Math.round((rectangle.width / terminal.cols) * 100) / 100,
-          cellHeight: Math.round((rectangle.height / terminal.rows) * 100) / 100,
-          deviceScaleFactor: window.devicePixelRatio,
-          ...(lastPaintMs === undefined ? {} : { paintMs: Math.round(lastPaintMs * 100) / 100 }),
-        };
-      }
       if (includeGrid) snapshot.grid = { text: textRows.join("\n"), style: styleRows.join("\n") };
       if (scrollback) {
         snapshot.scrollback = scrollback;

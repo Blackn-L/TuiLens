@@ -212,8 +212,7 @@ export async function replayRecording(
     ...(manager.fontFile ? { fontFile: manager.fontFile } : {}),
   };
   // screenshot:false 走纯无头核心：不启动 Chromium，也不允许后续截图兜底。
-  // 录制头里的 renderer 原样交给引擎：显式 dom 保持 DOM；headless/webgl 或缺失时
-  // LazyVisualRenderer 按统一策略优先 WebGL，不可用自动回退 DOM，结果见 engine.renderer。
+  // 录制头里的 renderer 原样交给引擎，保留自定义工厂的选择策略。
   const engine = captureScreenshot
     ? await (manager.engineFactory ?? createBrowserEngine)({ ...engineOptions, renderer: start.renderer })
     : await createHeadlessEngine(coreOptions);
@@ -235,6 +234,10 @@ export async function replayRecording(
   const artifacts: string[] = [];
   try {
     checkAbort(options.signal);
+    // 截图回放从首个事件开始双写，避免到最后才挂载视觉层时丢失超出历史窗口的输出。
+    if (captureScreenshot && engine.renderer === "headless" && engine.paint) {
+      await cancellable(engine.paint(), options.signal);
+    }
     let processed = 0;
     for (const item of applied) {
       checkAbort(options.signal);
@@ -263,10 +266,13 @@ export async function replayRecording(
     const snapshot = await cancellable(engine.snapshot(frameId), options.signal);
     checkAbort(options.signal);
     let screenshot: ReplayResult["screenshot"] = null;
+    let renderer = engine.renderer;
     let metadata: string;
     if (captureScreenshot) {
       const capture = await cancellable(engine.screenshot(), options.signal);
       checkAbort(options.signal);
+      if (capture.render) snapshot.render = capture.render;
+      renderer = capture.render?.renderer ?? engine.renderer;
       await mkdir(manager.artifactDir, { recursive: true, mode: 0o700 });
       checkAbort(options.signal);
       const target = join(manager.artifactDir, `replay-${randomUUID()}.png`);
@@ -283,7 +289,7 @@ export async function replayRecording(
     result = {
       snapshot,
       screenshot,
-      ...(engine.renderer ? { renderer: engine.renderer } : {}),
+      ...(renderer ? { renderer } : {}),
       events: applied.length,
       truncated,
       stoppedAtMs,

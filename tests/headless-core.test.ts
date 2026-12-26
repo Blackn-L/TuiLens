@@ -59,6 +59,7 @@ function fakeVisual(optionsSeen: BrowserEngineOptions[]) {
   }) as VisualEngineFactory;
   factory.shutdown = async () => {};
   return {
+    engine,
     factory,
     calls,
     closes: () => closes,
@@ -129,6 +130,32 @@ test("首次截图按需挂载并重放历史输出与 resize，之后继续双�
     await engine.close();
   }
   assert.equal(visual.closes(), 1);
+});
+
+test("首次截图与写入交错时，挂载前后的输出和 resize 各转发一次", async () => {
+  const visual = fakeVisual([]);
+  const engine = await createBrowserEngine({ cols: 5, rows: 2, onData() {} }, visual.factory);
+  let duringPaint: Promise<void> | undefined;
+  visual.engine.paint = async () => {
+    // 此时历史已经重放，视觉层尚未激活。
+    duringPaint = engine.resize(8, 3).then(() => engine.write("B"));
+    return { paintMs: 1 };
+  };
+  try {
+    await Promise.all([engine.write("A"), engine.screenshot()]);
+    await duringPaint;
+    assert.deepEqual(visual.calls, [
+      { type: "resize", value: 5 },
+      { type: "write", value: "A" },
+      { type: "resize", value: 8 },
+      { type: "write", value: "B" },
+    ]);
+    const snapshot = await engine.snapshot(1);
+    assert.equal(snapshot.cols, 8);
+    assert.equal(snapshot.lines[0], "AB");
+  } finally {
+    await engine.close();
+  }
 });
 
 test("历史回放超限时明确标记 visualSyncDegraded", async () => {

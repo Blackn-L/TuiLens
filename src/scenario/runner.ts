@@ -3,6 +3,8 @@ import { randomUUID } from "node:crypto";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { errorRecord, TuiLensError } from "../core/errors.js";
+import { sliceUtf16 } from "../core/graphemes.js";
+import { EVIDENCE_SCREENSHOT_TIMEOUT_MS } from "../core/limits.js";
 import type {
   ClickTextOptions,
   ClickTextTarget,
@@ -271,7 +273,11 @@ async function runScenarioSingle(
     if (!result.steps.length) result.steps.push({ index: -1, type: "launch", elapsedMs: 0, error: errorRecord(error) });
     if (id && !signal?.aborted) {
       try {
-        const capture = await manager.observe(id, { view: "compact", screenshot: true }, { timeoutMs: 5000 });
+        const capture = await manager.observe(
+          id,
+          { view: "compact", screenshot: true },
+          { timeoutMs: EVIDENCE_SCREENSHOT_TIMEOUT_MS, ...(signal ? { signal } : {}) }
+        );
         if (capture.screenshot) result.failureScreenshot = capture.screenshot.path;
       } catch (captureError) {
         result.steps.push({ index: -1, type: "failureEvidence", elapsedMs: 0, error: errorRecord(captureError) });
@@ -327,7 +333,7 @@ async function captureEvidenceScreenshot(
     const observation = await manager.observe(
       id,
       { view: "compact", screenshot: true },
-      { timeoutMs: 15000, ...(signal ? { signal } : {}) }
+      { timeoutMs: EVIDENCE_SCREENSHOT_TIMEOUT_MS, ...(signal ? { signal } : {}) }
     );
     const shot = observation.screenshot;
     return shot
@@ -410,8 +416,8 @@ async function captureStepDiff(
       if (before.length > MAX_STEP_DIFF_LINE_CHARS || after.length > MAX_STEP_DIFF_LINE_CHARS) truncated = true;
       changedLines.push({
         y: line.y,
-        before: before.slice(0, MAX_STEP_DIFF_LINE_CHARS),
-        after: after.slice(0, MAX_STEP_DIFF_LINE_CHARS),
+        before: sliceUtf16(before, 0, MAX_STEP_DIFF_LINE_CHARS),
+        after: sliceUtf16(after, 0, MAX_STEP_DIFF_LINE_CHARS),
       });
     }
     if (!changedLines.length) return { frameId };
@@ -448,7 +454,7 @@ function describeStep(step: ScenarioSpec["steps"][number]): string {
         const action = redactInput(step.action as InputAction);
         const summary =
           action.type === "key"
-            ? JSON.stringify(action.key.slice(0, 80))
+            ? JSON.stringify(sliceUtf16(action.key, 0, 80))
             : "text" in action
               ? action.text
               : action.type === "raw"
@@ -463,19 +469,19 @@ function describeStep(step: ScenarioSpec["steps"][number]): string {
       case "observe":
         return `observe ${step.region ? `region ${step.region.x},${step.region.y},${step.region.width},${step.region.height}` : "full view"}${step.cursor ? ` cursor=${step.cursor}` : ""}`;
       case "clickText":
-        return `clickText ${JSON.stringify(step.text.slice(0, 80))}`;
+        return `clickText ${JSON.stringify(sliceUtf16(step.text, 0, 80))}`;
       case "compare":
         return `compare ${step.options.baseline}`;
     }
   })();
-  return value.length <= 1000 ? value : `${value.slice(0, 997)}...`;
+  return value.length <= 1000 ? value : `${sliceUtf16(value, 0, 997)}...`;
 }
 
 type ScenarioCondition = Extract<ScenarioSpec["steps"][number], { type: "wait" }>["conditions"][number];
 
 function describeCondition(condition: ScenarioCondition): string {
   if (condition.kind === "text") {
-    return `text ${JSON.stringify(condition.text.slice(0, 80))}${condition.absent ? " absent" : ""}`;
+    return `text ${JSON.stringify(sliceUtf16(condition.text, 0, 80))}${condition.absent ? " absent" : ""}`;
   }
   if (condition.kind === "size") return `size ${condition.cols}x${condition.rows}`;
   if (condition.kind === "stable") return `stable ${condition.durationMs ?? 250}ms`;

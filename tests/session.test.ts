@@ -535,6 +535,28 @@ test("view=diff 缺少 fromFrameId 或历史被淘汰时明确失败/降级", as
   }
 });
 
+test("截图失败不会挤掉最近成功观察的 diff 基线", async () => {
+  const memory = memoryEngine();
+  memory.engine.screenshot = async () => {
+    throw new TuiLensError("ENGINE_FAILED", "截图失败");
+  };
+  const f = fixture(memory.engine, tmpdir());
+  try {
+    const base = await f.session.observe();
+    for (let i = 1; i < MAX_FRAME_HISTORY; i += 1) {
+      f.emit("x");
+      await f.session.observe();
+    }
+    f.emit("y");
+    await assert.rejects(f.session.observe({ screenshot: true }), { code: "ENGINE_FAILED" });
+    const diff = await f.session.observe({ view: "diff", fromFrameId: base.snapshot.frameId });
+    assert.equal(diff.diff?.fallbackFull, undefined);
+    assert.equal(diff.diff?.changedLines[0]?.after, memory.current);
+  } finally {
+    await f.session.close();
+  }
+});
+
 test("协议应答只转发及时且有查询匹配的数据", async () => {
   const guard = new ProtocolReplyGuard({ mode: "auto", maxLatencyMs: 20 });
   guard.observeOutput("\x1b[");
@@ -923,7 +945,7 @@ test("排在慢速逐字输入之后的普通输入会被送达，非法参数�
   }
 });
 
-test("没有逐字输入在途时，input 与同一事件循环内的 mark/resize 保持提交顺序", async () => {
+test("同一事件循环内的 input、PTY 输出、mark 和 resize 保持提交顺序", async () => {
   const directory = await mkdtemp(join(tmpdir(), "tuilens-input-order-"));
   const writer = await RecordingWriter.create(directory, "order", {
     type: "header",
@@ -936,7 +958,9 @@ test("没有逐字输入在途时，input 与同一事件循环内的 mark/resiz
   const f = fixture(memory.engine, directory, writer);
   try {
     const input = f.session.input({ type: "key", key: "Enter" });
+    f.emit("before");
     const marker = f.session.mark("after-input");
+    f.emit("after");
     const resize = f.session.resize(20, 5);
     await Promise.all([input, marker, resize]);
     await writer.close();
@@ -946,7 +970,7 @@ test("没有逐字输入在途时，input 与同一事件循环内的 mark/resiz
       .map((line) => JSON.parse(line));
     assert.deepEqual(
       records.filter((record) => record.type !== "header" && record.type !== "end").map((record) => record.type),
-      ["input", "marker", "resize"]
+      ["input", "output", "marker", "output", "resize"]
     );
   } finally {
     await f.session.close();

@@ -515,10 +515,10 @@ async function createEngine(options: BrowserEngineOptions, shared?: BrowserHost)
           continue;
         }
         const png = await page.screenshot({ type: "png", animations: "disabled", caret: "initial", clip });
-        const afterCapture = await page.evaluate(() => window.__tuilens.renderer());
-        if (afterCapture !== beforeCapture) {
+        const afterCapture = await page.evaluate(() => window.__tuilens.renderMetadata());
+        if (afterCapture.renderer !== beforeCapture) {
           // 截到一半页面后端发生变化：丢弃损坏/旧后端帧，等恢复后按新后端重截。
-          handleRendererChange(afterCapture);
+          handleRendererChange(afterCapture.renderer);
           await rendererRecovery;
           continue;
         }
@@ -529,7 +529,9 @@ async function createEngine(options: BrowserEngineOptions, shared?: BrowserHost)
         }
         const width = png.readUInt32BE(16);
         const height = png.readUInt32BE(20);
-        if (width === clip.width && height === clip.height) return { png, width, height };
+        if (width === clip.width && height === clip.height) {
+          return { png, width, height, render: renderMetadata(afterCapture) };
+        }
       }
       throw new TuiLensError("ENGINE_FAILED", "截图尺寸与终端画布不一致");
     } finally {
@@ -543,7 +545,7 @@ async function createEngine(options: BrowserEngineOptions, shared?: BrowserHost)
   function screenshot(
     region: Region | undefined,
     options: { cursor?: "hide" | "show" } = {}
-  ): Promise<{ png: Buffer; width: number; height: number }> {
+  ): ReturnType<TerminalEngine["screenshot"]> {
     const result = screenshotQueue.then(() => captureScreenshot(region, options));
     screenshotQueue = result.then(
       () => undefined,

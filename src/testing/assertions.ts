@@ -1,5 +1,6 @@
 import { TuiLensError } from "../core/errors.js";
 import { pick } from "../core/i18n.js";
+import { EVIDENCE_SCREENSHOT_TIMEOUT_MS } from "../core/limits.js";
 import type {
   ClipboardState,
   CursorState,
@@ -89,7 +90,6 @@ export interface ScreenSnapshot {
 
 const SCREEN_EXCERPT_LINES = 24;
 const SCREEN_EXCERPT_CHARS = 4000;
-const MIN_FAILURE_SCREENSHOT_TIMEOUT_MS = 5_000;
 
 function excerpt(observation: Observation): string {
   const lines = observation.snapshot.lines.slice(0, SCREEN_EXCERPT_LINES);
@@ -434,7 +434,7 @@ export class Terminal {
       const observation = await this.manager.observe(
         this.id,
         { view: "compact", screenshot: true },
-        { timeoutMs: MIN_FAILURE_SCREENSHOT_TIMEOUT_MS }
+        { timeoutMs: EVIDENCE_SCREENSHOT_TIMEOUT_MS }
       );
       artifact = observation.screenshot?.path;
       screen = excerpt(observation);

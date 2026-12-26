@@ -4,6 +4,7 @@ import { dirname, extname, relative, resolve, sep } from "node:path";
 import { realpath } from "node:fs/promises";
 import { readBoundedFile } from "../core/bounded-file.js";
 import { TuiLensError } from "../core/errors.js";
+import { sliceUtf16 } from "../core/graphemes.js";
 import type { MetricSummary, PerfMatrixResult, PerfMatrixRun, PerfResult, PerfRssPoint } from "../perf/runner.js";
 import type { ScenarioMatrixResult, ScenarioResult, ScenarioRunResult } from "../scenario/runner.js";
 import {
@@ -669,7 +670,8 @@ function recordingTimeline(
   let truncated = false;
   for (const event of events) {
     if (event.type === "output") {
-      if (used >= maxTextBytes) {
+      // 一个码点放不下时即停止追加输出，避免跨过缺失的字符拼上后续片段。
+      if (truncated || used >= maxTextBytes) {
         truncated = true;
         continue;
       }
@@ -707,7 +709,7 @@ function clipUtf8(text: string, maxBytes: number): string {
     if (Buffer.byteLength(text.slice(0, middle)) <= maxBytes) low = middle;
     else high = middle - 1;
   }
-  return text.slice(0, low);
+  return sliceUtf16(text, 0, low);
 }
 
 function recordingLifecycle(events: RecordingReportEvent[]): string {
@@ -799,7 +801,7 @@ function numberText(value: unknown, digits = 0): string {
 }
 
 function truncate(value: string, max: number): string {
-  return value.length <= max ? value : `${value.slice(0, max - 1)}…`;
+  return value.length <= max ? value : `${sliceUtf16(value, 0, max - 1)}…`;
 }
 
 function boundedJson(value: unknown, max: number): string {

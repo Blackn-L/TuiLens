@@ -181,6 +181,7 @@ test("scenario runner 按步骤捕获文本 Diff，并在 32 行 / 240 字符处
       "    round += 1;",
       "    const lines = [];",
       "    for (let i = 0; i < 40; i += 1) lines.push(`r${round} line ${i} ` + 'y'.repeat(i === 0 ? 260 : 1));",
+      "    lines[1] = lines[1].padEnd(239, 'y') + '😀';",
       "    process.stdout.write('\\x1b[2J\\x1b[H' + lines.join('\\r\\n') + '\\r\\n');",
       "  }",
       "});",
@@ -235,6 +236,8 @@ test("scenario runner 按步骤捕获文本 Diff，并在 32 行 / 240 字符处
     const longLine = firstDiff.changedLines.find((line) => line.after.startsWith("r1 line 0 "));
     assert.ok(longLine);
     assert.equal(longLine.after.length, 240);
+    const emojiLine = firstDiff.changedLines.find((line) => line.after.startsWith("r1 line 1 "));
+    assert.equal(emojiLine?.after, "r1 line 1 ".padEnd(239, "y"));
     assert.ok(firstDiff.changedRegion);
     // 若 input 步骤已捕获到部分输出，其基线必须早于 settled 的目标帧。
     if (flood.diff) assert.ok(flood.diff.baseFrameId <= firstDiff.baseFrameId);
@@ -762,6 +765,29 @@ test("recording HTML 报告解析 header、resize、exit 与 truncated", { timeo
     assert.match(report.html, /100 x 30/u);
     assert.match(report.html, /code 7/u);
     assert.match(report.html, /xterm-256color/u);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("录制 HTML 时间轴在字节预算边界只嵌入连续且完整的 Unicode 前缀", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-report-unicode-"));
+  try {
+    const path = join(directory, "unicode.recording.jsonl");
+    const prefix = "a".repeat(1021);
+    const lines = [
+      { type: "header", version: 2, cols: 20, rows: 4, renderer: "headless" },
+      { type: "output", data: prefix + "😀", atMs: 10 },
+      { type: "output", data: "b", atMs: 20 },
+      { type: "end", truncated: false, atMs: 30 },
+    ];
+    await writeFile(path, lines.map((line) => JSON.stringify(line)).join("\n"));
+    const report = await renderRecordingHtmlReport(path, { maxRecordingTextBytes: 1024 });
+    const embedded = report.html.match(/id="recording-data">(.+?)<\/script>/u);
+    assert.ok(embedded?.[1]);
+    const timeline = JSON.parse(embedded[1]);
+    assert.equal(timeline.truncated, true);
+    assert.deepEqual(timeline.events, [{ type: "output", data: prefix, atMs: 10 }]);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

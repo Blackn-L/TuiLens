@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { TuiLensError } from "../core/errors.js";
+import { EVIDENCE_SCREENSHOT_TIMEOUT_MS } from "../core/limits.js";
 import type { EngineFactory, LaunchOptions, ManagerOptions, RendererKind, SessionInfo } from "../core/types.js";
 import { renderScenarioHtmlReport, writeHtmlReport } from "../reporting/html-report.js";
 import type { ScenarioResult } from "../scenario/runner.js";
@@ -147,14 +148,19 @@ async function failureEvidence(
       ? error
       : new TuiLensAssertionError(code, message, { expected, actual }, { cause: source });
   }
-  let screenshot: string | undefined;
+  let screenshot = previous?.artifact;
+  let session = app.session;
   let screen: string | undefined;
   let snapshotJson: unknown;
   try {
     // 已有断言错误自带失败截图时直接复用，不重复截图；只补一份文本快照供报告展示。
-    const reuse = previous?.artifact;
-    const observation = await manager.observe(app.id, { view: "compact", screenshot: !reuse }, { timeoutMs: 5000 });
-    screenshot = reuse ?? observation.screenshot?.path;
+    const observation = await manager.observe(
+      app.id,
+      { view: "compact", screenshot: !screenshot },
+      { timeoutMs: screenshot ? 5_000 : EVIDENCE_SCREENSHOT_TIMEOUT_MS }
+    );
+    screenshot ??= observation.screenshot?.path;
+    session = observation.session;
     screen = excerpt(observation.snapshot.lines);
     snapshotJson = {
       cols: observation.snapshot.cols,
@@ -173,10 +179,10 @@ async function failureEvidence(
     const result: ScenarioResult = {
       pass: false,
       reportPath: target,
-      ...(app.session.renderer ? { renderer: app.session.renderer } : {}),
-      ...(app.session.terminalProfile ? { terminalProfile: app.session.terminalProfile } : {}),
-      cols: app.session.cols,
-      rows: app.session.rows,
+      ...(session.renderer ? { renderer: session.renderer } : {}),
+      ...(session.terminalProfile ? { terminalProfile: session.terminalProfile } : {}),
+      cols: session.cols,
+      rows: session.rows,
       steps: [
         {
           index: 0,
@@ -201,7 +207,6 @@ async function failureEvidence(
   } catch {
     // 证据报告失败不改变测试结论；下方仍抛出携带原始信息的错误。
   }
-  const artifact = previous?.artifact ?? screenshot;
   return new TuiLensAssertionError(
     code,
     message,
@@ -209,7 +214,7 @@ async function failureEvidence(
       expected,
       actual,
       // 已有断言证据优先；新采集的截图/画面只在原来没有时补充。
-      ...(artifact ? { artifact } : {}),
+      ...(screenshot ? { artifact: screenshot } : {}),
       ...(previous?.screen === undefined ? (screen === undefined ? {} : { screen }) : { screen: previous.screen }),
       ...(htmlReport ? { htmlReport } : {}),
     },

@@ -632,7 +632,7 @@ export interface TerminalEngine {
   screenshot(
     region?: Region,
     options?: { cursor?: "hide" | "show" }
-  ): Promise<{ png: Buffer; width: number; height: number }>;
+  ): Promise<{ png: Buffer; width: number; height: number; render?: RenderMetadata }>;
   close(): Promise<void>;
 }
 
