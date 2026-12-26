@@ -806,12 +806,16 @@ test("真实会话 WebGL 上下文丢失回退后 observe、session 信息与 co
     });
     const before = await manager.observe(session.id, { screenshot: true });
     assert.equal(before.session.renderer, "webgl");
+    assert.equal(before.snapshot.render?.renderer, "webgl");
+    assert.ok(before.snapshot.render?.fingerprint);
+    const saved = JSON.parse(await readFile(before.screenshot!.path.replace(/\.png$/, ".json"), "utf8"));
+    assert.deepEqual(saved.snapshot.render, before.snapshot.render);
     assert.equal(engines.length, 1);
     assert.equal(engines[0]!.renderer, "webgl");
-    // 首次 observe 在截图激活视觉层前采集的 snapshot 尚无 render 元数据；激活后再观察即带实际 webgl。
     const active = await manager.observe(session.id);
     assert.equal(active.session.renderer, "webgl");
     assert.equal(active.snapshot.render?.renderer, "webgl");
+    assert.equal(active.snapshot.render?.fingerprint, before.snapshot.render.fingerprint);
 
     await forceWebglContextLossForTests(engines[0]!);
     const deadline = performance.now() + 1500;

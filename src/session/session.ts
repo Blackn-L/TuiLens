@@ -9,7 +9,7 @@ import { compactSnapshot } from "../core/compact.js";
 import { diffSnapshots, snapshotLineCells } from "../core/diff.js";
 import { snapshotStyleGrid } from "../core/styles.js";
 import { encodeInput, encodeScrollBatches } from "../core/input.js";
-import { splitGraphemes } from "../core/graphemes.js";
+import { sliceUtf16, splitGraphemes } from "../core/graphemes.js";
 import { MAX_INPUT_BYTES } from "../core/limits.js";
 import type {
   ClipboardState,
@@ -300,6 +300,8 @@ export class ManagedSession {
   mark(name: string, label?: string, data?: Record<string, unknown>): Promise<number> {
     this.assertUsable();
     validateMarker(name, label, data);
+    // 先提交已经收到的 PTY 输出，避免 marker 前后的内容被合并到同一个后续批次。
+    this.sealBatch();
     const pending = this.enqueue(async () => {
       this.assertUsable();
       const marker = validateMarker(name, label, data);
@@ -345,7 +347,7 @@ export class ManagedSession {
     };
   }
 
-  private rememberFrame(
+  private prepareFrame(
     snapshot: TerminalSnapshot,
     lineCells: Map<number, readonly string[]>,
     styleGrid?: StyleGrid
@@ -358,7 +360,7 @@ export class ManagedSession {
       while (columns.at(-1) === " ") columns.pop();
       lineCells.set(y, columns);
     }
-    const frame: SnapshotFrame = {
+    return {
       frameId: snapshot.frameId,
       cols: snapshot.cols,
       rows: snapshot.rows,
@@ -371,6 +373,9 @@ export class ManagedSession {
         ...(snapshot.modes.keyboard ? { keyboard: { ...snapshot.modes.keyboard } } : {}),
       },
     };
+  }
+
+  private rememberFrame(frame: SnapshotFrame): void {
     this.frameHistory.delete(frame.frameId);
     this.frameHistory.set(frame.frameId, frame);
     while (this.frameHistory.size > MAX_FRAME_HISTORY) {
@@ -378,7 +383,6 @@ export class ManagedSession {
       if (oldest === undefined) break;
       this.frameHistory.delete(oldest);
     }
-    return frame;
   }
 
   /**
@@ -522,19 +526,15 @@ export class ManagedSession {
     }
     let start = 0;
     while (start < data.length) {
-      let end = Math.min(data.length, start + MAX_BATCH_CHARS - this.batchChars);
-      // 不在 UTF-16 代理对中间切断，避免浏览器两次 write 产生替换字符。
-      const last = data.charCodeAt(end - 1);
-      if (end < data.length && last >= 0xd800 && last <= 0xdbff) end -= 1;
-      if (end <= start) {
+      const part = sliceUtf16(data, start, start + MAX_BATCH_CHARS - this.batchChars);
+      if (!part.length) {
         this.sealBatch();
         continue;
       }
-      const part = data.slice(start, end);
       this.batch.push(part);
       this.batchChars += part.length;
       this.batchBytes += Buffer.byteLength(part);
-      start = end;
+      start += part.length;
       if (this.batchChars >= MAX_BATCH_CHARS - 1) this.sealBatch();
     }
     // 同一事件循环批次合并；显式操作会主动封口，保持其与之前数据的顺序。
@@ -697,7 +697,7 @@ export class ManagedSession {
         }
         if (options.region) regionWithin(options.region, snapshot.cols, snapshot.rows);
         const base = view === "diff" ? this.frameHistory.get(options.fromFrameId!) : undefined;
-        const target = this.rememberFrame(snapshot, lineCells, styleGrid);
+        const target = this.prepareFrame(snapshot, lineCells, styleGrid);
         let visible: TerminalSnapshot;
         let diff: SnapshotDiff | undefined;
         if (view === "compact") {
@@ -749,13 +749,17 @@ export class ManagedSession {
             ...(options.region ? { region: options.region } : {}),
             cursor: options.cursor === "show" ? "shown" : "hidden",
           };
-          // 截图可能刚刚按需挂载可视化层；元数据必须反映挂载后的真实 renderer。
+          // 文本快照之后可能首次挂载视觉层或回退到 DOM，以这张 PNG 实际使用的绘制环境为准。
           observation.session = this.info();
+          if (capture.render) {
+            observation.snapshot.render = capture.render;
+            observation.session.renderer = capture.render.renderer;
+          }
           await writeFile(`${prefix}.json`, JSON.stringify(observation, null, 2), { mode: 0o600 });
         }
-        // 只有完整成功的 styled 观察（snapshot、region 校验、截图/落盘与取消检查全部通过）才提交跟踪开关；
-        // 抛错、取消、超时、FRAME_PENDING 重试都不会提前开启后续观察的样式采集成本。
+        // 只有完整成功的观察才提交 diff 基线与样式跟踪，避免失败或取消的截图淘汰可用历史。
         if (cancelled || attemptSignal.aborted) throw new TuiLensError("ABORTED", "观察已取消");
+        this.rememberFrame(target);
         if (view === "styled") this.styleTracking = true;
         return observation;
       });
