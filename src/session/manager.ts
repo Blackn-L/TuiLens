@@ -5,6 +5,7 @@ import { waitForConditions } from "./wait.js";
 import * as nodePty from "node-pty";
 import { PNG } from "pngjs";
 import { TuiLensError } from "../core/errors.js";
+import { EVIDENCE_SCREENSHOT_TIMEOUT_MS } from "../core/limits.js";
 import { findText, regionFingerprint } from "../core/locator.js";
 import { clickTarget } from "../core/click-target.js";
 import { resolveExecutable } from "../core/executable.js";
@@ -46,8 +47,6 @@ import { runScenario } from "../scenario/runner.js";
 import { runPerf, type PerfRunOptions } from "../perf/runner.js";
 import { applyTerminalProfileOverrides, resolveTerminalProfile } from "../profiles/index.js";
 
-/** evidence 截图可能触发 Chromium 冷启动；CI 慢机器上需要比普通截图更宽的预算。 */
-const EVIDENCE_SCREENSHOT_TIMEOUT_MS = 15_000;
 const HOST_TERMINAL_ENV = new Set([
   "TERM",
   "COLORTERM",

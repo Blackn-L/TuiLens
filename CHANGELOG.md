@@ -9,6 +9,7 @@
 - Failed and cancelled observations preserve earlier `diff` baselines. Recording and watch markers keep their position between output batches received in the same event loop turn.
 - Replay screenshots retain early output beyond the 4 MiB visual history window. PNG and GIF exports use the recording end time by default, so a range can start during the final idle interval.
 - Asciicast chunks, input previews, HTML timelines and scenario diffs preserve complete Unicode code points at truncation boundaries.
+- Failure screenshots in tests and scenarios now allow 15 seconds for a cold browser start. `withTerminal` HTML reports use the renderer and dimensions recorded at observation time.
 
 ## 0.7.7
 

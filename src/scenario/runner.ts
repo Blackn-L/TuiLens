@@ -4,6 +4,7 @@ import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { errorRecord, TuiLensError } from "../core/errors.js";
 import { sliceUtf16 } from "../core/graphemes.js";
+import { EVIDENCE_SCREENSHOT_TIMEOUT_MS } from "../core/limits.js";
 import type {
   ClickTextOptions,
   ClickTextTarget,
@@ -272,7 +273,11 @@ async function runScenarioSingle(
     if (!result.steps.length) result.steps.push({ index: -1, type: "launch", elapsedMs: 0, error: errorRecord(error) });
     if (id && !signal?.aborted) {
       try {
-        const capture = await manager.observe(id, { view: "compact", screenshot: true }, { timeoutMs: 5000 });
+        const capture = await manager.observe(
+          id,
+          { view: "compact", screenshot: true },
+          { timeoutMs: EVIDENCE_SCREENSHOT_TIMEOUT_MS, ...(signal ? { signal } : {}) }
+        );
         if (capture.screenshot) result.failureScreenshot = capture.screenshot.path;
       } catch (captureError) {
         result.steps.push({ index: -1, type: "failureEvidence", elapsedMs: 0, error: errorRecord(captureError) });
@@ -328,7 +333,7 @@ async function captureEvidenceScreenshot(
     const observation = await manager.observe(
       id,
       { view: "compact", screenshot: true },
-      { timeoutMs: 15000, ...(signal ? { signal } : {}) }
+      { timeoutMs: EVIDENCE_SCREENSHOT_TIMEOUT_MS, ...(signal ? { signal } : {}) }
     );
     const shot = observation.screenshot;
     return shot
