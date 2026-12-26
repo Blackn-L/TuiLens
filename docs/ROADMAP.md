@@ -2,7 +2,7 @@
 
 [English](ROADMAP.md) · [简体中文](zh-CN/ROADMAP.md)
 
-Current package version **<!-- package-version -->0.7.7**.
+Current package version **<!-- package-version -->0.7.8**.
 
 ## Implemented
 
@@ -39,6 +39,11 @@ Current package version **<!-- package-version -->0.7.7**.
   Kitty WebGL compatibility and refreshed dependencies (0.7.6).
 - xterm-aligned Headless OSC colors, complete grapheme geometry in style-aware diffs, isolated theme
   snapshots, evidence-preserving `clickText` failures and consistent `watch` timeout handling (0.7.7).
+- Pixel-aligned WebGL block glyphs, ordered visual activation and complete replay screenshots (0.7.8).
+
+## 0.7.8
+
+WebGL renders `▄` with exact foreground and background colors at odd cell heights. The first screenshot preserves concurrent writes and resizes, and its metadata reports the renderer that produced the PNG. Failed observations preserve earlier diff baselines. Recordings keep markers in output order, replay captures retain early output, and PNG and GIF exports can start in the final idle interval. Text exports and reports preserve complete Unicode code points when truncating.
 
 ## 0.7.7
 

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.8
+
+### Fixed
+
+- WebGL snaps block glyph edges to device pixels. At a cell height of 19 px, `▄` now has ten background rows and nine foreground rows with exact colors. Adjacent quadrants share an edge, and narrow cells preserve the complementary strokes of `▉` and `▕`.
+- The browser engine applies writes and resizes in order during the first screenshot. Observation and replay metadata now reflect the renderer and font metrics used for the captured PNG, including after a WebGL fallback to DOM.
+- Failed and cancelled observations preserve earlier `diff` baselines. Recording and watch markers keep their position between output batches received in the same event loop turn.
+- Replay screenshots retain early output beyond the 4 MiB visual history window. PNG and GIF exports use the recording end time by default, so a range can start during the final idle interval.
+- Asciicast chunks, input previews, HTML timelines and scenario diffs preserve complete Unicode code points at truncation boundaries.
+
 ## 0.7.7
 
 ### Fixed
