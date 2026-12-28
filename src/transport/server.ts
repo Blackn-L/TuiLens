@@ -1,6 +1,7 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { chmod, lstat, mkdir, unlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import { connect, createServer, type Socket } from "node:net";
+import { setTimeout as sleep } from "node:timers/promises";
 import { errorRecord, TuiLensError, type ErrorRecord } from "../core/errors.js";
 import { methodSchemas } from "../core/protocol.js";
 import { SessionManager } from "../session/manager.js";
@@ -21,6 +22,8 @@ import {
 
 const MAX_EVENT_BACKLOG_BYTES = 8 * 1024 * 1024;
 const SHUTDOWN_FLUSH_TIMEOUT_MS = 1000;
+const DEFAULT_DAEMON_IDLE_MS = 10 * 60_000;
+const HOME_CHECK_INTERVAL_MS = 2_000;
 
 function tokenMatches(actual: string, expected: string): boolean {
   const left = Buffer.from(actual);
@@ -121,7 +124,12 @@ interface ConnectionState {
 export async function serve(): Promise<void> {
   const paths = runtimePaths();
   await mkdir(paths.home, { recursive: true, mode: 0o700 });
+  const home = await stat(paths.home, { bigint: true });
   const token = randomBytes(32).toString("hex");
+  const daemonState = JSON.stringify({ token, pid: process.pid, home: paths.home });
+  const configuredIdle = Number(process.env.TUILENS_DAEMON_IDLE_MS);
+  const idleTimeout =
+    Number.isSafeInteger(configuredIdle) && configuredIdle > 0 ? configuredIdle : DEFAULT_DAEMON_IDLE_MS;
   const configuredIpcTimeout = Number(process.env.TUILENS_IPC_TIMEOUT_MS);
   const configuredHandshakeTimeout = Number(process.env.TUILENS_IPC_HANDSHAKE_TIMEOUT_MS);
   const handshakeTimeout =
@@ -138,6 +146,9 @@ export async function serve(): Promise<void> {
     ...(Number.isInteger(configuredLimit) && configuredLimit > 0 ? { maxSessions: configuredLimit } : {}),
   });
   let stopping = false;
+  let activeRequests = 0;
+  let idleSince: number | undefined;
+  let lifecycleTimer: NodeJS.Timeout | undefined;
   const connections = new Set<ConnectionState>();
 
   function sendFrame(state: ConnectionState, frame: ServerFrame, dropOnBackpressure = false): boolean {
@@ -291,6 +302,9 @@ export async function serve(): Promise<void> {
       }
       const controller = new AbortController();
       inflight.set(request.id, controller);
+      // 连接断开会清空 inflight，已取消的操作仍须等 dispatch 完成清理。
+      activeRequests++;
+      idleSince = undefined;
       const emit: DispatchEmit = (event, data) => {
         if (!request.stream || socket.destroyed) return;
         sendFrame(state, { type: "event", id: request.id, event, data }, true);
@@ -318,6 +332,7 @@ export async function serve(): Promise<void> {
           };
         } finally {
           inflight.delete(request.id);
+          activeRequests--;
         }
         // A valid admin shutdown disposes the manager even if resource cleanup rejects.
         if (
@@ -373,18 +388,20 @@ export async function serve(): Promise<void> {
       server.once("listening", onListening);
       server.listen(paths.socket);
     });
+  // 目录刚被重建时，旧实例要到下一次检查才会释放同名端点。
+  const listenDeadline = performance.now() + 2 * HOME_CHECK_INTERVAL_MS;
   for (let attempt = 0; ; attempt += 1) {
     try {
       await listenOnce();
       break;
     } catch (error) {
+      if (errnoCode(error) !== "EADDRINUSE" || performance.now() >= listenDeadline) throw error;
       const recover =
         process.platform !== "win32" &&
         process.platform !== "linux" &&
-        errnoCode(error) === "EADDRINUSE" &&
         attempt < 2 &&
         (await clearStaleUnixSocket(paths.socket));
-      if (!recover) throw error;
+      if (!recover) await sleep(100);
     }
   }
   server.on("error", (error) => {
@@ -392,7 +409,7 @@ export async function serve(): Promise<void> {
   });
   try {
     if (process.platform !== "win32" && process.platform !== "linux") await chmod(paths.socket, 0o600);
-    await writeFile(paths.state, JSON.stringify({ token, pid: process.pid }), { mode: 0o600 });
+    await writeFile(paths.state, daemonState, { mode: 0o600 });
   } catch (error) {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await manager.closeAll();
@@ -402,9 +419,33 @@ export async function serve(): Promise<void> {
     process.stderr.write(errorRecord(error).message + "\n");
     process.exitCode = 1;
   }
-  async function stop(): Promise<void> {
+  async function checkLifecycle(): Promise<void> {
+    // 临时目录可能在两次检查之间被删除并重建，旧服务仍持有原来的监听端点。
+    let homeChanged = false;
+    try {
+      const current = await stat(paths.home, { bigint: true });
+      homeChanged = current.dev !== home.dev || current.ino !== home.ino;
+    } catch (error) {
+      homeChanged = errnoCode(error) === "ENOENT" || errnoCode(error) === "ENOTDIR";
+    }
+    if (stopping) return;
+    const now = performance.now();
+    if (activeRequests > 0 || manager.hasActiveWork()) idleSince = undefined;
+    else idleSince ??= now;
+    if (homeChanged || (idleSince !== undefined && now - idleSince >= idleTimeout)) {
+      await stop(homeChanged);
+      return;
+    }
+    lifecycleTimer?.refresh();
+  }
+  async function stop(homeChanged = false): Promise<void> {
     if (stopping) return;
     stopping = true;
+    clearTimeout(lifecycleTimer);
+    // 仍占用监听端点时撤下自己的状态，避免误删重启后的新实例。
+    if (!homeChanged && (await readFile(paths.state, "utf8").catch(() => null)) === daemonState) {
+      await unlink(paths.state).catch(() => undefined);
+    }
     const closed = new Promise<void>((resolve) => server.close(() => resolve()));
     for (const state of connections) state.destroy();
     let failure: unknown = null;
@@ -416,6 +457,12 @@ export async function serve(): Promise<void> {
     await closed;
     if (failure !== null) throw failure;
   }
+  // 即使配置很短的超时，也要给首次连接留出时间，并限制目录轮询频率。
+  const checkInterval = Math.max(250, Math.min(HOME_CHECK_INTERVAL_MS, idleTimeout));
+  lifecycleTimer = setTimeout(() => {
+    void checkLifecycle().catch(reportStopError);
+  }, checkInterval);
+  lifecycleTimer.unref();
   const shutdownSignals: NodeJS.Signals[] =
     process.platform === "win32" ? ["SIGINT", "SIGTERM", "SIGBREAK"] : ["SIGINT", "SIGTERM", "SIGHUP"];
   for (const name of shutdownSignals) {

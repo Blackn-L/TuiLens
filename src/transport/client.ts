@@ -1,13 +1,14 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { lstat, mkdir, open, readFile, stat, unlink, type FileHandle } from "node:fs/promises";
+import { lstat, mkdir, open, readFile, realpath, stat, unlink, type FileHandle } from "node:fs/promises";
 import { connect, type Socket } from "node:net";
+import { isAbsolute } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { errorRecord, TuiLensError } from "../core/errors.js";
 import { pick } from "../core/i18n.js";
 import type { Method } from "../interfaces/schemas.js";
-import { daemonEnvironment, runtimePaths, type RuntimePaths } from "./paths.js";
+import { daemonEnvironment, runtimePaths, runtimeSocket, type RuntimePaths } from "./paths.js";
 import {
   DEFAULT_HANDSHAKE_TIMEOUT_MS,
   encodeFrame,
@@ -560,9 +561,9 @@ export class IpcClient {
     for (let attempt = 0; attempt < 2; attempt += 1) {
       if (signal.aborted) throw abortError(signal);
       try {
-        const token = await this.readToken();
+        const { token, socket } = await this.readEndpoint();
         if (signal.aborted) throw abortError(signal);
-        await this.connectOnce(token, signal);
+        await this.connectOnce(socket, token, signal);
         return;
       } catch (error) {
         lastError = error;
@@ -592,10 +593,10 @@ export class IpcClient {
     return error;
   }
 
-  private async readToken(): Promise<string> {
-    let state: { token?: unknown };
+  private async readEndpoint(): Promise<{ token: string; socket: string }> {
+    let state: unknown;
     try {
-      state = JSON.parse(await readFile(this.paths.state, "utf8")) as { token?: unknown };
+      state = JSON.parse(await readFile(this.paths.state, "utf8"));
     } catch (error) {
       if (isDaemonUnavailable(error) || error instanceof SyntaxError) {
         throw new TuiLensError(
@@ -607,7 +608,7 @@ export class IpcClient {
       }
       throw error;
     }
-    if (typeof state.token !== "string") {
+    if (!isRecord(state) || typeof state.token !== "string") {
       throw new TuiLensError(
         "DAEMON_UNAVAILABLE",
         "本机服务状态文件无效",
@@ -615,16 +616,22 @@ export class IpcClient {
         "The local daemon state file is invalid."
       );
     }
-    return state.token;
+    // 同一目录可能有多个路径别名。沿用 daemon 启动时的地址，但不能跟随复制到其他目录的状态文件。
+    let socket = this.paths.socket;
+    if (typeof state.home === "string" && state.home !== this.paths.home && isAbsolute(state.home)) {
+      const recorded = await realpath(state.home).catch(() => null);
+      if (recorded && recorded === (await realpath(this.paths.home))) socket = runtimeSocket(state.home);
+    }
+    return { token: state.token, socket };
   }
 
-  private connectOnce(token: string, signal: AbortSignal): Promise<void> {
+  private connectOnce(socketPath: string, token: string, signal: AbortSignal): Promise<void> {
     return new Promise<void>((resolve, reject) => {
       if (signal.aborted) {
         reject(abortError(signal));
         return;
       }
-      const socket = this.connectSocket(this.paths.socket);
+      const socket = this.connectSocket(socketPath);
       this.socket = socket;
       this.buffer = "";
       this.authenticated = false;

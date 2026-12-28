@@ -3,7 +3,7 @@ import { execFile } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import { existsSync } from "node:fs";
-import { mkdtemp, mkdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { copyFile, mkdtemp, mkdir, readFile, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { connect, createServer, Socket, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -261,6 +261,19 @@ async function launchFixture(): Promise<SessionInfo> {
   })) as SessionInfo;
 }
 
+async function assertProcessExited(pid: number): Promise<void> {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    try {
+      process.kill(pid, 0);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") return;
+      throw error;
+    }
+    await sleep(50);
+  }
+  assert.fail(`进程 ${pid} 未退出`);
+}
+
 test("状态文件发布失败时服务退出，不留下半启动端点", { timeout: 15000 }, async () => {
   const home = await mkdtemp(join(tmpdir(), "tuilens-start-fail-"));
   try {
@@ -315,14 +328,7 @@ test("并发自动启动只连接同一服务，关闭后可再次启动", { tim
     assert.equal(typeof responses[0]!.data.version, "string");
     assert.equal(responses[0]!.data.sessions, 0);
     await call("shutdown");
-    for (let attempt = 0; attempt < 50; attempt += 1) {
-      try {
-        process.kill(responses[0]!.data.pid, 0);
-      } catch {
-        break;
-      }
-      await sleep(50);
-    }
+    await assertProcessExited(responses[0]!.data.pid);
     const restarted = await call("ping");
     assert.notEqual(restarted.data.pid, responses[0]!.data.pid);
   } finally {
@@ -346,26 +352,147 @@ test("daemon 切换目录前固定浏览器和字体路径，保留空值与缺�
 test("相对 TUILENS_HOME 的服务在 shutdown 关闭窗口内可自动重启", { timeout: 30000 }, async () => {
   const caller = await mkdtemp(join(tmpdir(), "tuilens-shutdown-restart-"));
   const home = join(caller, "runtime");
-  const env = { ...process.env, TUILENS_HOME: "runtime" };
-  const call = async (command: string): Promise<{ ok: boolean; data: { pid: number } }> => {
+  const call = async (command: string, directory = "runtime") => {
+    const env = { ...process.env, TUILENS_HOME: directory };
     const result = await execute(process.execPath, [cli, command], { cwd: caller, env, timeout: 15000 });
     return JSON.parse(result.stdout) as { ok: boolean; data: { pid: number } };
   };
+  const started: number[] = [];
   try {
     const first = await call("ping");
+    started.push(first.data.pid);
     assert.equal(JSON.parse(await readFile(join(home, "daemon.json"), "utf8")).pid, first.data.pid);
     await call("shutdown");
     const restarted = await call("ping");
+    started.push(restarted.data.pid);
     assert.equal(restarted.ok, true);
     assert.notEqual(restarted.data.pid, first.data.pid);
   } finally {
-    // A server started by a regressed build may have resolved "runtime" twice.
-    for (const directory of [home, join(home, "runtime")]) {
-      if (existsSync(join(directory, "daemon.json"))) {
-        await execute(process.execPath, [cli, "shutdown"], { env: { ...env, TUILENS_HOME: directory }, timeout: 5000 });
-      }
+    try {
+      // macOS 上 tmpdir() 和子进程 cwd 可能分别以 /var 和 /private/var 开头，必须用启动时的路径计算 socket。
+      await call("shutdown");
+      if (existsSync(join(home, "runtime", "daemon.json"))) await call("shutdown", join("runtime", "runtime"));
+      await Promise.all(started.map(assertProcessExited));
+    } finally {
+      await rm(caller, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
     }
-    await rm(caller, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+});
+
+test("shutdown 可通过同一运行目录的别名连接，但复制状态文件不会切换端点", { timeout: 15000 }, async () => {
+  const root = await mkdtemp(join(tmpdir(), "tuilens-home-alias-"));
+  const home = join(root, "runtime");
+  const alias = join(root, "alias");
+  const copy = join(root, "copy");
+  const call = async (directory: string, command: string) => {
+    const env = { ...process.env, TUILENS_HOME: directory };
+    const result = await execute(process.execPath, [cli, command], { env, timeout: 5000 });
+    return JSON.parse(result.stdout).data;
+  };
+  try {
+    await mkdir(home);
+    await symlink(home, alias, process.platform === "win32" ? "junction" : "dir");
+    const { pid } = await call(home, "ping");
+    await mkdir(copy);
+    await copyFile(join(home, "daemon.json"), join(copy, "daemon.json"));
+    assert.deepEqual(await call(copy, "shutdown"), { stopped: true, alreadyStopped: true });
+    assert.deepEqual(await call(alias, "shutdown"), { stopped: true });
+    await assertProcessExited(pid);
+  } finally {
+    await call(home, "shutdown");
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+});
+
+test("空闲退出保护运行中的 PTY 和长请求，已退出会话只在空闲期内保留", { timeout: 20000 }, async () => {
+  const home = await mkdtemp(join(tmpdir(), "tuilens-idle-"));
+  const previousHome = process.env.TUILENS_HOME;
+  const previousIdle = process.env.TUILENS_DAEMON_IDLE_MS;
+  process.env.TUILENS_HOME = home;
+  process.env.TUILENS_DAEMON_IDLE_MS = "600";
+  const connected = { autoStart: false, timeoutMs: 5000 };
+  try {
+    const session = await launchFixture();
+    await request("wait", { id: session.id, conditions: [{ kind: "text", text: "TUILENS_READY" }] }, connected);
+    const { pid } = (await request("ping", {}, connected)) as { pid: number };
+    await sleep(1500);
+    await request("input", { id: session.id, action: { type: "key", key: "Ctrl+q" } }, connected);
+    await request("wait", { id: session.id, conditions: [{ kind: "exited" }], timeoutMs: 4000 }, connected);
+    await request(
+      "wait",
+      { id: session.id, conditions: [{ kind: "stable", durationMs: 1500 }], timeoutMs: 4000 },
+      connected
+    );
+    const retained = (await request("list", {}, connected)) as SessionInfo[];
+    assert.equal(retained[0]?.status, "exited");
+    await assertProcessExited(pid);
+    assert.equal(existsSync(join(home, "daemon.json")), false);
+    // 极短的空闲配置也要给拉起服务的客户端留出第一次连接的时间。
+    process.env.TUILENS_DAEMON_IDLE_MS = "1";
+    const restarted = (await request("ping", {}, { timeoutMs: 5000 })) as { pid: number; sessions: number };
+    assert.notEqual(restarted.pid, pid);
+    assert.equal(restarted.sessions, 0);
+    await assertProcessExited(restarted.pid);
+  } finally {
+    await request("shutdown", {}, { autoStart: false }).catch(() => null);
+    restoreEnv("TUILENS_HOME", previousHome);
+    restoreEnv("TUILENS_DAEMON_IDLE_MS", previousIdle);
+    await rm(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+});
+
+for (const replace of [false, true]) {
+  test(`TUILENS_HOME 被${replace ? "替换" : "删除"}后回收 daemon 和 PTY`, {
+    // Windows locks a running process's working directory.
+    skip: process.platform === "win32",
+    timeout: 20000,
+  }, async () => {
+    const root = await mkdtemp(join(tmpdir(), "tuilens-home-"));
+    const home = join(root, "runtime");
+    const previousHome = process.env.TUILENS_HOME;
+    process.env.TUILENS_HOME = home;
+    try {
+      const session = await launchFixture();
+      const { pid } = (await request("ping", {}, { autoStart: false })) as { pid: number };
+      if (replace) {
+        await rename(home, join(root, "previous"));
+        await mkdir(home);
+        await writeFile(join(home, "daemon.json"), "replacement");
+      } else {
+        await rm(home, { recursive: true });
+      }
+      await assertProcessExited(pid);
+      await assertProcessExited(session.pid);
+      if (replace) assert.equal(await readFile(join(home, "daemon.json"), "utf8"), "replacement");
+      else assert.equal(existsSync(home), false);
+    } finally {
+      await request("shutdown", {}, { autoStart: false }).catch(() => null);
+      restoreEnv("TUILENS_HOME", previousHome);
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+}
+
+test("删除运行目录后立即重新启动，等待旧 daemon 释放同名端点", {
+  skip: process.platform === "win32",
+  timeout: 20000,
+}, async () => {
+  const home = await mkdtemp(join(tmpdir(), "tuilens-recreate-"));
+  const env = { ...process.env, TUILENS_HOME: home };
+  const ping = async () => {
+    const result = await execute(process.execPath, [cli, "ping"], { env, timeout: 12000 });
+    return (JSON.parse(result.stdout) as { data: { pid: number } }).data.pid;
+  };
+  try {
+    const first = await ping();
+    await rm(home, { recursive: true });
+    const second = await ping();
+    assert.notEqual(second, first);
+    await assertProcessExited(first);
+    assert.equal(await ping(), second);
+  } finally {
+    await execute(process.execPath, [cli, "shutdown"], { env, timeout: 5000 });
+    await rm(home, { recursive: true, force: true });
   }
 });
 
@@ -1238,19 +1365,13 @@ test("半开连接在握手超时后释放", { timeout: 15000 }, async () => {
     assert.ok(performance.now() - started >= 80);
   } finally {
     await request("shutdown", {}, { autoStart: false }).catch(() => null);
-    if (daemonPid !== null) {
-      for (let attempt = 0; attempt < 100; attempt += 1) {
-        try {
-          process.kill(daemonPid, 0);
-        } catch {
-          break;
-        }
-        await sleep(50);
-      }
-    }
     restoreEnv("TUILENS_HOME", previousHome);
     restoreEnv("TUILENS_IPC_HANDSHAKE_TIMEOUT_MS", previousHandshake);
-    await rm(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    try {
+      if (daemonPid !== null) await assertProcessExited(daemonPid);
+    } finally {
+      await rm(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    }
   }
 });
 
@@ -1269,14 +1390,7 @@ test("macOS 强杀守护进程后残留 socket 可恢复", {
   try {
     const first = await ping();
     process.kill(first.pid, "SIGKILL");
-    for (let attempt = 0; attempt < 100; attempt += 1) {
-      try {
-        process.kill(first.pid, 0);
-      } catch {
-        break;
-      }
-      await sleep(50);
-    }
+    await assertProcessExited(first.pid);
     const restarted = await ping();
     assert.notEqual(restarted.pid, first.pid);
   } finally {

@@ -88,7 +88,10 @@ WebGL 占位符抑制依赖已验证的 `@xterm/xterm 6.0.0` / `@xterm/addon-web
 22. 截图前强制刷新并校验字符网格与 PNG 尺寸；resize 后等待画布几何连续稳定。
 23. inputAndWait 发送一次输入后等待可观测条件，不自动重发；超时保留已接收证据。
 24. `doctor` 只做本地诊断，不启动 daemon；`ping` 返回运行时长和活动会话计数；
-    没有 daemon 时 `shutdown` 幂等成功。
+    没有 daemon 时 `shutdown` 幂等成功。daemon 每 2 秒检查运行目录，目录被删除或替换时关闭所有会话并退出。
+    运行中的会话、在途请求、启动任务和离线任务都会重置空闲计时。空闲连接和已退出会话不会延长
+    默认 10 分钟的空闲期（`TUILENS_DAEMON_IDLE_MS`）。每个可视化会话持有独立页面，最后一个页面释放后
+    共享的 Chromium 保留 2 分钟。期间新页面会取消回收，回收完成后新页面会按需启动 Chromium。
 25. `observe` 默认 `view:"compact"`；`full` 不裁剪文本但不含字符格，`cells` 返回完整字符格。
     样式跟踪按会话按需开启，且只有调用方确实收到完整成功的 `view:"styled"` observation（snapshot、region 校验、可选
     截图/落盘与取消检查全部通过）才提交。每次 observe 尝试有独立 `AbortController` 与调用方/关闭信号合并；controlled

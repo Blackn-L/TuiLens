@@ -78,7 +78,8 @@ Environment: TUILENS_HOME sets runtime data; TUILENS_BROWSER_PATH selects Chrome
 TUILENS_FONT_FILE pins a screenshot font file; TUILENS_FONT_FAMILY overrides the fallback stack;
 TUILENS_LANG selects en or zh-CN (default: en); TUILENS_PTY_WORKER=1 isolates node-pty;
 TUILENS_IPC_TIMEOUT_MS optionally bounds IPC waits (default: no fixed cap).
-The local IPC service starts automatically on first use. Observation has overhead and is not a zero-cost performance probe.
+The local IPC service starts on demand and exits after 10 idle minutes (TUILENS_DAEMON_IDLE_MS).
+Observation has overhead and is not a zero-cost performance probe.
 `;
 
 const HELP_ZH = `TuiLens ${VERSION} — 面向 Agent 的终端观察与操作
@@ -158,7 +159,8 @@ report <结果.json|录制.jsonl> --out <报告.html>
 TUILENS_FONT_FILE 固定截图字体文件；TUILENS_FONT_FAMILY 覆盖回退字体栈；
 TUILENS_LANG 选择 en 或 zh-CN（默认 en）；TUILENS_PTY_WORKER=1 隔离 node-pty；
 TUILENS_IPC_TIMEOUT_MS 可限制 IPC 等待（默认不设固定上限）。
-首次使用自动启动本机 IPC 服务。功能观察有开销，不能当作零开销性能探针。
+本机 IPC 服务按需启动，空闲 10 分钟后退出（TUILENS_DAEMON_IDLE_MS）。
+功能观察有开销，不能当作零开销性能探针。
 `;
 
 export function helpText(): string {

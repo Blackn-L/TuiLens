@@ -1,6 +1,8 @@
 import type { Browser } from "playwright-core";
 import { TuiLensError } from "../core/errors.js";
 
+const BROWSER_IDLE_MS = 2 * 60_000;
+
 /**
  * 跨会话共享的 Chromium 宿主。
  *
@@ -11,13 +13,14 @@ import { TuiLensError } from "../core/errors.js";
 export class BrowserHost {
   private browser: Browser | undefined;
   private pending: Promise<Browser> | undefined;
+  private closing: Promise<void> | undefined;
+  private idleTimer: NodeJS.Timeout | undefined;
   private references = 0;
   private stopped = false;
 
   /**
    * @param executablePath 显式浏览器路径
-   * @param keepAlive 为 true 时最后一个引用释放后仍保留浏览器，
-   *   让后续会话复用已启动的进程；只有 shutdown 才真正关闭。
+   * @param keepAlive 为 true 时最后一个引用释放后保留浏览器两分钟，供后续会话复用。
    */
   constructor(
     private readonly executablePath?: string,
@@ -27,31 +30,43 @@ export class BrowserHost {
   /** 取得共享浏览器并占用一个引用；调用方必须在引擎关闭时调用 release。 */
   async acquire(): Promise<Browser> {
     if (this.stopped) throw new TuiLensError("ENGINE_CLOSED", "终端引擎已关闭");
+    this.cancelIdle();
     this.references += 1;
     try {
       return await this.handle();
     } catch (error) {
-      this.references -= 1;
-      this.dropIdle();
+      this.release();
       throw error;
     }
   }
 
-  /** 释放一个引用；归零时关闭浏览器，但允许之后再次 acquire。 */
+  /** 释放最后一个引用后按宿主策略回收，之后仍可再次 acquire。 */
   release(): void {
-    this.references = Math.max(0, this.references - 1);
-    this.dropIdle();
+    if (this.references === 0) return;
+    this.references -= 1;
+    if (this.references > 0 || (!this.browser && !this.pending)) return;
+    if (!this.keepAlive) {
+      void this.dispose();
+      return;
+    }
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = undefined;
+      void this.dispose();
+    }, BROWSER_IDLE_MS);
+    this.idleTimer.unref();
   }
 
   /** 永久停止：拒绝后续 acquire，并释放当前浏览器。 */
   async shutdown(): Promise<void> {
     this.stopped = true;
+    this.cancelIdle();
     this.references = 0;
     await this.dispose();
   }
 
-  private dropIdle(): void {
-    if (this.references === 0 && !this.keepAlive) void this.dispose();
+  private cancelIdle(): void {
+    clearTimeout(this.idleTimer);
+    this.idleTimer = undefined;
   }
 
   private handle(): Promise<Browser> {
@@ -63,6 +78,8 @@ export class BrowserHost {
   }
 
   private async launch(): Promise<Browser> {
+    await this.closing;
+    if (this.stopped) throw new TuiLensError("ENGINE_CLOSED", "终端引擎已关闭");
     const { chromium } = await import("playwright-core");
     const browser = await chromium.launch({
       headless: true,
@@ -84,10 +101,11 @@ export class BrowserHost {
   private async dispose(): Promise<void> {
     // 等待正在进行的启动，避免关闭与新实例竞争。
     await this.pending?.catch(() => undefined);
-    // launch() 可能在等待期间完成；引用已归零或已永久停止时才关闭新句柄。
-    if (!this.stopped && (this.references > 0 || this.keepAlive)) return;
+    // 等待期间可能有新引用，或新一轮空闲计时已经开始。
+    if (this.references > 0 || this.idleTimer) return;
     const browser = this.browser;
     this.browser = undefined;
-    await browser?.close().catch(() => undefined);
+    if (browser) this.closing = browser.close().catch(() => undefined);
+    await this.closing;
   }
 }

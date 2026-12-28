@@ -57,9 +57,14 @@ hide/show/region captures keep their own cursor option.
 
 ## Transport and sharing
 
-- A `SessionManager` owns one lazy `BrowserHost`. Pure-text sessions never acquire a browser;
-  the first visual session starts Chromium once, and later visual sessions share it with their own
-  context and page. `shutdownEngine` runs after all sessions close, never before.
+- A `SessionManager` owns one lazy `BrowserHost`. Each visual session holds a separate context and
+  page in a shared Chromium process. The last release starts a two-minute idle timer. A new visual
+  session cancels the timer or starts a fresh process after cleanup. Pure-text sessions hold no
+  browser reference. Manager shutdown closes all sessions before awaiting browser cleanup.
+- The daemon checks the identity of its runtime directory every two seconds and shuts down if the
+  directory disappears or is replaced. Running sessions, in-flight requests, pending launches and
+  offline work reset the ten-minute idle countdown (`TUILENS_DAEMON_IDLE_MS`). Exited sessions
+  retain their last frame until reclaimed or shut down. Idle IPC connections do not extend this period.
 - `createBrowserEngine` keeps an isolated lazy host for callers that want one browser per engine.
 - `maxSessions` (default 8, `TUILENS_MAX_SESSIONS`) caps sessions plus offline replays; matrix testing needs a
   higher value. When a launch finds the budget full, the oldest exited sessions are reclaimed first; running
