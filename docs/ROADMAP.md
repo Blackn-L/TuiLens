@@ -2,7 +2,7 @@
 
 [English](ROADMAP.md) · [简体中文](zh-CN/ROADMAP.md)
 
-Current package version **<!-- package-version -->0.7.8**.
+Current package version **<!-- package-version -->0.7.9**.
 
 ## Implemented
 
@@ -40,6 +40,11 @@ Current package version **<!-- package-version -->0.7.8**.
 - xterm-aligned Headless OSC colors, complete grapheme geometry in style-aware diffs, isolated theme
   snapshots, evidence-preserving `clickText` failures and consistent `watch` timeout handling (0.7.7).
 - Pixel-aligned WebGL block glyphs, ordered visual activation and complete replay screenshots (0.7.8).
+- Automatic cleanup of idle daemons, shared browsers and temporary runtimes (0.7.9).
+
+## 0.7.9
+
+The daemon exits after ten idle minutes, configurable with `TUILENS_DAEMON_IDLE_MS`. Running sessions and pending work reset the timer. Chromium stays available for two minutes after the last visual page closes. Removing or replacing the runtime directory stops the daemon and its children. Clients can also shut down the daemon through another path to the same directory.
 
 ## 0.7.8
 

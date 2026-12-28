@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.7.9
+
+### Fixed
+
+- The daemon exits after ten idle minutes. Running sessions, pending launches, offline tasks and in-flight requests reset the timer. Set `TUILENS_DAEMON_IDLE_MS` before startup to adjust the interval.
+- Shared Chromium exits two minutes after the last visual page closes. A new visual session reuses the browser during that interval or starts it again on demand.
+- Deleting or replacing `TUILENS_HOME` now stops the old daemon and its child processes. An immediate restart waits for the old endpoint to become available.
+- Clients can reach the same daemon through directory aliases, including `/var` and `/private/var` on macOS. The shutdown and restart tests now verify that the daemon processes exit before removing their temporary directories.
+
 ## 0.7.8
 
 ### Fixed
