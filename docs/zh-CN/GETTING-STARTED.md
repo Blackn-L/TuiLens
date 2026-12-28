@@ -153,6 +153,10 @@ node dist/src/interfaces/cli.js scenario --file examples/scenario.json --html sc
 | 检查运行环境 | `tuilens doctor` 检查 Node、原生模块加载、浏览器路径、存储和后台服务元数据。发现错误时退出码为 1。上面的 CLI 示例还会实际启动一个 PTY。 |
 | 检查字体 | `tuilens probe` 会渲染固定字形并给出字体与字符格指纹。用 `TUILENS_FONT_FILE` 固定字体，用 `TUILENS_FONT_FAMILY` 指定回退字体栈。修改字体后需要重启后台服务。[字体与基准图设置](VISUAL.md) |
 
-CLI 与 MCP 使用本地后台服务。`close` 只释放指定会话。`shutdown` 会关闭该后台服务中的所有会话。需要隔离一次运行时，在启动环境中设置 `TUILENS_HOME`，默认目录是 `~/.tuilens`。可通过 `TUILENS_IPC_TIMEOUT_MS` 设置 IPC 超时。[会话生命周期与限制](ARCHITECTURE.md)
+CLI 与 MCP 按需启动本地后台服务。`close` 释放指定会话，`shutdown` 关闭所有会话并停止该服务。最后一个可视化页面关闭后，Chromium 会保留 2 分钟供后续任务复用，期间没有新页面就会退出。
+
+当没有运行中的会话、在途请求、启动任务或离线任务时，后台服务会在空闲 10 分钟后退出。已退出会话的末帧可读取到服务退出或该会话被回收为止。启动服务前可将 `TUILENS_DAEMON_IDLE_MS` 设为正整数，按毫秒调整空闲时长。`TUILENS_IPC_TIMEOUT_MS` 控制单次 IPC 等待的超时。
+
+需要隔离一次运行时，在启动环境中设置 `TUILENS_HOME`，默认目录是 `~/.tuilens`。删除或替换此目录会停止对应的后台服务，并关闭仍在运行的会话。[会话生命周期与限制](ARCHITECTURE.md)
 
 消息默认使用英文。PowerShell 可执行 `$env:TUILENS_LANG = "zh-CN"`，Bash 或 Zsh 可执行 `export TUILENS_LANG=zh-CN` 切换到简体中文。MCP 工具描述的语言可在客户端环境变量中设置。结构化错误包含 `messageEn` 和 `messageZh`，`message` 使用当前语言。

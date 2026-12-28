@@ -154,6 +154,10 @@ If `EBUSY` persists, allow the daemon process to exit before retrying the instal
 | Check setup | `tuilens doctor` checks Node, native module loading, browser discovery, storage and daemon metadata. It exits with code 1 on an error. The CLI exercise above also tests a real PTY. |
 | Check fonts | `tuilens probe` renders fixed glyphs and reports the font/grid fingerprint. Use `TUILENS_FONT_FILE` to pin a font and `TUILENS_FONT_FAMILY` for fallbacks. Restart the daemon after changing capture fonts. [Font and baseline settings](VISUAL.md) |
 
-The CLI and MCP use a local daemon. `close` releases one session. `shutdown` closes every session on that daemon. To isolate a run, set `TUILENS_HOME` in the launching environment (default `~/.tuilens`). `TUILENS_IPC_TIMEOUT_MS` optionally bounds IPC waits. [Session lifecycle and limits](ARCHITECTURE.md)
+The CLI and MCP start a local daemon on demand. `close` releases one session. `shutdown` closes all its sessions and stops the daemon. Chromium exits two minutes after the last visual page closes unless another page needs it.
+
+The daemon exits after ten minutes with no running sessions, pending requests, launches or offline tasks. You can still read the last frame of an exited session until the daemon exits or the session is reclaimed. Set `TUILENS_DAEMON_IDLE_MS` to a positive integer in milliseconds before starting the daemon to change this interval. `TUILENS_IPC_TIMEOUT_MS` limits individual IPC waits.
+
+To isolate a run, set `TUILENS_HOME` in the launching environment (default `~/.tuilens`). Deleting or replacing this directory stops its daemon, including any running sessions. [Session lifecycle and limits](ARCHITECTURE.md)
 
 Messages default to English. For Simplified Chinese, use `$env:TUILENS_LANG = "zh-CN"` in PowerShell or `export TUILENS_LANG=zh-CN` in Bash or Zsh. Set it in the MCP client's environment for localized tool descriptions. Structured errors expose `messageEn` and `messageZh`, with `message` in the active language.

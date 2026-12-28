@@ -213,7 +213,7 @@ export async function createVisualPageEngine(options: BrowserEngineOptions): Pro
  */
 export function createVisualEngineFactory(executablePath?: string) {
   const resolved = resolveBrowserExecutable(executablePath);
-  // 共享宿主保活：会话之间复用同一进程，只有管理器关闭时才真正释放。
+  // 最后一个页面关闭后短暂保留共享进程，供连续的视觉任务复用。
   const host = new BrowserHost(resolved, true);
   const factory = ((options: BrowserEngineOptions) => createEngine(options, host)) as EngineFactory & {
     shutdown(): Promise<void>;
@@ -363,7 +363,7 @@ async function createEngine(options: BrowserEngineOptions, shared?: BrowserHost)
     }
     // 启动失败只归还本次引用；共享浏览器可能仍有其他会话在用。
     if (ownsHost) await host.shutdown();
-    else host.release();
+    else if (browser) host.release();
     if (error instanceof TuiLensError) throw error;
     throw new TuiLensError(
       "BROWSER_START_FAILED",

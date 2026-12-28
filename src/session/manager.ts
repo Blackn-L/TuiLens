@@ -598,6 +598,15 @@ export class SessionManager {
     return [...this.sessions.values()].map((entry) => entry.session.info());
   }
 
+  /** 已退出会话仍能读取末帧，但不应永久阻止 daemon 空闲退出。 */
+  hasActiveWork(): boolean {
+    if (this.pendingLaunches.size > 0 || this.offline.size > 0) return true;
+    for (const entry of this.sessions.values()) {
+      if (entry.operations > 0 || entry.session.info().status === "running") return true;
+    }
+    return false;
+  }
+
   listOwned(ownerId: string | undefined, includeAll = false): SessionInfo[] {
     const sessions: SessionInfo[] = [];
     for (const entry of this.sessions.values()) {
