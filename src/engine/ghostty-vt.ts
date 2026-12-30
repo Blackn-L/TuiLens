@@ -98,10 +98,15 @@ function readCellLayout(api: GhosttyExports) {
 let compiled: WebAssembly.Module | undefined;
 let layout: ReturnType<typeof readCellLayout> | undefined;
 
-function instantiate(): GhosttyExports {
+/** Share the compiled module across terminals and visual width queries, never their mutable memory. */
+export function ghosttyModule(): WebAssembly.Module {
   // Resolve relative to the installed package even in a separate tsc --outDir or a different cwd.
   compiled ??= new WebAssembly.Module(readFileSync(new URL(import.meta.resolve("#ghostty-vt"))));
-  const api = new WebAssembly.Instance(compiled).exports as GhosttyExports;
+  return compiled;
+}
+
+function instantiate(): GhosttyExports {
+  const api = new WebAssembly.Instance(ghosttyModule()).exports as GhosttyExports;
   layout ??= readCellLayout(api);
   return api;
 }

@@ -18,6 +18,7 @@ import type {
 } from "../core/types.js";
 import { BrowserHost } from "./browser-host.js";
 import { initializeBrowserRuntime } from "./browser-runtime.js";
+import { installVisualWidths, visualWidths } from "./visual-widths.js";
 import { assertDimensions } from "./vt-core.js";
 import { DEFAULT_TERMINAL_THEME } from "./theme.js";
 import { unpackGrid } from "./snapshot-codec.js";
@@ -330,6 +331,7 @@ async function createEngine(options: BrowserEngineOptions, shared?: BrowserHost)
     }
     await page.addScriptTag({ path: terminalModule });
     await page.addScriptTag({ path: addonModule });
+    await page.evaluate(installVisualWidths, visualWidths());
     if (graphics.sixel || graphics.iterm) {
       await page.addScriptTag({ path: require.resolve("@xterm/addon-image") });
     }

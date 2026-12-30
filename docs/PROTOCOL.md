@@ -112,6 +112,11 @@ the retry limits still apply. A session exit ends the watch. Authentication fail
 replacement, remote errors and exhausted retries end it with an error. Timeout and Ctrl+C
 end it with one `{ "stopped": true, "frames": … }` result.
 
+If the daemon starts with a very short `TUILENS_IPC_TIMEOUT_MS`, it can close an idle
+connection while the session is still running. Repeated idle disconnects can exhaust the
+retry budget and end `watch` with `IPC_CLOSED` before it receives the exit event. Leave the
+variable unset for quiet sessions and use `watch --timeout` to limit the total wait.
+
 Compact mode emits complete snapshots and skips unchanged frame IDs. In events mode the CLI
 prints one line per interruption, even when several attempts fail before a snapshot arrives:
 
@@ -416,6 +421,10 @@ Mouse actions require negotiated character SGR; drag requires motion reporting.
 Conditions are ANDed. Text count is computed after style/region filtering.
 `afterFrameId` requires newer applied state. `size` only observes terminal dimensions;
 add a visible layout condition after resize. `stable` compares characters and styles, not image pixels.
+
+On Windows, ConPTY can redraw its own viewport after a resize. If you shrink the window
+and then increase its height, lines that scrolled out of view may stay off screen.
+Capture any lines you need before shrinking the window.
 
 ## Input confirmation
 

@@ -97,6 +97,10 @@ IPC 断开后，CLI 以原身份重新订阅同一会话，核对原端点、令
 鉴权失败、daemon 更换、服务端报错或重试耗尽时返回错误。超时或 Ctrl+C 以一条
 `{ "stopped": true, "frames": … }` 结果结束。
 
+如果 daemon 启动时的 `TUILENS_IPC_TIMEOUT_MS` 设得很短，会话仍在运行时空闲连接就可能被关闭。
+反复断开会耗尽重试次数，导致 `watch` 在收到退出事件前报 `IPC_CLOSED`。
+对长时间没有输出的会话，建议保留该变量的默认值（不设置），用 `watch --timeout` 限制总等待时间。
+
 compact 模式输出完整快照，跳过帧号相同的画面。events 模式下，CLI 每次中断输出一行缺口提示，
 在收到快照前连续重试失败也只提示一次：
 
@@ -357,6 +361,9 @@ wait 可组合 text、stable、size、exited，全部条件同时成立才成功
 text 支持 region、style、count；afterFrameId 要求已应用状态比指定帧更新。
 resize 后仅 size 条件不够，应加入新位置的可见内容条件。
 stable 比较字符和样式，不比较图片像素。
+
+在 Windows 上，ConPTY 可能在调整尺寸后重绘自己的视口。先缩小窗口再增加行数时，
+已滚出视口的内容可能不会自动回到屏幕。如需保留这些行，请在缩小窗口前获取快照。
 
 ## 输入确认
 

@@ -37,6 +37,15 @@ and handles standard replies under the resolved terminal profile.
 explicit `dom`/`webgl` or enabled image protocols. Otherwise the first screenshot, visual comparison
 requiring capture, paint or glyph measurement activates it. The browser can supply Kitty graphics
 replies and size reports that depend on rendering.
+
+On the first visual request, Node queries the bundled libghostty-vt Unicode functions for
+cell widths and grapheme properties. It caches the resulting ranges and passes them to each
+page. DOM and WebGL use the same xterm.js Unicode provider for live output and replay. The
+page filters isolated zero-width code points after VT parsing, so they cannot advance the
+cursor or wrap a padded row. Marks that extend a preceding cell stay with that cell, even
+across writes. The print hook uses xterm.js 6 internals. Run `tests/vt-visual-width.test.ts`
+when upgrading xterm.js, its Unicode addon or libghostty-vt.
+
 When the lazy visual layer activates, `selectVisualRenderer` requests WebGL for omitted, `headless` and
 `webgl` renderer settings; only explicit `dom` forces DOM. WebGL uses whole-cell geometry for block and
 line-drawing characters, avoiding the per-glyph antialiasing seams of the DOM renderer. If the WebGL

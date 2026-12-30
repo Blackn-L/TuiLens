@@ -12,6 +12,14 @@ libghostty-vt 1.1.0 WASM。`GhosttyVt` 适配器实现内部 `VtCore` 接口，�
 `VisualRenderer` 在 Chromium 中运行 xterm.js（`@xterm/xterm`）与图片插件。launch 显式请求
 `dom`/`webgl` 或启用图片协议时立即创建视觉层，否则在首次截图、需要截图的视觉比较、paint
 或字形测量时按需创建。浏览器还可提供 Kitty 图形应答和依赖实际绘制的尺寸报告。
+
+首次创建视觉层时，Node 通过随包 libghostty-vt 的 Unicode 接口查询格宽与字素属性，
+把结果按码位区间缓存后传给每个页面。DOM 和 WebGL 在实时输出与回放时使用同一个
+xterm.js Unicode 提供器。页面在 VT 解析后处理正文，孤立的零宽码位不会推动光标，
+也不会让补满空格的行多折一行。能与前一格组合的标记会保留在原格内，跨块写入时同样有效。
+这段逻辑依赖 xterm.js 6 的内部打印接口，升级 xterm.js、Unicode 插件或 libghostty-vt
+时需重跑 `tests/vt-visual-width.test.ts`。
+
 懒加载视觉层激活时，`selectVisualRenderer` 对缺省、`headless`
 与 `webgl` 请求一律优先 WebGL，只有显式 `dom` 强制 DOM。WebGL 对块字符与线框使用整格几何绘制，
 避免 DOM renderer 逐字形抗锯齿产生的格间暗缝；WebGL addon 缺失或上下文创建失败时自动回退 DOM。

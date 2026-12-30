@@ -176,6 +176,7 @@ export async function initializeBrowserRuntime(options: RuntimeOptions): Promise
   });
   terminal.loadAddon(new host.UnicodeGraphemesAddon.UnicodeGraphemesAddon());
   terminal.unicode.activeVersion = "15-graphemes";
+  const widthListener = host.__tuilensInstallWidths(terminal);
   const container = document.querySelector<HTMLElement>("#terminal");
   if (!container) throw new Error("Terminal container is missing");
   terminal.open(container);
@@ -323,6 +324,7 @@ export async function initializeBrowserRuntime(options: RuntimeOptions): Promise
     }
   }
   const listeners = [
+    widthListener,
     terminal.onData((data) => {
       void host.__tuilensData(data);
     }),
