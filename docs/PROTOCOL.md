@@ -96,6 +96,51 @@ A local timeout classifies the outcome first as above, and an aborted watch sign
 `mark` is an ID-based method: `{ id, name, label?, data? }` returns `{ atMs }`. It writes a bounded marker
 into an active recording. Live event subscribers receive the marker even when recording is off.
 
+### CLI watch recovery and control
+
+`launch` returns a session ID once the process starts. For automation, use `wait <id> --text READY`
+with the application's actual prompt before sending input. A running snapshot confirms that
+`watch --control` has attached to the session. The application may still be initializing.
+
+If the IPC connection drops, the CLI resubscribes to the same session with the same identity.
+It checks the original endpoint, token and daemon PID and never starts a daemon or recreates a PTY.
+The retry delays are 75, 150 and 300 ms. A recovered stream must stay connected for 10 seconds
+after its first snapshot to reset that budget. Each recovery attempt has 5 seconds to receive
+a snapshot, including authentication. A positive `--timeout` covers the entire watch including
+backoff and handshakes. Each subscription receives only the remaining time. With `--timeout 0`
+the retry limits still apply. A session exit ends the watch. Authentication failures, daemon
+replacement, remote errors and exhausted retries end it with an error. Timeout and Ctrl+C
+end it with one `{ "stopped": true, "frames": … }` result.
+
+Compact mode emits complete snapshots and skips unchanged frame IDs. In events mode the CLI
+prints one line per interruption, even when several attempts fail before a snapshot arrives:
+
+```jsonl
+{"ok":true,"data":{"event":"gap","type":"gap","reason":"ipc_disconnect"}}
+```
+
+Raw events in the gap cannot be counted or replayed. The daemon's existing `dropped` event
+still counts queue overflow. On recovery, `data.event` is `"frame"` on the first complete
+compact observation, with `data.session`, `data.snapshot` and `data.screenshot: null`, even if
+its frame ID matches the previous screen. `--no-output` also suppresses this snapshot.
+Input redaction and event filters persist across subscriptions.
+
+Once resubscribed, the CLI streams raw events even while a synchronized frame is pending.
+Events can arrive between `gap` and `frame`, and the process can exit before a complete frame
+is available. Replace the local screen with the recovery snapshot, then apply only the
+`output` and `resize` events that follow it. The snapshot already includes earlier screen
+changes, including PTY output buffered when the subscription began.
+
+`--control` requires a TTY. Before the first running snapshot it buffers up to 512 chunks
+or 64 KiB of UTF-8, whichever comes first, then sends them in order, one request at a time.
+While paste mode is unknown it discards bracketed pastes and multi-character chunks containing
+CR or LF. A single Enter is a key. Once the mode is known, live input passes through as
+`raw` (pending queue up to 512 chunks or 1 MiB, subject to normal request limits).
+Overflow stops watch and clears the queue. Disconnect, cancellation and failure discard pending
+input, including incomplete pastes. Keys typed during recovery are ignored until a fresh running
+snapshot arrives. The CLI never retries an input, even when its acknowledgement was lost.
+Ctrl+C detaches locally and leaves the session running.
+
 ## Recording export
 
 `exportRecording` is a local file method:

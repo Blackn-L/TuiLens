@@ -2,6 +2,7 @@
 import { parseArgs } from "node:util";
 import { assertDistinctFiles } from "../core/file-identity.js";
 import { helpText } from "./cli-help.js";
+import { watchCli } from "./cli-watch.js";
 import { writeJunit, writeHtml, runReport } from "./cli-reports.js";
 import { parseCommandOptions, readOptionalInteger, runExport, normalizeMethod } from "./cli-options.js";
 import { errorRecord, TuiLensError } from "../core/errors.js";
@@ -490,7 +491,7 @@ async function main(): Promise<void> {
   if (data && typeof data === "object" && "pass" in data && data.pass === false) process.exitCode = 1;
 }
 
-/** 只读实时观察：每个变化帧输出一行 JSONL，不发送输入，也不会自动关闭会话。 */
+/** 默认只读；人工接管仅由 --control 显式开启。 */
 async function runWatch(
   id: string | undefined,
   intervalValue: string | undefined,
@@ -506,7 +507,7 @@ async function runWatch(
   }
   const interval = Number(intervalValue ?? 250);
   const timeout = Number(timeoutValue ?? 0);
-  if (!Number.isFinite(interval) || interval < 50 || interval > 60_000) {
+  if (!Number.isInteger(interval) || interval < 50 || interval > 60_000) {
     throw new TuiLensError(
       "INVALID_ARGUMENT",
       "watch interval 必须在 50～60000 ms 之间",
@@ -514,7 +515,7 @@ async function runWatch(
       "watch interval must be between 50 and 60000 ms."
     );
   }
-  if (!Number.isFinite(timeout) || timeout < 0 || timeout > 86_400_000) {
+  if (!Number.isInteger(timeout) || timeout < 0 || timeout > 86_400_000) {
     throw new TuiLensError(
       "INVALID_ARGUMENT",
       "watch timeout 必须在 0～86400000 ms 之间",
@@ -539,88 +540,18 @@ async function runWatch(
       "--mode must be compact or events."
     );
   }
-  const abort = new AbortController();
-  const stop = (): void => abort.abort();
-  process.once("SIGINT", stop);
-  let detachInput: (() => void) | undefined;
-  let forwarding: Promise<void> = Promise.resolve();
-  if (control) {
-    process.stdin.setRawMode(true);
-    process.stdin.resume();
-    const forward = (chunk: Buffer | string): void => {
-      const data = Buffer.isBuffer(chunk) ? chunk.toString("utf8") : chunk;
-      const controlAt = data.indexOf("\u0003");
-      const payload = controlAt < 0 ? data : data.slice(0, controlAt);
-      if (payload) {
-        forwarding = forwarding
-          .then(() => request("input", { id, action: { type: "raw", data: payload } }, { signal: abort.signal }))
-          .then(
-            () => {},
-            () => undefined
-          );
-      }
-      // Ctrl+C 在这个模式里用于脱离，而不是送给被测程序。
-      if (controlAt >= 0) abort.abort();
-    };
-    process.stdin.on("data", forward);
-    detachInput = () => {
-      process.stdin.off("data", forward);
-      process.stdin.setRawMode(false);
-      process.stdin.pause();
-    };
-  }
-  let lastFrame = -1;
-  let frames = 0;
-  let stoppedPrinted = false;
-  const stopped = (): void => {
-    if (stoppedPrinted) return;
-    stoppedPrinted = true;
-    process.stdout.write(JSON.stringify({ ok: true, data: { stopped: true, frames } }) + "\n");
-  };
-  try {
-    await request(
-      "watch",
-      {
-        id,
-        intervalMs: interval,
-        ...(timeout > 0 ? { timeoutMs: timeout } : {}),
-        ...(mode === "compact" ? {} : { mode }),
-        ...(noOutput ? { includeOutput: false } : {}),
-        ...(noInput ? { includeInput: false } : {}),
-        ...(includeInputText ? { includeInputText: true } : {}),
-      },
-      {
-        signal: abort.signal,
-        onEvent: (event, data) => {
-          if (mode === "events") {
-            // 服务端已按事件真实类型分发：output/input/resize/marker/dropped/exit/frame。
-            process.stdout.write(JSON.stringify({ ok: true, data: { event, ...(data as object) } }) + "\n");
-            return;
-          }
-          if (event !== "frame") return;
-          const observation = data as {
-            snapshot: { frameId: number };
-            session: { status?: "running" | "exited" | "closed" };
-          };
-          if (observation.snapshot.frameId === lastFrame) return;
-          lastFrame = observation.snapshot.frameId;
-          frames += 1;
-          process.stdout.write(JSON.stringify({ ok: true, data }) + "\n");
-        },
-      }
-    );
-    stopped();
-  } catch (error) {
-    if (abort.signal.aborted) {
-      stopped();
-      return;
-    }
-    throw error;
-  } finally {
-    process.removeListener("SIGINT", stop);
-    detachInput?.();
-    await forwarding;
-  }
+  await watchCli(
+    {
+      id,
+      intervalMs: interval,
+      ...(mode === "compact" ? {} : { mode }),
+      ...(noOutput ? { includeOutput: false } : {}),
+      ...(noInput ? { includeInput: false } : {}),
+      ...(includeInputText ? { includeInputText: true } : {}),
+    },
+    timeout,
+    control
+  );
 }
 
 function parseRegion(value: string) {

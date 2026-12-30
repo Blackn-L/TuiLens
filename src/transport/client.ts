@@ -34,9 +34,18 @@ const ACQUISITION_CLEANUP_TIMEOUT_MS = 20_000;
 
 export type IpcEventHandler = (event: IpcEventName, data: unknown) => void;
 
+/** Wire errors are definitive, even if the daemon reports a transport-like error code. */
+class RemoteError extends TuiLensError {}
+
+export function isWatchDisconnect(error: unknown): boolean {
+  return !(error instanceof RemoteError) && isDaemonUnavailable(error);
+}
+
 export interface RequestOptions {
   /** Wire ID retained by the MCP adapter for cancellation after a successful acquisition. */
   acquisitionId?: ReturnType<typeof randomUUID>;
+  /** Wire ID of a watch subscription. Its input may only use the same live stream. */
+  watchId?: ReturnType<typeof randomUUID>;
   autoStart?: boolean;
   signal?: AbortSignal;
   timeoutMs?: number;
@@ -320,6 +329,7 @@ interface AuthWaiter {
 }
 
 export class IpcClient {
+  private watchIdentity?: { token?: string; socket?: string; pid?: number };
   private socket: Socket | null = null;
   private buffer = "";
   private authenticated = false;
@@ -336,6 +346,13 @@ export class IpcClient {
     private readonly ownerId?: string
   ) {}
 
+  /** A watch owns its pipe. A new daemon at the same path cannot own the watched PTY. */
+  static forWatch(ownerId?: string): IpcClient {
+    const client = new IpcClient(runtimePaths(), undefined, ownerId);
+    client.watchIdentity = {};
+    return client;
+  }
+
   async call(method: Method, params: unknown, options: RequestOptions = {}): Promise<unknown> {
     if (options.signal?.aborted) throw abortError(options.signal);
     const controlled = new AbortController();
@@ -350,7 +367,13 @@ export class IpcClient {
         ? setTimeout(() => controlled.abort(new TuiLensError("IPC_TIMEOUT", "本机服务响应超时")), timeoutMs)
         : null;
     try {
-      await this.ensureConnected(controlled.signal);
+      if (method === "input" && options.watchId !== undefined) {
+        if (!this.inflight.get(options.watchId)?.onEvent) {
+          throw new TuiLensError("IPC_CLOSED", "watch 已断开");
+        }
+      } else {
+        await this.ensureConnected(controlled.signal);
+      }
       const socket = this.socket;
       if (!socket || !this.authenticated || socket.destroyed) {
         throw new TuiLensError("DAEMON_UNAVAILABLE", "本机服务连接不可用");
@@ -359,7 +382,7 @@ export class IpcClient {
       if (this.inflight.size >= MAX_INFLIGHT_PER_CONNECTION) {
         throw new TuiLensError("TOO_MANY_INFLIGHT", "单连接在途请求超过 64 个");
       }
-      const id = options.acquisitionId ?? randomUUID();
+      const id = (method === "watch" ? options.watchId : options.acquisitionId) ?? randomUUID();
       let requestFrame: string;
       try {
         requestFrame = encodeFrame({
@@ -563,13 +586,19 @@ export class IpcClient {
       try {
         const { token, socket } = await this.readEndpoint();
         if (signal.aborted) throw abortError(signal);
+        const identity = this.watchIdentity;
+        if (identity?.token !== undefined && (identity.token !== token || identity.socket !== socket)) {
+          throw new TuiLensError("SESSION_CLOSED", "原 watch 服务已更换");
+        }
         await this.connectOnce(socket, token, signal);
+        if (identity) Object.assign(identity, { token, socket });
         return;
       } catch (error) {
         lastError = error;
         this.resetConnection();
         if (signal.aborted) throw abortError(signal);
-        if (attempt === 0 && errorCode(error) === "UNAUTHORIZED") continue;
+        if (this.watchIdentity && error instanceof RemoteError) throw error;
+        if (!this.watchIdentity && attempt === 0 && errorCode(error) === "UNAUTHORIZED") continue;
         throw this.normalizeConnectError(error);
       }
     }
@@ -734,6 +763,13 @@ export class IpcClient {
         this.authWaiter.reject(scopedProtocolError());
         return;
       }
+      if (this.watchIdentity) {
+        if (this.watchIdentity.pid !== undefined && this.watchIdentity.pid !== frame.daemonPid) {
+          this.authWaiter.reject(new TuiLensError("SESSION_CLOSED", "原 watch 服务已更换"));
+          return;
+        }
+        this.watchIdentity.pid = frame.daemonPid;
+      }
       this.authenticated = true;
       this.authWaiter.resolve();
       this.updateIdleState();
@@ -744,7 +780,7 @@ export class IpcClient {
         this.authWaiter.reject(scopedProtocolError());
         return;
       }
-      const error = new TuiLensError(
+      const error = new RemoteError(
         frame.error.code,
         frame.error.messageZh || frame.error.message,
         frame.error.details,
@@ -777,7 +813,7 @@ export class IpcClient {
       const error = frame.error;
       this.completePending(
         pending,
-        new TuiLensError(
+        new RemoteError(
           error?.code ?? "REMOTE_ERROR",
           error?.messageZh || error?.message || "操作失败",
           error?.details,

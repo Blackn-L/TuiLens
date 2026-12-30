@@ -386,6 +386,11 @@ export async function initializeBrowserRuntime(options: RuntimeOptions): Promise
     })
   );
   listeners.push(
+    terminal.parser.registerCsiHandler({ intermediates: "!", final: "p" }, () => {
+      // DECSTR 使 xterm 重新显示光标，WebGL 截图需要同步恢复隐藏处理。
+      cursorVisible = true;
+      return false;
+    }),
     terminal.parser.registerEscHandler({ final: "c" }, () => {
       mouseEncoding = "legacy";
       cursorVisible = true;
@@ -952,6 +957,10 @@ export async function initializeBrowserRuntime(options: RuntimeOptions): Promise
       );
     },
     resize: (cols, rows) => {
+      // 无回滚区时同时缩窄、增高，xterm 重排可能让光标越过末行。先预留一行再裁到目标高度。
+      if (options.scrollback === 0 && rows > terminal.rows && cols < terminal.cols) {
+        terminal.resize(cols, rows + 1);
+      }
       terminal.resize(cols, rows);
       paintRequested = true;
     },

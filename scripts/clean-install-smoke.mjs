@@ -49,22 +49,47 @@ try {
     stdio: "inherit",
   });
 
-  const installedVersion = execFileSync(
-    process.execPath,
-    ["--input-type=module", "--eval", "import('tuilens').then((module) => process.stdout.write(module.VERSION))"],
-    { cwd: consumer, encoding: "utf8" }
-  );
-  const packageJson = JSON.parse(
-    execFileSync(
-      process.execPath,
-      [
-        "--input-type=module",
-        "--eval",
-        "import('node:fs/promises').then(async ({ readFile }) => process.stdout.write(await readFile('node_modules/tuilens/package.json', 'utf8')))",
-      ],
-      { cwd: consumer, encoding: "utf8" }
-    )
-  );
+  const packageDir = join(consumer, "node_modules", "tuilens");
+  const packageJson = JSON.parse(await readFile(join(packageDir, "package.json"), "utf8"));
+  if (Object.hasOwn(packageJson.dependencies, "@xterm/headless")) {
+    throw new Error("Installed tuilens still declares @xterm/headless as a production dependency");
+  }
+  await access(join(packageDir, "vendor", "ghostty-vt", "ghostty-vt.wasm"));
+
+  // 在消费者目录通过公开入口实例化核心，实际走完安装包内 WASM 的加载、解析与释放。
+  const headlessSmoke = String.raw`
+    import assert from "node:assert/strict";
+    import { createRequire } from "node:module";
+    import { sep } from "node:path";
+    import { HeadlessTerminalCore, VERSION } from "tuilens";
+
+    const core = new HeadlessTerminalCore({ cols: 8, rows: 2, onData() {} });
+    try {
+      assert.equal(core.renderer, "headless");
+      await core.write("\x1b[1;38;2;18;52;86m界🙂\x1b[0m!");
+      const frame = core.snapshot(1, { cells: true });
+      assert.equal(frame.lines[0], "界🙂!");
+      const row = frame.cells[0];
+      assert.deepEqual(row.slice(0, 5).map(({ text, width }) => [text, width]), [
+        ["界", 2], ["", 0], ["🙂", 2], ["", 0], ["!", 1],
+      ]);
+      for (const cell of [row[0], row[2]]) {
+        assert.equal(cell.fg, "#123456");
+        assert.equal(cell.bold, true);
+      }
+      assert.equal(row[4].bold, false);
+    } finally {
+      await core.close();
+    }
+    assert.throws(() => core.snapshot(2), { code: "ENGINE_CLOSED" });
+    const loaded = Object.keys(createRequire(import.meta.url).cache);
+    assert.ok(!loaded.some((path) => path.includes(sep + "playwright-core" + sep)), "Headless SDK loaded Playwright");
+    process.stdout.write(VERSION);
+  `;
+  const installedVersion = execFileSync(process.execPath, ["--input-type=module", "--eval", headlessSmoke], {
+    cwd: consumer,
+    encoding: "utf8",
+  });
   if (installedVersion !== packageJson.version) {
     throw new Error(`Installed VERSION ${installedVersion} does not match package.json ${packageJson.version}`);
   }
@@ -82,9 +107,9 @@ try {
   if (testingExports.trim()) {
     throw new Error(`tuilens/testing is missing runtime exports: ${testingExports.trim()}`);
   }
-  await access(join(consumer, "node_modules", "tuilens", "dist", "src", "testing", "index.d.ts"));
+  await access(join(packageDir, "dist", "src", "testing", "index.d.ts"));
 
-  const cli = join(consumer, "node_modules", "tuilens", "dist", "src", "interfaces", "cli.js");
+  const cli = join(packageDir, "dist", "src", "interfaces", "cli.js");
   const printed = execFileSync(process.execPath, [cli, "--version"], { cwd: consumer, encoding: "utf8" }).trim();
   if (printed !== packageJson.version) throw new Error(`CLI --version returned ${printed}`);
 

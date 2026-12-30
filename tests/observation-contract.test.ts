@@ -6,6 +6,7 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { SessionManager, createBrowserEngine, findText } from "../src/index.js";
 import { visualOptionsSchema } from "../src/core/protocol.js";
+import { createVisualEngineFactory } from "../src/engine/visual-renderer.js";
 
 async function session(t: TestContext, script: string) {
   const artifactDir = await mkdtemp(join(tmpdir(), "tuilens-observe-"));
@@ -39,6 +40,45 @@ test("a timeout on a text-only session leaves rendering headless", async (t) => 
   assert.equal(manager.list()[0]?.renderer, "headless");
   const require = createRequire(import.meta.url);
   assert.ok(!require.cache[require.resolve("playwright-core")]);
+});
+
+test("a stale browser path only fails visual requests and leaves the live PTY usable", async (t) => {
+  const previous = process.env.TUILENS_BROWSER_PATH;
+  const missing = join(process.execPath, "missing-browser");
+  process.env.TUILENS_BROWSER_PATH = missing;
+  try {
+    const { manager, id } = await session(
+      t,
+      "process.stdin.setRawMode(true);process.stdin.once('data',()=>console.log('AFTER'));console.log('READY 中文')"
+    );
+    await manager.wait(id, { conditions: [{ kind: "text", text: "READY 中文" }] });
+    assert.deepEqual((await manager.find(id, "中文"))[0]?.region, { x: 6, y: 0, width: 4, height: 1 });
+
+    // A manager keeps its original configuration even if the environment changes before the first screenshot.
+    process.env.TUILENS_BROWSER_PATH = join(process.execPath, "other-browser");
+    await assert.rejects(manager.observe(id, { screenshot: true }), {
+      code: "BROWSER_NOT_FOUND",
+      details: { path: missing },
+    });
+    await manager.input(id, { type: "text", text: "x" });
+    const after = await manager.wait(id, { conditions: [{ kind: "text", text: "AFTER" }] });
+    assert.equal(after.observation.session.renderer, "headless");
+    assert.equal((await manager.find(id, "AFTER")).length, 1);
+
+    const options = { cols: 20, rows: 4, executablePath: missing, onData() {} };
+    const failure = { code: "BROWSER_NOT_FOUND", details: { path: missing } };
+    await assert.rejects(createBrowserEngine({ ...options, renderer: "dom" }), failure);
+    await assert.rejects(createBrowserEngine({ ...options, graphics: { kitty: true } }), failure);
+  } finally {
+    if (previous === undefined) delete process.env.TUILENS_BROWSER_PATH;
+    else process.env.TUILENS_BROWSER_PATH = previous;
+  }
+});
+
+test("shutting down an unused visual factory prevents its first browser lookup", async () => {
+  const factory = createVisualEngineFactory(join(process.execPath, "missing-browser"));
+  await factory.shutdown();
+  await assert.rejects(factory({ cols: 20, rows: 4, onData() {} }), { code: "ENGINE_CLOSED" });
 });
 
 test("an out-of-bounds region cannot satisfy a negative text condition", async (t) => {

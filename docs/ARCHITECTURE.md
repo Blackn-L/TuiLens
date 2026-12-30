@@ -7,7 +7,7 @@
 | Directory | Responsibility |
 | --- | --- |
 | `src/core` | Public types, protocol schemas, input encoding, locators, validation, bounded reads, error catalog |
-| `src/engine` | Browser-free `@xterm/headless` core, lazy browser visual layer, shared browser host, image decoding, viewport capture |
+| `src/engine` | Browser-free libghostty-vt WASM core, lazy xterm.js visual layer, shared browser host, image decoding, viewport capture |
 | `src/profiles` | Built-in terminal presets, JSON profile inheritance, capability/reply resolution |
 | `src/session` | PTY lifecycle, optional PTY worker, ordered output, observation barriers, waits and resource limits |
 | `src/recording` | Bounded versioned journals and offline replay |
@@ -24,10 +24,19 @@
 Interfaces delegate to the same application service. Protocol schemas are in core;
 scenarios do not import CLI implementations. `TerminalEngine` is the replaceable engine contract.
 
-Every session starts with a browser-free `TerminalCore` backed by `@xterm/headless`. It owns ordered
-VT parsing, frame state, scrollback, text probes and terminal replies. `VisualRenderer` wraps Chromium,
-the xterm.js DOM/WebGL surface and image addons; it is created only when launch explicitly requests
-`dom`/`webgl`, an image protocol is enabled, or a screenshot/visual comparison/paint is requested.
+Each built-in session starts with a `HeadlessTerminalCore` in Node.js. The package ships the official
+libghostty-vt 1.1.0 WASM binary in `vendor/ghostty-vt/` and resolves it locally via `#ghostty-vt`.
+The `GhosttyVt` adapter implements the internal `VtCore` interface. It compiles the module on first
+use and creates a separate WASM instance for each terminal. That instance is the sole authority for
+the terminal's VT state. The headless core processes output in order and supplies the screen,
+scrollback, cursor and modes used for observations, text probes and input guards.
+The Node.js `VtProtocol` layer tracks protocol extensions, routes OSC sequences to the headless core
+and handles standard replies under the resolved terminal profile.
+
+`VisualRenderer` runs xterm.js (`@xterm/xterm`) and image addons in Chromium. It starts at launch for
+explicit `dom`/`webgl` or enabled image protocols. Otherwise the first screenshot, visual comparison
+requiring capture, paint or glyph measurement activates it. The browser can supply Kitty graphics
+replies and size reports that depend on rendering.
 When the lazy visual layer activates, `selectVisualRenderer` requests WebGL for omitted, `headless` and
 `webgl` renderer settings; only explicit `dom` forces DOM. WebGL uses whole-cell geometry for block and
 line-drawing characters, avoiding the per-glyph antialiasing seams of the DOM renderer. If the WebGL
@@ -39,10 +48,11 @@ the engine's `renderer` is a live getter, and Node re-runs viewport sizing for t
 `screenshot()` synchronizes the actual page renderer and awaits that recovery before capturing. DOM
 remains both the explicit escape hatch and the fallback backend.
 
-When activated mid-session, `VisualRenderer` replays the bounded output ring (4 MiB by default), waits
-for two painted frames, then remains synchronized by receiving future writes and resizes. The engine
-reports `headless`, `dom` or `webgl` from live state, and sets `visualSyncDegraded` if replay history
-was truncated. Screenshot cursor hiding and Kitty graphics work under both backends: WebGL hides the
+When activated mid-session, `VisualRenderer` replays retained output and resize events (4 MiB by
+default, up to 8192 events), waits for two painted frames, then receives subsequent writes and resizes
+in order. The engine reports `headless`, `dom` or `webgl` from live state. Truncated replay history sets
+`visualSyncDegraded` because the browser may lack earlier drawing state. Screenshot cursor hiding
+and Kitty graphics work under both backends: WebGL hides the
 cursor through a temporary unfocused `none` cursor style, suppresses Kitty placeholder glyphs before
 rasterization, and composites negative-z Kitty placements beneath the WebGL canvas content. That
 placeholder suppression wraps the private `GlyphRenderer.updateCell` of the verified
@@ -72,10 +82,9 @@ hide/show/region captures keep their own cursor option.
 
 ## Snapshot codec
 
-The browser-free core reads `TerminalCell[][]` directly from `@xterm/headless`; it is the canonical state
-source for text, cells, style, cursor and mode guards. Once a visual layer is active, visual snapshots
-only contribute renderer/font metadata and never replace core cells. This keeps region fingerprints
-stable across the lazy transition.
+`HeadlessTerminalCore` maps the WASM screen to `TerminalCell[][]`, preserving zero-width continuation
+cells for wide glyphs. After visual activation the engine still derives text, styles and region
+fingerprints from the same core cells. The page snapshot contributes only renderer and font metadata.
 
 The optional page snapshot uses the existing Playwright codec: two strings per row, one token stream
 and one style run-length stream. Unpacking validates row count, cell count and style coverage; a mismatch
@@ -86,33 +95,27 @@ raises `INVALID_SNAPSHOT` rather than silently filling defaults.
 tracking is on (so style changes can align to target graphemes and carry target text). A default `diff` that never
 saw `styled` keeps the old lightweight `cells:false` path and uses the `lineCells` bypass for text diffs.
 
-Style tracking is opt-in and session-scoped. `compact`, `full`, `cells` and `diff` never request style data until a
+Style tracking is opt-in and session-scoped. `compact`, `full`, `cells` and `diff` skip the style summary until a
 `view:"styled"` observation completes successfully (snapshot, region validation, optional screenshot/artifact writes and
 cancellation checks); engine errors, invalid regions, screenshot failures, `FRAME_PENDING` timeouts/retries and caller
 cancellation or timeout during a pending screenshot/`writeFile` window never enable it. Each observe attempt has its own
 `AbortController` combined with the caller/close signal; when the controlled wait rejects or times out the attempt is
 aborted, and pending work re-checks that signal before committing `styleTracking`, so only a caller that actually
-receives a successful styled observation opts into tracking. The
-default path therefore keeps its previous cost and emits no style fields. After the first successful `styled`, every
+receives a successful styled observation opts into tracking. After the first successful `styled`, every
 observation in that session (including compact views, internal `wait`/`inputAndWait` observations and `watch` frames)
-collects and retains an effective style grid with its frame and keeps paying style-collection cost every frame. Typical
-screens cost well under a millisecond in the engine, but large screens or per-cell/per-run truecolor cost tens of
-milliseconds per frame with transient allocations; long text-only sessions should not opt in. Without a retained grid
-(an untracked older frame or a custom engine that does not fill the bypass) `diff` degrades to text-only comparison.
+collects and retains an effective style grid with its frame. Cost depends on screen size and style complexity.
+For an older frame or custom engine without a retained grid, `diff` compares text only.
 
-`FrameAccessOptions.styles:true` makes the headless core use two streaming passes over the xterm cells with numeric
-colors (RGB, the current palette mapped to 24-bit integers, or the current default foreground/background; inverse
-folded into fg/bg). Pass 1 writes each cell's effective appearance into a fixed-width `Float64Array` — one exact integer
-below 2^52, `((fg24 * 0x1000000 + bg24) * 16 + flags)` with bold=1, italic=2, underline=4, inverse=8, 8 bytes per cell,
-no per-cell strings/objects/palette keys — and votes for the main background. Only non-inverse cells vote: a cell with a
+`FrameAccessOptions.styles:true` resolves RGB, palette and default colors in the headless core, folding inverse
+into fg/bg. A `Float64Array` stores each cell's effective appearance as one exact integer below 2^52
+(8 bytes per cell). The encoding is `((fg24 * 0x1000000 + bg24) * 16 + flags)` with bold=1, italic=2,
+underline=4 and inverse=8. Only non-inverse cells vote for the main background. A cell with a
 visible non-whitespace glyph votes for its effective background; a blank cell votes only when that background differs
 from `theme.background` by less than `MIN_FILL_CONTRAST`, so high-contrast blank fills cannot hijack the baseline. Theme
 background wins ties; otherwise the first colour reaching the maximum wins, and no votes fall back to
-`theme.background`. Pass 2 walks rows/cells again, reuses `packed[rowOffset+x]` for the style code and only re-reads the
-cell for width/chars, groups consecutive equal codes, and at each run boundary feeds the packed integer directly into
-`collector.pushPacked(code)` without unpacking per-run hex objects (only the final retained candidates become hex
-descriptors at `finish`) and without caching whole-screen run arrays. The grid holds `{cols, rows, packed, theme,
-baselineBackground}`; `snapshot.theme` stays the terminal defaults (OSC 10/11), `snapshot.baselineBackground` exposes the
+`theme.background`. The summary groups consecutive equal codes by row and uses cell widths and text to identify
+readable runs. The grid holds `{cols, rows, packed, theme, baselineBackground}`.
+`snapshot.theme` gives the terminal defaults (OSC 10/11), `snapshot.baselineBackground` exposes the
 voted baseline (only in `styled` output; other views strip it), and summary `fg`/`bg` descriptors are relative to the
 theme foreground plus that baseline. At 500×250 each grid is 125,000 × 8 bytes ≈ 0.95 MiB, so the 16-frame history
 retains about 15.3 MiB of typed arrays with no per-frame palette-object growth. Grids travel only through the in-process
@@ -150,10 +153,14 @@ Everything here stays in the headless core: neither `styled` nor style diffing l
 
 ## Engine boundary
 
-`TerminalCore` now covers the browser-free path for PTY output, parsing, text waits, scrollback,
-keyboard/mouse mode mirroring and snapshot cells. Browser Chromium remains the measured fidelity layer
-for PNG output, font fallback and the implemented image protocols; its cold-start and RSS cost is paid
-only by sessions that request those features.
+The session coalesces adjacent PTY chunks before writing to the engine. After an idle period it
+schedules a flush with `setImmediate`. During bursts it uses a short timer (currently 2 ms) starting
+with the first chunk of a batch. Later chunks do not restart the timer. If the queue is busy,
+output can continue to accumulate until the batch runs, reaches its size limit or encounters a barrier.
+Input, resize, text probes, observations, recording markers and process exit seal preceding output
+before entering the queue. Each successful output batch advances `frameId` once.
+PTY callbacks, batches and screen paints can have different boundaries. With a sustained backlog
+the session periodically yields to the event loop.
 
 Callers must stay on the public `TerminalEngine` contract and must not depend on Playwright internals.
 See [performance](PERFORMANCE.md), [images](IMAGES.md) and [roadmap](ROADMAP.md).
@@ -163,10 +170,8 @@ See [performance](PERFORMANCE.md), [images](IMAGES.md) and [roadmap](ROADMAP.md)
 - Public coordinates are zero-based terminal cells; PNG masks are pixels.
 - The default engine is `headless`. A normal observe/find/wait path does not load Playwright or start Chromium.
 - On-demand visual activation prefers WebGL (falling back to DOM); only explicit `renderer:"dom"` forces DOM. `recording export` follows the same rule: explicit DOM recordings stay DOM, while `headless`/`webgl` headers request WebGL for PNG frames and GIF.
-- `TerminalCore` is the canonical snapshot source after visual activation; the browser contributes only render metadata.
-- A bounded 4 MiB replay ring restores history when the visual layer attaches; truncation sets `visualSyncDegraded`.
+- `HeadlessTerminalCore` is the canonical snapshot source after visual activation. The browser contributes only render metadata.
 - Wide-character continuation cells have width 0. Locators use buffer cells rather than JavaScript string length.
-- Received output is batched, then applied in order. Input and resize seal earlier batches before entering the queue.
 - A capture reads state and PNG behind one observation barrier; newer output queues until capture ends.
 - Synchronized output must finish before capture. `FRAME_PENDING` retries happen outside the queue.
 - Explicit `clickText.allowPendingFrame` permits pending character-buffer targeting while retaining the region guard; screenshots remain strict.
@@ -190,8 +195,7 @@ See [performance](PERFORMANCE.md), [images](IMAGES.md) and [roadmap](ROADMAP.md)
   inverse) from the headless core with no screenshot or browser, and commits session style tracking only when the caller
   actually receives a complete successful styled observation (per-attempt abort on timeout/cancel during writes);
   denylisted decorative stars and default block art are excluded, foreground-only symbols/narrow blocks are low-signal
-  and capped at 24 per frame. Once enabled, later observations in that session keep paying style-collection cost each
-  frame (large or per-cell-truecolor screens can take tens of ms per frame with transient allocations). `diff` compares
+  and capped at 24 per frame. Once enabled, later observations in that session collect styles each frame. `diff` compares
   against one of 16 bounded lightweight frames. `diff.styleChanges` reports style changes, including style-only changes
   such as a moved selection highlight (it may overlap `changedLines` when text changes too), from retained packed style
   grids using high/low two-tier admission with lows capped at 24; block progress spans use complete contiguous block runs
@@ -213,10 +217,11 @@ See [performance](PERFORMANCE.md), [images](IMAGES.md) and [roadmap](ROADMAP.md)
 
 ## Bounds
 
-Output batches contain at most 32K UTF-16 units without splitting surrogate pairs.
-8 MiB of queued output pauses PTY reading; below 4 MiB resumes; over 16 MiB is a visible error.
+Output batches contain at most 32K UTF-16 code units. Size-based splits prefer grapheme boundaries
+in the buffered data and preserve surrogate pairs even when a single grapheme exceeds the limit.
+More than 8 MiB of queued output pauses PTY reading. Reading resumes below 4 MiB. Exceeding 16 MiB raises an error.
 Recording files have explicit byte limits. Replay, PNG reads and image placement metadata also have independent limits.
-The visual replay ring is capped at 4 MiB and 8192 whole output/resize events.
+The visual replay ring defaults to 4 MiB and retains at most 8192 whole output/resize events.
 MCP resource reads and tool image content cap screenshots at 32 MiB and artifacts at 16 MiB; artifact
 listings scan at most 1024 directory entries and return at most 256 resources. `wait`, `inputAndWait`
 and `replay` throttle daemon progress to 100 events; `scenario`/`perf` emit per step/round, and the

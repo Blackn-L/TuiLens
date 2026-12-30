@@ -1,6 +1,5 @@
 import { matchesCellStyle, scanTextLine } from "../core/locator.js";
 import { regionWithin } from "../core/validation.js";
-import { createRequire } from "node:module";
 import { snapshotLineCells } from "../core/diff.js";
 import {
   hexToRgb,
@@ -33,11 +32,9 @@ import type {
 import { TuiLensError } from "../core/errors.js";
 import { defaultTerminalProfile } from "../profiles/index.js";
 import { DEFAULT_TERMINAL_THEME } from "./theme.js";
-
-const require = createRequire(import.meta.url);
-const { Terminal: XtermTerminal } = require("@xterm/headless") as typeof import("@xterm/headless");
-const { UnicodeGraphemesAddon } =
-  require("@xterm/addon-unicode-graphemes") as typeof import("@xterm/addon-unicode-graphemes");
+import { GhosttyVt } from "./ghostty-vt.js";
+import { assertDimensions, type VtColor, type VtCore, type VtRowAnchor, type VtStyle } from "./vt-core.js";
+import { VtProtocol } from "./vt-protocol.js";
 
 export const MAX_VISUAL_REPLAY_BYTES = 4 * 1024 * 1024;
 export const MAX_VISUAL_REPLAY_EVENTS = 8192;
@@ -103,26 +100,31 @@ export interface VisualReplayState {
   disabled: boolean;
 }
 
-/** 正在写入中的 OSC 8 链接；关闭时才固化为 span。 */
-interface ActiveLink {
-  uri: string;
-  id?: string;
-  startLine: number;
-  startCol: number;
+/** Absolute grid coordinates of a grapheme lead. A negative line means the cell was discarded. */
+interface LinkCell {
+  line: number;
+  column: number;
+  text: string;
+  width: number;
 }
 
-/** 一段由 OSC 8 声明的链接文本；坐标为缓冲区绝对行，滚动出视口后自然失效。 */
 interface LinkSpan {
   uri: string;
   id?: string;
-  /** 记录时所在的缓冲区；normal/alternate 的行号体系互不相干。 */
-  buffer: "normal" | "alternate";
+  cells: LinkCell[];
+}
+
+interface PinnedLinkRow {
+  anchor: VtRowAnchor;
+  tail?: VtRowAnchor;
+  cells: LinkCell[];
+}
+
+/** A resize captures the prefix while the application keeps the same OSC 8 link open. */
+interface ActiveLink extends LinkSpan {
   startLine: number;
   startCol: number;
-  endLine: number;
-  endCol: number;
-  /** 记录时区间内各单元格的文本；覆写后不再匹配即视为链接失效。 */
-  cells: string[];
+  completedRows: number;
 }
 
 export interface HeadlessClipboardMetrics {
@@ -201,27 +203,16 @@ export interface HeadlessCoreOptions {
 }
 
 /**
- * 默认终端解析核心：不启动浏览器，只保留 xterm VT 状态和最近输出。
+ * 无头终端解析核心：只保留 libghostty-vt 状态和最近输出。
  * 可视化层挂载时可从这里按序重放，之后由组合引擎保持双写。
  */
 export class HeadlessTerminalCore {
   readonly renderer: RendererKind = "headless";
-  private readonly terminal: InstanceType<typeof XtermTerminal>;
-  private readonly profile: ResolvedTerminalProfile;
+  private protocol: VtProtocol | undefined;
   private readonly palette: string[] = [...DEFAULT_PALETTE];
   private foreground: string = DEFAULT_TERMINAL_THEME.foreground;
   private background: string = DEFAULT_TERMINAL_THEME.background;
   private readonly replay: VisualReplayBuffer;
-  private readonly listeners: { dispose(): void }[] = [];
-  private cursorVisible = true;
-  private cursorStyle: CursorState["style"] = "block";
-  private cursorBlink = false;
-  private mouseEncoding: "legacy" | "sgr" | "sgr-pixels" = "legacy";
-  private kittyKeyboard = 0;
-  private readonly kittyStack: number[] = [];
-  private modifyOtherKeys: number | undefined;
-  private closed = false;
-  private readonly scrollback: number;
   private readonly clipboardPolicy: ClipboardPolicy;
   private readonly clipboard = new Map<string, ClipboardState>();
   private readonly clipboardMetrics: HeadlessClipboardMetrics = {
@@ -230,306 +221,139 @@ export class HeadlessTerminalCore {
     clipboardQueries: 0,
   };
   private activeLink: ActiveLink | undefined;
+  private linkBottom: { line: number; anchor: VtRowAnchor } | undefined;
   private readonly linkSpans: LinkSpan[] = [];
   /** linkSpans 中记录的单元格总数，用于 MAX_TRACKED_LINK_CELLS 预算。 */
   private trackedLinkCells = 0;
 
   constructor(private readonly options: HeadlessCoreOptions) {
-    this.profile = options.profile ?? defaultTerminalProfile();
+    assertDimensions(options.cols, options.rows, 1);
+    const profile = options.profile ?? defaultTerminalProfile();
     const replayLimit = options.maxVisualReplayBytes ?? MAX_VISUAL_REPLAY_BYTES;
     if (!Number.isInteger(replayLimit) || replayLimit < 1 || replayLimit > MAX_VISUAL_REPLAY_BYTES) {
       throw new TuiLensError("INVALID_ARGUMENT", "maxVisualReplayBytes 必须是 1 B～4 MiB 的整数");
     }
     this.replay = new VisualReplayBuffer(options.cols, options.rows, replayLimit);
-    this.scrollback = options.scrollback ?? this.profile.capabilities.scrollback ?? 2000;
-    if (!Number.isInteger(this.scrollback) || this.scrollback < 0 || this.scrollback > 5000) {
+    const scrollback = options.scrollback ?? profile.capabilities.scrollback ?? 2000;
+    if (!Number.isInteger(scrollback) || scrollback < 0 || scrollback > 5000) {
       throw new TuiLensError("INVALID_PROFILE", "profile scrollback 必须是 0～5000 的整数");
     }
-    this.terminal = new XtermTerminal({
-      cols: options.cols,
-      rows: options.rows,
-      allowProposedApi: true,
-      scrollback: this.scrollback,
-      convertEol: false,
-      drawBoldTextInBrightColors: false,
-      minimumContrastRatio: 1,
-      theme: {
-        foreground: this.foreground,
-        background: this.background,
-        black: BASE_PALETTE[0]!,
-        red: BASE_PALETTE[1]!,
-        green: BASE_PALETTE[2]!,
-        yellow: BASE_PALETTE[3]!,
-        blue: BASE_PALETTE[4]!,
-        magenta: BASE_PALETTE[5]!,
-        cyan: BASE_PALETTE[6]!,
-        white: BASE_PALETTE[7]!,
-        brightBlack: BASE_PALETTE[8]!,
-        brightRed: BASE_PALETTE[9]!,
-        brightGreen: BASE_PALETTE[10]!,
-        brightYellow: BASE_PALETTE[11]!,
-        brightBlue: BASE_PALETTE[12]!,
-        brightMagenta: BASE_PALETTE[13]!,
-        brightCyan: BASE_PALETTE[14]!,
-        brightWhite: BASE_PALETTE[15]!,
+    this.clipboardPolicy = options.clipboard ?? "write-only";
+    this.protocol = new VtProtocol(new GhosttyVt(options.cols, options.rows, scrollback), profile, {
+      onData: options.onData,
+      onOsc: (code, data) => this.handleOsc(code, data),
+      onScreenChange: () => {
+        // normal/alternate 的行号体系互不相干；切换时旧链接无从对应。
+        this.releaseLinkBottom();
+        this.activeLink = undefined;
+        this.linkSpans.length = 0;
+        this.trackedLinkCells = 0;
       },
     });
-    this.terminal.loadAddon(new UnicodeGraphemesAddon());
-    this.terminal.unicode.activeVersion = "15-graphemes";
-    this.clipboardPolicy = options.clipboard ?? "write-only";
-    this.listeners.push(this.terminal.onData((data) => options.onData(data)));
-    this.installModeTracking();
-    this.installColorTracking();
-    this.installReplyHandlers();
-    this.installOscExtensions();
   }
 
-  private installModeTracking(): void {
-    for (const final of ["h", "l"] as const) {
-      this.listeners.push(
-        this.terminal.parser.registerCsiHandler({ prefix: "?", final }, (params) => {
-          for (const value of params) {
-            if (value === 1006) this.mouseEncoding = final === "h" ? "sgr" : "legacy";
-            if (value === 1016) this.mouseEncoding = final === "h" ? "sgr-pixels" : "legacy";
-            if (value === 25) this.cursorVisible = final === "h";
-            if (value === 12) this.cursorBlink = final === "h";
-          }
-          return false;
-        })
-      );
-    }
-    this.listeners.push(
-      this.terminal.parser.registerCsiHandler({ intermediates: " ", final: "q" }, (params) => {
-        const raw = params[0];
-        const value = Array.isArray(raw) ? raw[0] : raw;
-        switch (value) {
-          case 0:
-          case 1:
-            this.cursorStyle = "block";
-            this.cursorBlink = true;
-            break;
-          case 2:
-            this.cursorStyle = "block";
-            this.cursorBlink = false;
-            break;
-          case 3:
-            this.cursorStyle = "underline";
-            this.cursorBlink = true;
-            break;
-          case 4:
-            this.cursorStyle = "underline";
-            this.cursorBlink = false;
-            break;
-          case 5:
-            this.cursorStyle = "bar";
-            this.cursorBlink = true;
-            break;
-          case 6:
-            this.cursorStyle = "bar";
-            this.cursorBlink = false;
-            break;
-          default:
-            break;
-        }
-        return false;
-      })
-    );
-    this.listeners.push(
-      this.terminal.parser.registerEscHandler({ final: "c" }, () => {
-        this.mouseEncoding = "legacy";
-        this.cursorVisible = true;
-        this.cursorStyle = "block";
-        this.cursorBlink = false;
-        return false;
-      })
-    );
-    for (const prefix of [">", "=", "<"] as const) {
-      this.listeners.push(
-        this.terminal.parser.registerCsiHandler({ prefix, final: "u" }, (params) => {
-          const raw = params[0];
-          const value = Array.isArray(raw) ? (raw[0] ?? 0) : (raw ?? 0);
-          if (prefix === ">") {
-            this.kittyStack.push(this.kittyKeyboard);
-            this.kittyKeyboard = value;
-          } else if (prefix === "<") {
-            const count = Math.max(1, value);
-            for (let index = 0; index < count; index += 1) this.kittyKeyboard = this.kittyStack.pop() ?? 0;
-          } else {
-            const mode = Array.isArray(params[1]) ? params[1][0] : (params[1] ?? 1);
-            if (mode === 2) this.kittyKeyboard |= value;
-            else if (mode === 3) this.kittyKeyboard &= ~value;
-            else this.kittyKeyboard = value;
-          }
-          return false;
-        })
-      );
-    }
-    this.listeners.push(
-      this.terminal.parser.registerCsiHandler({ prefix: ">", final: "m" }, (params) => {
-        const raw = params[0];
-        const code = Array.isArray(raw) ? raw[0] : raw;
-        if (code !== 4) return false;
-        const level = Array.isArray(params[1]) ? params[1][0] : params[1];
-        this.modifyOtherKeys = level === undefined ? 0 : level;
-        return false;
-      })
-    );
+  private get stream(): VtProtocol {
+    if (!this.protocol) throw new TuiLensError("ENGINE_CLOSED", "终端引擎已关闭");
+    return this.protocol;
   }
 
-  private installColorTracking(): void {
-    this.listeners.push(
-      this.terminal.parser.registerOscHandler(4, (data) => {
-        const parts = data.split(";");
-        for (let index = 0; index + 1 < parts.length; index += 2) {
-          // 与 xterm setOrReportIndexedColor 一致：非法索引仍消耗对应的颜色槽，但不改变调色板；`?` 是查询。
-          const slot = parseOscColorIndex(parts[index] ?? "");
-          const spec = parts[index + 1] ?? "";
-          if (slot === undefined || spec === "?") continue;
-          const color = parseTerminalColor(spec);
-          if (color) this.palette[slot] = color;
-        }
-        return false;
-      })
-    );
-    this.listeners.push(
-      this.terminal.parser.registerOscHandler(10, (data) => {
-        // 与 xterm _setOrReportSpecialColor 一致：OSC 10 从前景起堆叠（槽 0 前景、槽 1 背景、槽 2 光标）；
-        // 无效槽或 `?` 查询不改变对应颜色，也不移动后续槽位。光标色不在样式跟踪范围内。
-        const slots = data.split(";");
-        for (let index = 0; index < slots.length && index < 3; index += 1) {
-          const slot = slots[index] ?? "";
-          if (slot === "?") continue;
-          const color = parseTerminalColor(slot);
-          if (!color) continue;
-          if (index === 0) this.foreground = color;
-          else if (index === 1) this.background = color;
-        }
-        return false;
-      })
-    );
-    this.listeners.push(
-      this.terminal.parser.registerOscHandler(11, (data) => {
-        // OSC 11 从背景起堆叠：只有第一槽是背景，后续槽位是光标色，不得改写前景/背景。
-        const slot = data.split(";")[0] ?? "";
-        if (slot === "?") return false;
-        const color = parseTerminalColor(slot);
-        if (color) this.background = color;
-        return false;
-      })
-    );
-    this.listeners.push(
-      this.terminal.parser.registerOscHandler(104, (data) => {
-        if (!data) {
-          // 无参数（含 `OSC 104;`，解析后同为 ""）恢复全部 256 个槽到不可变的 xterm 默认色板。
-          for (let slot = 0; slot < DEFAULT_PALETTE.length; slot += 1) this.palette[slot] = DEFAULT_PALETTE[slot]!;
-          return false;
-        }
-        // 有参数时仅纯 ASCII 数字 0–255 有效；空段/非数字/空白/负数/小数/越界一律忽略，其他合法槽仍复位。
+  private get terminal(): VtCore {
+    return this.stream.vt;
+  }
+
+  private handleOsc(code: number, data: string | undefined): void {
+    if (data === undefined) {
+      if (code === 52) this.clipboardMetrics.clipboardRejected++;
+      if (code === 8) this.handleLink("");
+    } else if (code === 52) {
+      this.handleClipboardSequence(data);
+    } else if (code === 8) {
+      this.handleLink(data);
+    } else if (code === 4) {
+      // 非法索引仍消耗对应的颜色槽，查询不改变调色板。
+      const parts = data.split(";");
+      for (let index = 0; index + 1 < parts.length; index += 2) {
+        const slot = parseOscColorIndex(parts[index]!);
+        if (slot === undefined) continue;
+        const color = parseTerminalColor(parts[index + 1]!);
+        if (color) this.palette[slot] = color;
+      }
+    } else if (code === 10 || code === 11) {
+      // OSC 10 从前景起堆叠，OSC 11 从背景起堆叠。无效槽或查询不移动后续槽位。
+      const slots = data.split(";", 2);
+      const foreground = code === 10 && parseTerminalColor(slots[0]!);
+      const background = parseTerminalColor(slots[code === 10 ? 1 : 0] ?? "");
+      if (foreground) this.foreground = foreground;
+      if (background) this.background = background;
+    } else if (code === 104) {
+      if (!data) {
+        for (let slot = 0; slot < DEFAULT_PALETTE.length; slot++) this.palette[slot] = DEFAULT_PALETTE[slot]!;
+      } else {
         for (const raw of data.split(";")) {
           const slot = parseOscColorIndex(raw);
           if (slot !== undefined) this.palette[slot] = DEFAULT_PALETTE[slot]!;
         }
-        return false;
-      })
-    );
-    this.listeners.push(
-      this.terminal.parser.registerOscHandler(110, () => {
-        this.foreground = DEFAULT_TERMINAL_THEME.foreground;
-        return false;
-      })
-    );
-    this.listeners.push(
-      this.terminal.parser.registerOscHandler(111, () => {
-        this.background = DEFAULT_TERMINAL_THEME.background;
-        return false;
-      })
-    );
-  }
-
-  private installReplyHandlers(): void {
-    const firstParam = (params: (number | number[])[]): number => {
-      const value = params[0];
-      return Array.isArray(value) ? (value[0] ?? 0) : (value ?? 0);
-    };
-    const respond = (data: string | undefined): void => {
-      if (data) this.options.onData(data);
-    };
-    const replies = this.profile.replies;
-    if (replies) {
-      this.listeners.push(
-        this.terminal.parser.registerCsiHandler({ final: "c" }, (params) => {
-          if (firstParam(params) === 0) respond(replies.da1);
-          return true;
-        })
-      );
-      this.listeners.push(
-        this.terminal.parser.registerCsiHandler({ prefix: ">", final: "c" }, (params) => {
-          if (firstParam(params) === 0) respond(replies.da2);
-          return true;
-        })
-      );
-      this.listeners.push(
-        this.terminal.parser.registerCsiHandler({ prefix: ">", final: "q" }, (params) => {
-          if (firstParam(params) === 0) respond(replies.xtversion);
-          return true;
-        })
-      );
-    }
-    const keyboard = this.profile.capabilities.keyboard;
-    if (keyboard?.kitty !== undefined) {
-      this.listeners.push(
-        this.terminal.parser.registerCsiHandler({ prefix: "?", final: "u" }, (params) => {
-          if (firstParam(params) === 0) respond(`\x1b[?${keyboard.kitty}u`);
-          return true;
-        })
-      );
+      }
+    } else if (code === 110) {
+      this.foreground = DEFAULT_TERMINAL_THEME.foreground;
+    } else if (code === 111) {
+      this.background = DEFAULT_TERMINAL_THEME.background;
     }
   }
 
-  private installOscExtensions(): void {
-    this.listeners.push(
-      this.terminal.parser.registerOscHandler(8, (data) => {
-        const separator = data.indexOf(";");
-        const params = separator >= 0 ? data.slice(0, separator) : "";
-        const uri = separator >= 0 ? data.slice(separator + 1) : "";
-        // 与 xterm 一致：params 以 ':' 分段，id 可出现在任一段（如 foo=bar:id=xxx）。
-        const id = params
-          .split(":")
-          .find((part) => part.startsWith("id="))
-          ?.slice(3);
-        const cursor = this.terminal.buffer.active;
-        const line = cursor.baseY + cursor.cursorY;
-        const column = cursor.cursorX;
-        if (this.activeLink) {
-          this.finalizeLink(line, column);
+  private releaseLinkBottom(): void {
+    this.linkBottom?.anchor.dispose();
+    this.linkBottom = undefined;
+  }
+
+  private syncLinkRows(): void {
+    const vt = this.terminal;
+    if (vt.alternateScreen) return;
+    const bottom = vt.viewportTop + vt.rows - 1;
+    const previous = this.linkBottom;
+    if (previous) {
+      // Normal scrolling advances viewportTop without renumbering existing rows.
+      // Page eviction and ED3 move the old bottom too. If it was evicted, all
+      // earlier cells have gone with it, even when new text at that address matches.
+      const line = previous.anchor.position()?.line ?? -1;
+      const removed = previous.line - line;
+      if (removed > 0) {
+        const active = this.activeLink;
+        if (active) active.startLine -= removed;
+        for (const span of active ? [...this.linkSpans, active] : this.linkSpans) {
+          for (const cell of span.cells) cell.line -= removed;
         }
-        if (!uri || uri.length > MAX_LINK_URI_CHARS) {
-          this.activeLink = undefined;
-          return false;
-        }
-        this.activeLink = {
-          uri,
-          ...(id && id.length <= MAX_LINK_ID_CHARS ? { id } : {}),
-          startLine: line,
-          startCol: column,
-        };
-        return false;
-      })
-    );
-    this.listeners.push(
-      this.terminal.parser.registerOscHandler(52, (data) => {
-        this.handleClipboardSequence(data);
-        return false;
-      })
-    );
-    // normal/alternate 的行号体系互不相干；切换时旧链接无从对应，整体作废。
-    this.listeners.push(
-      this.terminal.buffer.onBufferChange(() => {
-        this.activeLink = undefined;
-        this.linkSpans.length = 0;
-        this.trackedLinkCells = 0;
-      })
-    );
+      }
+      if (previous.line === bottom && !removed) return;
+      this.releaseLinkBottom();
+    }
+    this.linkBottom = { line: bottom, anchor: vt.trackRow(bottom, 0) };
+  }
+
+  private handleLink(data: string): void {
+    const separator = data.indexOf(";");
+    const params = separator >= 0 ? data.slice(0, separator) : "";
+    const uri = separator >= 0 ? data.slice(separator + 1) : "";
+    const id = params
+      .split(":")
+      .find((part) => part.startsWith("id="))
+      ?.slice(3);
+    const opening = uri.length > 0 && uri.length <= MAX_LINK_URI_CHARS;
+    if (!this.activeLink && !opening) return;
+    if (opening) this.terminal.enableLinkHistory();
+    this.syncLinkRows();
+    const line = this.terminal.viewportTop + this.terminal.cursorY;
+    const column = this.terminal.cursorX;
+    if (this.activeLink) this.finalizeLink(line, column);
+    if (!opening) return;
+    this.activeLink = {
+      uri,
+      ...(id && id.length <= MAX_LINK_ID_CHARS ? { id } : {}),
+      startLine: line,
+      startCol: column,
+      cells: [],
+      completedRows: 0,
+    };
   }
 
   /** 结算当前链接：把 [start, end) 区间内的单元格文本固化为一个 span。 */
@@ -539,7 +363,7 @@ export class HeadlessTerminalCore {
     this.activeLink = undefined;
     const span = this.buildLinkSpan(active, endLine, endCol);
     // 没有任何可见非空白字符的 span 永远不会产出链接，却会占用预算并拖慢每次 snapshot。
-    if (!span.cells.some((text) => text.trim())) return;
+    if (!span.cells.some((cell) => cell.line >= 0 && cell.text.trim())) return;
     const evictedByCount = this.linkSpans.length >= MAX_TRACKED_LINKS ? this.linkSpans.shift() : undefined;
     if (evictedByCount) this.trackedLinkCells -= evictedByCount.cells.length;
     this.trackedLinkCells += span.cells.length;
@@ -551,71 +375,129 @@ export class HeadlessTerminalCore {
   }
 
   private buildLinkSpan(active: ActiveLink, endLine: number, endCol: number): LinkSpan {
-    const buffer = this.terminal.buffer.active;
-    const reusableCell = buffer.getNullCell();
-    const cells: string[] = [];
-    let line = active.startLine;
-    let column = active.startCol;
-    let stopLine = line;
-    let stopCol = column;
-    // 终端 buffer 行数本身有界；守卫只防御异常的大跨度，按行而非单元格计数，
-    // 否则 100 列终端上跨 20 行的链接就会被截断。
-    while (line < endLine || (line === endLine && column < endCol)) {
-      if (line - active.startLine >= MAX_LINK_LINES) break;
-      if (cells.length >= MAX_LINK_CELLS) break;
-      const row = buffer.getLine(line);
-      const cell = row?.getCell(column, reusableCell);
-      const width = cell?.getWidth() ?? 1;
-      // 只记录真实字符格；宽字符的占位格不单独计数，避免两遍遍历的索引错位。
-      if (width !== 0) cells.push(cell?.getChars() ?? "");
-      column += Math.max(1, width);
-      // 记录实际覆盖到的最后一格；守卫 break 时 span 不得超出这里。
-      stopLine = line;
-      stopCol = column;
-      if (column >= this.terminal.cols) {
-        column = 0;
-        line += 1;
-        stopLine = line;
-        stopCol = 0;
+    const vt = this.terminal;
+    const viewportTop = vt.viewportTop;
+    const cells = active.cells.slice();
+    const limit = Math.min(endLine + 1, active.startLine + MAX_LINK_LINES - active.completedRows);
+    for (let line = Math.max(0, active.startLine); line < limit && cells.length < MAX_LINK_CELLS; line++) {
+      // A link opened during pending wrap starts at cols, just after the last physical cell.
+      let column = line === active.startLine ? active.startCol : 0;
+      const stop = line === endLine ? endCol : vt.cols;
+      while (column < stop && cells.length < MAX_LINK_CELLS) {
+        const cell = vt.cell(column, line - viewportTop);
+        if (cell.width && !cell.spacerHead) cells.push({ line, column, text: cell.text, width: cell.width });
+        column += Math.max(1, cell.width);
       }
     }
-    // 守卫提前 break 时 endLine/endCol 必须是实际停止位置，否则 collectLinks 会按原始跨度空转。
-    return {
-      uri: active.uri,
-      ...(active.id === undefined ? {} : { id: active.id }),
-      buffer: buffer.type,
-      startLine: active.startLine,
-      startCol: active.startCol,
-      endLine: stopLine,
-      endCol: stopCol,
-      cells,
-    };
+    return { uri: active.uri, ...(active.id === undefined ? {} : { id: active.id }), cells };
+  }
+
+  private resizeLinks(cols: number, rows: number): void {
+    this.syncLinkRows();
+    this.releaseLinkBottom();
+    const vt = this.terminal;
+    const top = vt.viewportTop;
+    const active = this.activeLink;
+    if (active) {
+      const end = top + vt.cursorY;
+      active.cells = this.buildLinkSpan(active, end, vt.cursorX).cells;
+      active.completedRows += Math.max(0, end - active.startLine);
+    }
+    // Share temporary Ghostty pins across all links on each physical row.
+    // Tracking every glyph separately makes native reflow quadratic on dense linked output.
+    const pinned = new Map<number, PinnedLinkRow>();
+    try {
+      const first = top - vt.historyRows;
+      for (const span of active ? [...this.linkSpans, active] : this.linkSpans) {
+        let aligned = true;
+        for (const cell of span.cells) {
+          if (!aligned || cell.line < first || cell.line >= top + vt.rows) {
+            cell.line = -1;
+            continue;
+          }
+          const current = vt.cell(cell.column, cell.line - top);
+          // A width-changing overwrite breaks the original sequence of grapheme leads.
+          aligned = current.width === cell.width;
+          if (!aligned || current.spacerHead || current.text !== cell.text) {
+            cell.line = -1;
+            continue;
+          }
+          let row = pinned.get(cell.line);
+          if (!row) {
+            row = { anchor: vt.trackRow(cell.line, 0), cells: [] };
+            pinned.set(cell.line, row);
+          }
+          row.cells.push(cell);
+        }
+      }
+      for (const [line, row] of pinned) {
+        row.cells.sort((a, b) => a.column - b.column);
+        // Narrowing can evict the start of a row while keeping its suffix. Pin the
+        // last physical column of the last linked glyph, including a wide tail.
+        const last = row.cells.at(-1)!;
+        const tail = last.column + last.width - 1;
+        if (cols < vt.cols && tail > 0) row.tail = vt.trackRow(line, tail);
+      }
+      this.stream.resize(cols, rows);
+      this.syncLinkRows();
+      const newTop = vt.viewportTop;
+      for (const row of pinned.values()) this.relocateLinkRow(row, newTop);
+      if (active) {
+        active.startLine = newTop + vt.cursorY;
+        active.startCol = vt.cursorX;
+      }
+    } finally {
+      for (const { anchor, tail } of pinned.values()) {
+        anchor.dispose();
+        tail?.dispose();
+      }
+    }
+  }
+
+  private relocateLinkRow({ anchor, tail, cells }: PinnedLinkRow, top: number): void {
+    const vt = this.terminal;
+    const start = anchor.position();
+    let line = start?.line ?? 0;
+    let offset = -(start?.column ?? 0);
+    if (!start) {
+      const end = tail?.position();
+      if (!end) {
+        for (const cell of cells) cell.line = -1;
+        return;
+      }
+      // Only a suffix remains. Count back to the first retained physical row.
+      const last = cells.at(-1)!;
+      offset = last.column + last.width - 1 - end.column;
+      for (let y = 0; y < end.line; y++) offset -= vt.wrappedWidth(y - top);
+    }
+    // A wrapping wide glyph's spacer head consumes no source column, whereas
+    // its width-zero continuation occupies one.
+    for (const cell of cells) {
+      while (cell.column - offset >= vt.cols - 1 && line + 1 < top + vt.rows) {
+        const width = vt.wrappedWidth(line - top);
+        if (!width || cell.column - offset < width) break;
+        offset += width;
+        line++;
+      }
+      cell.column -= offset;
+      cell.line = cell.column >= 0 && cell.column < vt.cols ? line : -1;
+    }
   }
 
   /** 当前视口内的有效链接；覆写、清屏或滚动后文本不再匹配即自动失效。 */
   private collectLinks(): TerminalLink[] {
-    let spans: LinkSpan[] = this.linkSpans;
-    if (this.activeLink) {
-      const cursor = this.terminal.buffer.active;
-      const active = this.buildLinkSpan(this.activeLink, cursor.baseY + cursor.cursorY, cursor.cursorX);
-      if (active.cells.some((text) => text.trim())) spans = [...this.linkSpans, active];
-    }
-    const buffer = this.terminal.buffer.active;
-    const reusableCell = buffer.getNullCell();
-    const viewportTop = buffer.viewportY;
+    if (!this.activeLink && !this.linkSpans.length) return [];
+    this.syncLinkRows();
+    const vt = this.terminal;
+    const viewportTop = vt.viewportTop;
+    const spans = this.activeLink
+      ? [...this.linkSpans, this.buildLinkSpan(this.activeLink, viewportTop + vt.cursorY, vt.cursorX)]
+      : this.linkSpans;
     const links: TerminalLink[] = [];
     let visited = 0;
     for (const span of spans) {
       if (links.length >= MAX_SNAPSHOT_LINKS) break;
-      if (span.buffer !== buffer.type) continue;
-      if (span.endLine < viewportTop) continue;
-      const viewportBottom = viewportTop + this.terminal.rows;
-      if (span.startLine >= viewportBottom) continue;
-      // 总访问守卫：即使大量 span 同时在视口内，也不能让单次 snapshot 空转数百万格。
       if (visited >= MAX_LINK_COLLECT_CELLS) break;
-      let line = span.startLine;
-      let column = span.startCol;
-      let index = 0;
       let run: { text: string; startX: number; y: number; width: number } | undefined;
       const flush = (): void => {
         if (!run) return;
@@ -639,41 +521,23 @@ export class HeadlessTerminalCore {
         });
         run = undefined;
       };
-      while (
-        (line < span.endLine || (line === span.endLine && column < span.endCol)) &&
-        index < span.cells.length &&
-        line - span.startLine < MAX_LINK_LINES &&
-        visited < MAX_LINK_COLLECT_CELLS
-      ) {
-        visited += 1;
+      for (const { line, column, text, width } of span.cells) {
+        if (visited++ >= MAX_LINK_COLLECT_CELLS || links.length >= MAX_SNAPSHOT_LINKS) break;
         const y = line - viewportTop;
-        const row = buffer.getLine(line);
-        const cell = row?.getCell(column, reusableCell);
-        const chars = cell?.getChars() ?? "";
-        const width = cell?.getWidth() ?? 1;
-        if (width === 0) {
-          column += 1;
-        } else {
-          const expected = span.cells[index++];
-          if (chars !== expected || y < 0 || y >= this.terminal.rows) {
-            flush();
-          } else {
-            // 空格子 getChars() 为空串；按宽度补成空格以保留在链接文本中。
-            const piece = chars || (width === 1 ? " " : " ".repeat(width));
-            if (run && run.y === y && run.startX + run.width === column) {
-              run.text += piece;
-              run.width += width;
-            } else {
-              flush();
-              run = { text: piece, startX: column, y, width };
-            }
-          }
-          column += width;
-        }
-        if (column >= this.terminal.cols) {
-          column = 0;
-          line += 1;
+        if (y < 0 || y >= vt.rows) continue;
+        const cell = vt.cell(column, y);
+        if (cell.width !== width) break;
+        if (cell.spacerHead || cell.text !== text) {
           flush();
+          continue;
+        }
+        const piece = text || " ".repeat(cell.width);
+        if (run && run.y === y && run.startX + run.width === column) {
+          run.text += piece;
+          run.width += cell.width;
+        } else {
+          flush();
+          run = { text: piece, startX: column, y, width: cell.width };
         }
       }
       flush();
@@ -763,59 +627,32 @@ export class HeadlessTerminalCore {
     return { ...this.clipboardMetrics };
   }
 
-  private assertOpen(): void {
-    if (this.closed) throw new TuiLensError("ENGINE_CLOSED", "终端引擎已关闭");
-  }
-
   async write(data: string): Promise<void> {
-    this.assertOpen();
+    const stream = this.stream;
+    stream.write(data);
     this.replay.record({ type: "output", data });
-    await new Promise<void>((resolve) => {
-      this.terminal.write(data, resolve);
-    });
   }
 
   async resize(cols: number, rows: number): Promise<void> {
-    this.assertOpen();
-    if (!Number.isInteger(cols) || !Number.isInteger(rows) || cols < 2 || rows < 2 || cols > 500 || rows > 250) {
-      throw new TuiLensError("INVALID_SIZE", "终端尺寸必须为 2–500 列、2–250 行的整数");
+    const stream = this.stream;
+    assertDimensions(cols, rows);
+    if ((this.activeLink || this.linkSpans.length) && (stream.vt.cols !== cols || stream.vt.rows !== rows)) {
+      this.resizeLinks(cols, rows);
+    } else {
+      stream.resize(cols, rows);
     }
-    this.terminal.resize(cols, rows);
     this.replay.record({ type: "resize", cols, rows });
   }
 
   cursor(): CursorState {
-    const buffer = this.terminal.buffer.active;
-    return {
-      x: buffer.cursorX,
-      y: buffer.baseY + buffer.cursorY - buffer.viewportY,
-      visible: this.cursorVisible,
-      style: this.cursorStyle,
-      blink: this.cursorBlink,
-    };
+    return this.stream.cursor();
   }
 
   modes(): TerminalModes {
-    return {
-      alternateScreen: this.terminal.buffer.active.type === "alternate",
-      bracketedPaste: this.terminal.modes.bracketedPasteMode,
-      applicationCursorKeys: this.terminal.modes.applicationCursorKeysMode,
-      mouseTracking: this.terminal.modes.mouseTrackingMode,
-      mouseEncoding: this.mouseEncoding,
-      synchronizedOutput: this.terminal.modes.synchronizedOutputMode,
-      ...(this.kittyKeyboard > 0 || this.modifyOtherKeys !== undefined
-        ? {
-            keyboard: {
-              ...(this.kittyKeyboard > 0 ? { kitty: this.kittyKeyboard } : {}),
-              ...(this.modifyOtherKeys !== undefined ? { modifyOtherKeys: this.modifyOtherKeys } : {}),
-            },
-          }
-        : {}),
-    };
+    return this.stream.modes();
   }
 
   state(): TerminalState {
-    this.assertOpen();
     return {
       cols: this.terminal.cols,
       rows: this.terminal.rows,
@@ -825,77 +662,49 @@ export class HeadlessTerminalCore {
   }
 
   hasText(text: string): boolean {
-    this.assertOpen();
-    const buffer = this.terminal.buffer.active;
-    for (let y = 0; y < this.terminal.rows; y += 1) {
-      if (
-        buffer
-          .getLine(buffer.viewportY + y)
-          ?.translateToString(false)
-          .includes(text)
-      )
-        return true;
+    const vt = this.terminal;
+    vt.prepareViewport();
+    for (let y = 0; y < vt.rows; y++) {
+      if (vt.lineText(y, false).includes(text)) return true;
     }
     return false;
   }
 
-  private cellColor(
-    cell: NonNullable<ReturnType<NonNullable<ReturnType<typeof this.terminal.buffer.active.getLine>>["getCell"]>>,
-    foregroundSide: boolean
-  ): string {
-    if (foregroundSide) {
-      if (cell.isFgRGB()) return `#${cell.getFgColor().toString(16).padStart(6, "0")}`;
-      if (cell.isFgPalette()) return this.palette[cell.getFgColor()] ?? this.foreground;
-      return this.foreground;
-    }
-    if (cell.isBgRGB()) return `#${cell.getBgColor().toString(16).padStart(6, "0")}`;
-    if (cell.isBgPalette()) return this.palette[cell.getBgColor()] ?? this.background;
-    return this.background;
+  private cellColor(color: VtColor, fallback: string): string {
+    if (color === undefined) return fallback;
+    if (typeof color === "number") return rgbToHex(color);
+    return this.palette[color.index] ?? fallback;
+  }
+
+  private cellStyle(style: VtStyle) {
+    return {
+      fg: this.cellColor(style.fg, this.foreground),
+      bg: this.cellColor(style.bg, this.background),
+      bold: style.bold,
+      italic: style.italic,
+      underline: style.underline,
+      inverse: style.inverse,
+    };
   }
 
   probeText(text: string, region?: Region, style?: MatchStyle): TextProbe {
-    this.assertOpen();
+    const vt = this.terminal;
     if (!text || /[\r\n]/u.test(text)) throw new TuiLensError("INVALID_ARGUMENT", "定位文本必须非空且不能跨行");
-    if (this.terminal.modes.synchronizedOutputMode) throw new TuiLensError("FRAME_PENDING", "应用的同步输出帧尚未结束");
-    const buffer = this.terminal.buffer.active;
-    const reusableCell = buffer.getNullCell();
-    const area = region ?? { x: 0, y: 0, width: this.terminal.cols, height: this.terminal.rows };
-    regionWithin(area, this.terminal.cols, this.terminal.rows);
+    if (vt.mode(2026)) throw new TuiLensError("FRAME_PENDING", "应用的同步输出帧尚未结束");
+    const area = region ?? { x: 0, y: 0, width: vt.cols, height: vt.rows };
+    regionWithin(area, vt.cols, vt.rows);
+    vt.prepareViewport();
     const matches: TextProbe["matches"] = [];
     let count = 0;
-    const glyph = { text: "", width: 1 };
     for (let y = area.y; y < area.y + area.height; y++) {
-      const line = buffer.getLine(buffer.viewportY + y);
-      if (!line) continue;
       scanTextLine(
         text,
         area,
-        (x) => {
-          const cell = line.getCell(x, reusableCell);
-          if (!cell) return undefined;
-          glyph.width = cell.getWidth();
-          glyph.text = cell.getChars();
-          return glyph;
-        },
+        (x) => vt.cell(x, y),
         (start, end) => {
           if (style) {
             for (let x = start; x < end; x++) {
-              const cell = line.getCell(x, reusableCell);
-              if (
-                !cell ||
-                !matchesCellStyle(
-                  {
-                    fg: this.cellColor(cell, true),
-                    bg: this.cellColor(cell, false),
-                    inverse: Boolean(cell.isInverse()),
-                    bold: Boolean(cell.isBold()),
-                    italic: Boolean(cell.isItalic()),
-                    underline: Boolean(cell.isUnderline()),
-                  },
-                  style
-                )
-              )
-                return;
+              if (!matchesCellStyle(this.cellStyle(vt.cell(x, y, true).style), style)) return;
             }
           }
           count++;
@@ -907,55 +716,39 @@ export class HeadlessTerminalCore {
   }
 
   snapshot(frameId: number, options: FrameAccessOptions = {}): TerminalSnapshot {
-    this.assertOpen();
-    const buffer = this.terminal.buffer.active;
-    const reusableCell = buffer.getNullCell();
+    const vt = this.terminal;
+    vt.prepareViewport();
     const includeGrid = options.cells !== false;
     const lineCells = snapshotLineCells.get(options);
     const scrollbackLines = options.scrollback ?? 0;
     const lines: string[] = [];
     const cells: TerminalCell[][] = [];
-    for (let y = 0; y < this.terminal.rows; y += 1) {
-      const line = buffer.getLine(buffer.viewportY + y);
-      const text = line?.translateToString(true) ?? "";
+    for (let y = 0; y < vt.rows; y += 1) {
+      const text = vt.lineText(y, true);
       lines.push(text);
       // ASCII maps directly to columns. Only ambiguous rows need extra history, without cell style data.
-      if (line && lineCells && /[^\x00-\x7f]/u.test(text)) {
+      if (lineCells && /[^\x00-\x7f]/u.test(text)) {
         const layout: string[] = [];
         let offset = 0;
         const length = text.replace(/[ \t]+$/u, "").length;
-        while (layout.length < line.length && offset < length) {
-          const cell = line.getCell(layout.length, reusableCell)!;
-          const chars = cell.getChars() || " ";
+        while (layout.length < vt.cols && offset < length) {
+          const cell = vt.cell(layout.length, y);
+          const chars = cell.text || " ";
           layout.push(chars);
-          if (cell.getWidth() === 2) layout.push("");
+          if (cell.width === 2) layout.push("");
           offset += chars.length;
         }
         lineCells.set(y, layout);
       }
       if (!includeGrid) continue;
       const row: TerminalCell[] = [];
-      for (let x = 0; x < this.terminal.cols; x += 1) {
-        const cell = line?.getCell(x, reusableCell);
-        const fg = cell ? this.cellColor(cell, true) : this.foreground;
-        const bg = cell ? this.cellColor(cell, false) : this.background;
-        row.push({
-          x,
-          y,
-          text: cell?.getChars() ?? "",
-          width: cell?.getWidth() ?? 1,
-          fg,
-          bg,
-          bold: Boolean(cell?.isBold()),
-          italic: Boolean(cell?.isItalic()),
-          underline: Boolean(cell?.isUnderline()),
-          inverse: Boolean(cell?.isInverse()),
-        });
+      for (let x = 0; x < vt.cols; x += 1) {
+        const cell = vt.cell(x, y, true);
+        row.push({ x, y, text: cell.text, width: cell.width, ...this.cellStyle(cell.style) });
       }
       cells.push(row);
     }
-    // 按需采集有效样式：只有 options.styles===true（styled 视图或已开启样式跟踪的会话）才遍历 xterm 字符格。
-    // 默认 compact/full/cells/diff 路径完全不进入这里：不读样式、不分配样式表、不产生字段。
+    // 仅在请求样式观察时建立有效样式表。
     let styleGrid: StyleGrid | undefined;
     let styleRuns: StyleRun[] | undefined;
     let stylesTruncated = false;
@@ -978,32 +771,19 @@ export class HeadlessTerminalCore {
       const backgroundVotes = new Map<number, number>();
       // 第一遍：只写 packed 与计票，不保存 run 数组/字符串，也不构造描述符对象。
       for (let y = 0; y < rows; y += 1) {
-        const line = buffer.getLine(buffer.viewportY + y);
         const rowOffset = y * cols;
         for (let x = 0; x < cols; x += 1) {
-          const cell = line?.getCell(x, reusableCell);
-          // 直接使用 xterm 数字色：RGB 取低 24 位，调色板查当次快照的数字色表，默认色用当前主题值。
-          let rawFg = defaultFg;
-          let rawBg = defaultBg;
-          let inverse = false;
-          let flags = 0;
-          if (cell) {
-            if (cell.isFgRGB()) rawFg = cell.getFgColor() & 0xffffff;
-            else if (cell.isFgPalette()) rawFg = paletteRgb[cell.getFgColor()] ?? defaultFg;
-            if (cell.isBgRGB()) rawBg = cell.getBgColor() & 0xffffff;
-            else if (cell.isBgPalette()) rawBg = paletteRgb[cell.getBgColor()] ?? defaultBg;
-            inverse = Boolean(cell.isInverse());
-            if (cell.isBold()) flags |= 1;
-            if (cell.isItalic()) flags |= 2;
-            if (cell.isUnderline()) flags |= 4;
-            if (inverse) flags |= 8;
-          }
+          const cell = vt.cell(x, y, true);
+          const { fg: fgColor, bg: bgColor, inverse, bold, italic, underline } = cell.style;
+          const rawFg = typeof fgColor === "object" ? (paletteRgb[fgColor.index] ?? defaultFg) : (fgColor ?? defaultFg);
+          const rawBg = typeof bgColor === "object" ? (paletteRgb[bgColor.index] ?? defaultBg) : (bgColor ?? defaultBg);
+          const flags = (bold ? 1 : 0) | (italic ? 2 : 0) | (underline ? 4 : 0) | (inverse ? 8 : 0);
           // 反显时前景与背景互换，得到实际显示色；inverse 标志另行保留用于描述符。
           const fg = inverse ? rawBg : rawFg;
           const bg = inverse ? rawFg : rawBg;
           packed[rowOffset + x] = (fg * 0x1000000 + bg) * 16 + flags;
           if (!inverse) {
-            const visible = (cell?.getChars() ?? "").trim() !== "";
+            const visible = cell.text.trim() !== "";
             if (visible || rgbChannelDiff(bg, defaultBg) < MIN_FILL_CONTRAST) {
               backgroundVotes.set(bg, (backgroundVotes.get(bg) ?? 0) + 1);
             }
@@ -1024,7 +804,6 @@ export class HeadlessTerminalCore {
       // 不缓存全屏 run（无五组 run 数组/字符串驻留）。续格（width=0）不重复输出文本，宽字符列宽仍由 lead 覆盖。
       const collector = new StyleRunCollector(theme, baselineBackground);
       for (let y = 0; y < rows; y += 1) {
-        const line = buffer.getLine(buffer.viewportY + y);
         const rowOffset = y * cols;
         collector.beginRow(y);
         let runCode = -1;
@@ -1040,10 +819,10 @@ export class HeadlessTerminalCore {
         };
         for (let x = 0; x < cols; x += 1) {
           const code = packed[rowOffset + x]!;
-          const cell = line?.getCell(x, reusableCell);
-          const width = cell?.getWidth() ?? 1;
+          const cell = vt.cell(x, y);
+          const width = cell.width;
           if (width === 0) continue;
-          const piece = cell?.getChars() || (width === 2 ? "  " : " ");
+          const piece = cell.text || (width === 2 ? "  " : " ");
           if (runCode === code && runX + runWidth === x) {
             runWidth += width;
             runText += piece;
@@ -1075,13 +854,9 @@ export class HeadlessTerminalCore {
       modes: this.modes(),
     };
     if (scrollbackLines > 0) {
-      const available = Math.max(0, buffer.viewportY);
-      const wanted = Math.min(scrollbackLines, available);
-      const from = available - wanted;
+      const wanted = Math.min(scrollbackLines, vt.historyRows);
       const scrollback: string[] = [];
-      for (let y = from; y < from + wanted; y += 1) {
-        scrollback.push(buffer.getLine(y)?.translateToString(true) ?? "");
-      }
+      for (let y = -wanted; y < 0; y++) scrollback.push(vt.lineText(y, true));
       snapshot.scrollback = scrollback;
       if (scrollback.length < scrollbackLines) snapshot.scrollbackTruncated = true;
     }
@@ -1131,10 +906,9 @@ export class HeadlessTerminalCore {
   }
 
   async close(): Promise<void> {
-    if (this.closed) return;
-    this.closed = true;
-    for (const listener of this.listeners.splice(0)) listener.dispose();
-    this.terminal.dispose();
+    this.releaseLinkBottom();
+    this.protocol?.vt.dispose();
+    this.protocol = undefined;
   }
 }
 

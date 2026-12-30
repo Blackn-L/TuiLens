@@ -11,6 +11,9 @@
   "type": "module",
   "main": "dist/src/index.js",
   "types": "dist/src/index.d.ts",
+  "imports": {
+    "#ghostty-vt": "./vendor/ghostty-vt/ghostty-vt.wasm"
+  },
   "exports": {
     ".": "./dist/src/index.js",
     "./testing": {
@@ -21,6 +24,7 @@
   "files": [
     "dist/src/",
     "dist/scripts/",
+    "vendor/ghostty-vt/",
     "README.md",
     "README.zh-CN.md",
     "CHANGELOG.md",
@@ -68,7 +72,6 @@
     "@xterm/addon-image": "^0.9.0",
     "@xterm/addon-unicode-graphemes": "^0.4.0",
     "@xterm/addon-webgl": "^0.19.0",
-    "@xterm/headless": "^6.0.0",
     "@xterm/xterm": "^6.0.0",
     "gifenc": "^1.0.3",
     "node-pty": "1.2.0-beta.19",

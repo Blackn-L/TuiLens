@@ -2,20 +2,26 @@
 
 [English](../ARCHITECTURE.md) · [简体中文](ARCHITECTURE.md)
 
-TuiLens 提供面向 Agent 的终端运行环境。会话默认使用零浏览器
-`@xterm/headless` 解析核心，并提供会话、观察、等待、操作协议、CLI 和 MCP。
+TuiLens 提供面向 Agent 的终端运行环境。内置引擎为每个会话在 Node.js 中创建
+`HeadlessTerminalCore`，通过 `#ghostty-vt` 从安装包的 `vendor/ghostty-vt/` 目录加载官方
+libghostty-vt 1.1.0 WASM。`GhosttyVt` 适配器实现内部 `VtCore` 接口，首次使用时编译模块，
+每个终端使用独立的 WASM 实例，独占该终端的 VT 状态。无头核心按序处理输出，为观察、
+文本探测与输入守卫提供屏幕、回滚区、光标和模式。Node.js 侧的 `VtProtocol` 跟踪协议扩展，
+把 OSC 序列交给无头核心，并按解析后的终端 profile 处理标准应答。
 
-`TerminalCore` 负责有序 VT 解析、帧状态、回滚区、文本探测与终端应答。`VisualRenderer`
-封装 Chromium、xterm.js DOM/WebGL 与图片插件，只在 launch 显式请求 `dom`/`webgl`、启用图片协议，
-或首次截图、视觉比较、paint 时创建。懒加载视觉层激活时，`selectVisualRenderer` 对缺省、`headless`
+`VisualRenderer` 在 Chromium 中运行 xterm.js（`@xterm/xterm`）与图片插件。launch 显式请求
+`dom`/`webgl` 或启用图片协议时立即创建视觉层，否则在首次截图、需要截图的视觉比较、paint
+或字形测量时按需创建。浏览器还可提供 Kitty 图形应答和依赖实际绘制的尺寸报告。
+懒加载视觉层激活时，`selectVisualRenderer` 对缺省、`headless`
 与 `webgl` 请求一律优先 WebGL，只有显式 `dom` 强制 DOM。WebGL 对块字符与线框使用整格几何绘制，
 避免 DOM renderer 逐字形抗锯齿产生的格间暗缝；WebGL addon 缺失或上下文创建失败时自动回退 DOM。
 上下文丢失时，页面运行时监听真实 xterm WebGL 画布上的 `webglcontextlost` 并立即幂等释放 addon
 （`addon.onContextLoss` 只作兜底），不会留下“画布已损坏却仍报告 webgl”的数秒窗口；随后通过
 exposeFunction 回调通知 Node，引擎的 `renderer` 是实时 getter，Node 按 DOM 字符格几何重新设置
 viewport 并等待几何稳定，`screenshot()` 截图前会同步页面实际 renderer 并等待该恢复任务完成。
-DOM 同时保留为显式逃生口与回退后端。中途激活时会重放默认上限 4 MiB 的有界输出环，等待两帧
-绘制后继续双写；回放历史被截断时设置 `visualSyncDegraded`。实际 renderer 会随会话、观察和视觉元数据
+DOM 同时保留为显式逃生口与回退后端。中途激活时会重放保留的输出和 resize 事件（默认上限 4 MiB，
+最多 8192 个事件），等待两帧绘制后按序接收后续输出和尺寸变化。历史截断时浏览器可能缺失早期绘制
+状态，引擎会设置 `visualSyncDegraded`。实际 renderer 会随会话、观察和视觉元数据
 回传。截图隐藏光标与 Kitty 图片在两种后端下都可用：WebGL 通过临时失焦 `none` 光标样式隐藏光标，
 在字形栅格化前抑制 Kitty 占位符缺字框，并把负 z 的 Kitty 放置合成到 WebGL 画布内容之下。
 WebGL 占位符抑制依赖已验证的 `@xterm/xterm 6.0.0` / `@xterm/addon-webgl 0.19.0` 私有
@@ -28,7 +34,7 @@ WebGL 占位符抑制依赖已验证的 `@xterm/xterm 6.0.0` / `@xterm/addon-web
 ## 分层
 
 - `src/core/`：公开类型、协议、校验、定位、输入编码和有界文件读取。
-- `src/engine/`：零浏览器 `@xterm/headless` 核心、按需浏览器视觉层、共享宿主、图片解码与截图。
+- `src/engine/`：无浏览器的 libghostty-vt WASM 核心、按需加载的 xterm.js 视觉层、共享宿主、图片解码与截图。
 - `src/profiles/`：内置终端 preset、JSON profile 继承、能力与应答解析。
 - `src/session/`：PTY、可选 PTY worker、输出顺序、观察屏障、等待、进程退出和证据。
 - `src/recording/`、`src/visual/`、`src/scenario/`：有界录制回放、视觉比较和声明式场景。
@@ -42,9 +48,12 @@ WebGL 占位符抑制依赖已验证的 `@xterm/xterm 6.0.0` / `@xterm/addon-web
 
 ## 引擎边界
 
-纯文本 PTY 输出、解析、文本等待、回滚区、键盘/鼠标模式镜像和字符格快照已经由
-`TerminalCore` 覆盖，不需要 Playwright 或 Chromium。PNG、字体回退与已实现图片协议仍使用浏览器
-作为保真层，只有明确需要这些能力的会话才支付浏览器冷启动和 RSS 成本。
+会话先合并相邻的 PTY 输出块，再按序写入引擎。空闲后收到输出时用 `setImmediate` 调度提交。
+连续小块输出时，合批计时器（当前为 2 ms）从本批首块起算，
+后续数据不重置计时器。队列繁忙时，到期后仍可继续合并，直到轮到该批执行、达到大小上限或遇到屏障。
+输入、resize、文本探测、观察、录制标记和进程退出事件入队前，先将此前收到的输出封批。
+每成功处理一批输出，`frameId` 递增一次。
+PTY 回调、写入批次与屏幕绘制的边界可能不同。持续积压时，会话定期让出事件循环。
 
 公共边界仍是 `TerminalEngine`；调用方不应依赖 Playwright 内部对象。
 参见[性能](PERFORMANCE.md)、[图片](IMAGES.md)和[路线](ROADMAP.md)。
@@ -55,8 +64,9 @@ WebGL 占位符抑制依赖已验证的 `@xterm/xterm 6.0.0` / `@xterm/addon-web
 2. 默认 renderer 是 `headless`；普通 observe/find/wait 不加载 Playwright、不启动 Chromium。
    按需激活视觉层时优先 WebGL（不可用回退 DOM），只有显式 `renderer:"dom"` 强制 DOM。
    `recording export` 遵循同一策略：显式 DOM 录制保持 DOM，`headless`/`webgl` 录制头导出 PNG 帧或 GIF 时请求 WebGL。
-3. 浏览器激活后，`TerminalCore` 仍是文字、字符格与指纹的唯一事实源；浏览器只补充绘制元数据。
-4. 可视化层懒加载时重放最多 4 MiB、8192 个输出/resize 事件；历史截断会设置 `visualSyncDegraded`。
+3. `HeadlessTerminalCore` 将 WASM 屏幕映射为 `TerminalCell[][]`。视觉层激活后，文字、样式与区域指纹
+   仍从同一核心的字符格计算，页面快照只补充绘制后端与字体元数据。
+4. 视觉层按序重放有界历史，截断时通过 `visualSyncDegraded` 标记。
 5. PTY 输出与用户操作按会话串行处理。观察在队列屏障内读取状态并截图，期间新输出排队。
 6. 截图与状态具有相同 frameId；截图前等待终端解析和浏览器绘制完成。不能以“收到字节”代表界面就绪。
 7. resize 只表示尺寸已送达；调用方用文本区域、底栏位置或局部稳定条件等待应用完成重排。
@@ -69,8 +79,9 @@ WebGL 占位符抑制依赖已验证的 `@xterm/xterm 6.0.0` / `@xterm/addon-web
 12. 会话关闭释放 PTY、监听器、页面与浏览器。正常容量下退出的会话仍允许观察最后画面；
    新启动遇到容量上限时优先回收最旧的已退出会话，运行中的会话不会被自动关闭；显式 close 会立即释放。
 13. 运行时文件位于用户数据目录或指定 artifactDir，应用路径通过调用参数传入。
-14. 输入仅读取轻量模式；输出按最多 32K UTF-16 单元合批。8 MiB 排队触发暂停，
-    低于 4 MiB 恢复，超过 16 MiB 明确失败。metrics 不访问浏览器。
+14. 输入仅读取轻量模式。每批输出最多 32K 个 UTF-16 码元。按大小切分时优先选择缓冲数据中的字素边界，
+    即使单个字素超限也保留完整代理对。排队超过 8 MiB 时暂停读取 PTY，低于 4 MiB 恢复，超过 16 MiB
+    明确失败。metrics 不访问浏览器。
 15. 同步输出尚未提交时，引擎返回 FRAME_PENDING；会话在队列外重试，
     确保后续结束序列能被消费，超时与取消有界。
     clickText 可显式读取未提交字符缓冲，仍保留目标区域指纹；截图不放宽此约束。
@@ -97,16 +108,14 @@ WebGL 占位符抑制依赖已验证的 `@xterm/xterm 6.0.0` / `@xterm/addon-web
     截图/落盘与取消检查全部通过）才提交。每次 observe 尝试有独立 `AbortController` 与调用方/关闭信号合并；controlled
     等待失败、超时或调用方取消时立即 abort，pending 在截图/`writeFile` 等 await 后及提交 `styleTracking` 前再次检查，
     因此引擎报错、非法 region、截图抛错、落盘窗口取消/超时与 `FRAME_PENDING` 重试都不会提前开启。首次成功 `styled` 之前
-    `compact`/`full`/`cells`/`diff` 不向引擎请求样式数据，保持旧开销、不产生样式字段；成功后该会话所有后续观察（含
-    `compact`、`wait`/`inputAndWait` 内部观察与 `watch` 帧）每帧都采集并保留样式表，也每帧持续付样式采集成本：常规屏
-    远低于 1 ms，但大屏或逐格/逐 run 真彩色最坏可达数十 ms/帧并有瞬态分配，长会话仅需文本时不要启用 `styled`。
+    `compact`/`full`/`cells`/`diff` 不向引擎请求样式摘要。成功后该会话所有后续观察（含
+    `compact`、`wait`/`inputAndWait` 内部观察与 `watch` 帧）每帧都采集并保留样式表，开销取决于屏幕大小和样式复杂度。
     `styled` 由 headless 核心返回 compact 文本、当前终端主题默认色（含 OSC 10/11 修改）、`baselineBackground` 与按
     信号优先级选取的有界可读样式摘要，无需截图，零浏览器。主背景基线投票只计非反显格：可见非空白字形格计其有效 bg，
     空白格仅在距 `theme.background` 通道差 < `MIN_FILL_CONTRAST`(24) 时计票；主题背景平票优先，否则取最先达到最大
-    票数的颜色，无票回退主题背景。采集为两遍流式：第一遍用数字色写 packed `Float64Array` 并投票，第二遍复用 packed
-    code 只再取 width/chars、在游程边界把打包整数直接喂给 `collector.pushPacked(code)`，不为每个游程解包 hex 对象
-    （只有最终入选的 ≤128 个候选在 finish 转 hex 描述符），也不缓存全屏 run 数组；每格一个打包整数
-    `((fg24*0x1000000+bg24)*16+flags)`（8 字节/格，无逐格字符串/调色板对象；500×250 单帧约 0.95 MiB，16 帧约
+    票数的颜色，无票回退主题背景。无头核心解析 RGB、调色板和默认色，将反显计入有效前景与背景，
+    用 `Float64Array` 保存每格的外观编码。摘要逐行合并相邻同编码的格子，结合格宽和文本识别可读游程。
+    每格一个打包整数 `((fg24*0x1000000+bg24)*16+flags)`（8 字节/格，500×250 单帧约 0.95 MiB，16 帧约
     15.3 MiB）。共享分类过滤彩色线框/盲文、实心块、单格彩色非实心 `█`、装饰 ASCII 与显式星点/烟花 denylist
     `DECORATIVE_SYMBOLS`（`✦ ✧ ✩ ✪ … ✨ ⭐ 🌟 💫 💥` 等，非反显/下划线时无论着色/bold/bg 均静默）。`WORDLIKE` 只匹配
     字母/数字，emoji-only 走 symbol；完全默认样式的块艺术（fg=themeFg、bg=baseline、无 bold/italic）丢弃，显式着色或
@@ -142,7 +151,7 @@ Node.js 22+，Windows ConPTY 与 Linux PTY；真实验收分别记录。
 CLI 返回结构化 JSON，MCP 使用 stdio。没有远程公开 HTTP 控制服务。每个 MCP 实例使用独立的私有身份，IPC 重连沿用该身份。
 daemon 校验实时终端操作和会话资源读取的归属。MCP 正常断开时取消未完成的请求，并释放它仍持有的会话。
 交接会一并转移操作权和清理责任。CLI 调用跨进程共用独立身份。[会话交接](MCP-SETUP.md#多-agent-协作)
-纯文本只依赖 `@xterm/headless`；截图与图片协议通过 Playwright 使用已安装的 Chrome/Chromium。
+纯文本路径使用随包提供的 libghostty-vt WASM，截图与图片协议通过 Playwright 使用已安装的 Chrome/Chromium。
 新增命令复用 core/session 接口，避免在 CLI 与 MCP 内复制业务逻辑。
 MCP 资源读取和工具图片内容对截图设 32 MiB、artifact 设 16 MiB 上限；artifact 列表最多扫描
 1024 个目录项并返回 256 项。`wait`、`inputAndWait` 和 `replay` 的 daemon 进度最多 100 条；

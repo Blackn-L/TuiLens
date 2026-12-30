@@ -7,6 +7,7 @@ import type {
 } from "../core/types.js";
 import { TuiLensError } from "../core/errors.js";
 import { HeadlessTerminalCore } from "./headless-core.js";
+import { assertDimensions } from "./vt-core.js";
 import {
   aliasVisualEngineForTests,
   createVisualEngineFactory,
@@ -16,12 +17,6 @@ import {
 import { applyTerminalProfileOverrides, defaultTerminalProfile } from "../profiles/index.js";
 
 export { resolveBrowserExecutable, selectVisualRenderer } from "./visual-renderer.js";
-
-function assertDimensions(cols: number, rows: number): void {
-  if (!Number.isInteger(cols) || !Number.isInteger(rows) || cols < 2 || rows < 2 || cols > 500 || rows > 250) {
-    throw new TuiLensError("INVALID_SIZE", "终端尺寸必须为 2–500 列、2–250 行的整数");
-  }
-}
 
 function assertRenderer(renderer: unknown): asserts renderer is RendererKind | undefined {
   if (renderer !== undefined && renderer !== "headless" && renderer !== "dom" && renderer !== "webgl") {
@@ -117,14 +112,14 @@ async function createEngine(
     write: (data) =>
       enqueue(async () => {
         await core.write(data);
-        await visual.active?.write(data);
+        if (visual.active) await visual.active.write(data);
       }),
     resize: (cols, rows) =>
       enqueue(async () => {
         await core.resize(cols, rows);
         currentCols = cols;
         currentRows = rows;
-        await visual.active?.resize(cols, rows);
+        if (visual.active) await visual.active.resize(cols, rows);
       }),
     state: async () => core.state(),
     hasText: async (text) => core.hasText(text),
@@ -171,7 +166,14 @@ async function createEngine(
     },
   };
   // eager 激活必须在 engine 对象创建之后：activateVisual 会把外层引擎关联到真实页面（测试辅助）。
-  if (eager) await activateVisual();
+  if (eager) {
+    try {
+      await activateVisual();
+    } catch (error) {
+      await Promise.allSettled([core.close(), visual.close()]);
+      throw error;
+    }
+  }
   return engine;
 }
 

@@ -60,6 +60,7 @@ async function observeWatchFrame(
 
 interface WatchStreamState {
   events: { event: WatchEvent; bytes: number }[];
+  latestRawFrameId: number;
   bytes: number;
   droppedEvents: number;
   droppedBytes: number;
@@ -78,13 +79,14 @@ export class SessionWatch {
    * 向事件流订阅者推送；每个订阅者独立有界队列。队列满时丢弃最旧的 output 块，
    * resize/exit 优先保留，绝不阻塞 PTY 读写或主事件循环。
    */
-  push(event: WatchEvent): void {
+  push(event: WatchEvent, frameId?: number): void {
     if (!this.watchStreams.size) return;
     for (const stream of this.watchStreams) {
       if (event.type === "output" && !stream.options.includeOutput) continue;
       if (event.type === "input" && !stream.options.includeInput) continue;
       if (event.type === "resize" && !stream.options.includeResize) continue;
       if (event.type === "marker" && !stream.options.includeMarkers) continue;
+      if (frameId !== undefined) stream.latestRawFrameId = frameId;
       // 脱敏只能作用于本订阅者的局部副本，不能覆写外层 event 污染其他订阅者。
       const payload: WatchEvent =
         event.type === "input" && !stream.options.includeInputText
@@ -220,6 +222,7 @@ export class SessionWatch {
   ): Promise<WatchResult> {
     const stream: WatchStreamState = {
       events: [],
+      latestRawFrameId: -1,
       bytes: 0,
       droppedEvents: 0,
       droppedBytes: 0,
@@ -238,16 +241,30 @@ export class SessionWatch {
       ? AbortSignal.any([control.signal, localStop.signal, this.closeSignal])
       : AbortSignal.any([localStop.signal, this.closeSignal]);
     let timedOut = false;
-    let exited = false;
+    // 已经退出的会话没有历史事件。订阅后则等真正的 exit，状态可能先于录制落盘改变。
+    let exited = this.session.info().status !== "running";
     let frames = 0;
     let lastFrame = -1;
-    let wake: (() => void) | undefined;
+    let framePending = stream.options.includeFrames;
+    let observing = false;
+    let completed: WatchObserveOutcome | { kind: "error"; error: unknown } | undefined;
+    const notify = (): void => {
+      const wake = stream.wake;
+      stream.wake = undefined;
+      wake?.();
+    };
+    const finishObservation = (outcome: NonNullable<typeof completed>): void => {
+      observing = false;
+      completed = outcome;
+      notify();
+    };
     const subscription = this.session.subscribe(
       (event) => {
         if (event.type === "exit") exited = true;
-        const resolve = wake;
-        wake = undefined;
-        resolve?.();
+        // A coalesced publish can arrive during observe, including with output filtered out.
+        // Remember it even when no waiter has been installed yet.
+        else framePending = stream.options.includeFrames;
+        notify();
       },
       { coalesceMs: intervalMs }
     );
@@ -257,24 +274,22 @@ export class SessionWatch {
         ? setTimeout(() => {
             timedOut = true;
             localStop.abort();
-            const resolve = wake;
-            wake = undefined;
-            resolve?.();
           }, timeoutMs)
         : undefined;
-    const abort = (): void => {
-      const resolve = wake;
-      wake = undefined;
-      resolve?.();
-    };
-    signal.addEventListener("abort", abort, { once: true });
+    signal.addEventListener("abort", notify, { once: true });
     const waitForEvent = (): Promise<void> =>
       new Promise<void>((resolve) => {
-        if (stream.events.length || stream.droppedEvents || exited || timedOut || signal.aborted) {
+        if (
+          completed ||
+          (!observing && framePending) ||
+          stream.events.length ||
+          stream.droppedEvents ||
+          exited ||
+          signal.aborted
+        ) {
           resolve();
           return;
         }
-        wake = resolve;
         stream.wake = resolve;
       });
     const flush = (): void => {
@@ -290,6 +305,7 @@ export class SessionWatch {
       }
       for (const { event, bytes } of stream.events.splice(0)) {
         stream.bytes = Math.max(0, stream.bytes - bytes);
+        if (event.type === "exit") exited = true;
         emit(event.type, event);
       }
     };
@@ -298,36 +314,40 @@ export class SessionWatch {
         flush();
         if (timedOut) return { frames, timedOut: true };
         if (signal.aborted) throw watchCancelledError(this.closeSignal);
-        if (exited || this.session.info().status !== "running") {
-          flush();
-          return { frames, timedOut: false };
-        }
-        if (stream.options.includeFrames) {
-          const outcome = await observeWatchFrame(this.session, signal, this.closeSignal, () => timedOut);
-          // PROCESS_EXITED is terminal even if session.info() has not flipped yet: flush raw events
-          // queued during the observation, then end normally without waiting for another wake or timeout.
-          // No synthetic exit event is added; exit events are delivered only when the session queued one.
-          if (outcome.kind === "exited") {
-            flush();
-            return { frames, timedOut: false };
-          }
-          // Loop back to the head so queued raw events are flushed in order before a timeout return,
-          // and FRAME_PENDING is re-armed without waiting for another publish.
-          if (outcome.kind === "timedOut" || outcome.kind === "retry") continue;
+        if (exited) return { frames, timedOut: false };
+        if (completed) {
+          const outcome = completed;
+          completed = undefined;
+          if (outcome.kind === "error") throw outcome.error;
+          if (outcome.kind === "exited") return { frames, timedOut: false };
+          if (outcome.kind === "retry") framePending = true;
           if (outcome.kind === "observed") {
             const observation = outcome.observation;
-            if (observation.snapshot.frameId !== lastFrame) {
+            // 已推送的 output/resize 先于包含它们的快照。如果观察返回前已有更新，
+            // 重新取帧，防止恢复快照把消费端回滚到刚才推送的变化之前。
+            if (observation.snapshot.frameId < stream.latestRawFrameId) framePending = true;
+            else if (observation.snapshot.frameId !== lastFrame) {
               lastFrame = observation.snapshot.frameId;
               frames += 1;
               emit("frame", observation);
             }
           }
         }
+        // 至多一次观察在途。等待同步输出结束时仍要持续消费有界事件队列。
+        if (framePending && !observing) {
+          framePending = false;
+          observing = true;
+          void observeWatchFrame(this.session, signal, this.closeSignal, () => timedOut).then(
+            finishObservation,
+            (error: unknown) => finishObservation({ kind: "error", error })
+          );
+        }
         await waitForEvent();
       }
     } finally {
       if (timer !== undefined) clearTimeout(timer);
-      signal.removeEventListener("abort", abort);
+      signal.removeEventListener("abort", notify);
+      localStop.abort();
       this.watchStreams.delete(stream);
       subscription.dispose();
     }

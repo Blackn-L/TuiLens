@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import type { IPty } from "node-pty";
 import {
   ManagedSession,
@@ -14,6 +15,7 @@ import {
 import { SessionManager } from "../src/session/manager.js";
 import { ProtocolReplyGuard } from "../src/session/protocol-replies.js";
 import { createBrowserEngine } from "../src/engine/browser-engine.js";
+import { regionFingerprint } from "../src/core/locator.js";
 import { TuiLensError } from "../src/core/errors.js";
 import type { TerminalEngine, TerminalSnapshot } from "../src/core/types.js";
 import { RecordingWriter } from "../src/recording/writer.js";
@@ -344,6 +346,174 @@ test("同一批输出合并但显式输入保留顺序，并以轻量状态编�
     assert.ok(metrics.peakPendingBytes > 0);
   } finally {
     await f.session.close();
+  }
+});
+
+test("同步解析时首块立即调度，连续 1 KiB 输出跨轮合并且不会延长首块的期限", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.mock.method(performance, "now", () => 0);
+  const memory = memoryEngine();
+  const f = fixture(memory.engine, tmpdir());
+  const chunk = "x".repeat(1024);
+  try {
+    f.emit("READY");
+    await nextTurn();
+    assert.deepEqual(memory.writes, ["READY"]);
+    f.emit(chunk);
+    await nextTurn();
+    t.mock.timers.tick(1);
+    for (let i = 0; i < 15; i += 1) {
+      f.emit(chunk);
+      await nextTurn();
+    }
+    assert.equal(memory.writes.length, 1);
+    t.mock.timers.tick(1);
+    await nextTurn();
+    assert.deepEqual(memory.writes, ["READY", chunk.repeat(16)]);
+    // 不推进时钟，排空屏障也要包含尚在合并窗口内的尾部。
+    f.emit("END");
+    await f.session.whenQueuedOperationsSettle();
+    assert.equal(memory.current, "READY" + chunk.repeat(16) + "END");
+    assert.equal(f.session.metrics().pendingBytes, 0);
+  } finally {
+    await f.session.close();
+  }
+});
+
+test("引擎忙时跨轮积压的 1 KiB 输出按 32K 合并，最后一批先于 exit 提交", async () => {
+  const gate = deferred<void>();
+  const memory = memoryEngine();
+  const f = fixture(
+    {
+      ...memory.engine,
+      write: async (data) => {
+        await gate.promise;
+        await memory.engine.write(data);
+      },
+    },
+    tmpdir()
+  );
+  try {
+    f.emit("BLOCK");
+    await nextTurn();
+    const chunks = Array.from({ length: 100 }, (_, i) => String(i).padStart(1024, "x"));
+    for (const chunk of chunks) {
+      f.emit(chunk);
+      await nextTurn();
+    }
+    const expected = "BLOCK" + chunks.join("");
+    assert.equal(f.session.metrics().pendingBytes, expected.length);
+    for (const exit of f.exit) exit({ exitCode: 3 });
+    const wait = f.session.waitForExit({ timeoutMs: 1000 });
+    gate.resolve();
+    await wait;
+    assert.equal(memory.current, expected);
+    assert.deepEqual(
+      memory.writes.map((data) => data.length),
+      [5, 32768, 32768, 32768, 4096]
+    );
+    assert.equal(f.session.info().exitCode, 3);
+    assert.equal(f.session.metrics().writeBatches, 5);
+    assert.equal(f.session.metrics().pendingBytes, 0);
+  } finally {
+    gate.resolve();
+    await f.session.close();
+  }
+});
+
+test("观察占用队列时合批到期，释放后无需新输出也会自动提交", async () => {
+  const gate = deferred<void>();
+  const memory = memoryEngine();
+  const f = fixture(
+    {
+      ...memory.engine,
+      snapshot: async (id) => {
+        await gate.promise;
+        return snapshot(memory.current, id);
+      },
+    },
+    tmpdir()
+  );
+  try {
+    const observation = f.session.observe();
+    f.emit("A");
+    await nextTurn();
+    f.emit("B");
+    await nextTurn();
+    assert.equal(memory.current, "");
+    gate.resolve();
+    assert.equal((await observation).snapshot.text, "");
+    await nextTurn();
+    assert.deepEqual(memory.writes, ["AB"]);
+    assert.equal(f.session.metrics().pendingBytes, 0);
+  } finally {
+    gate.resolve();
+    await f.session.close();
+  }
+});
+
+test("忙碌时已到期的合批不跨越文本探测、观察、输入、标记和尺寸屏障", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tuilens-output-order-"));
+  const writer = await RecordingWriter.create(directory, "order", {
+    type: "header",
+    version: 2,
+    cols: 10,
+    rows: 2,
+    renderer: "headless",
+  });
+  const gate = deferred<void>();
+  const memory = memoryEngine();
+  const f = fixture(
+    {
+      ...memory.engine,
+      write: async (data) => {
+        await gate.promise;
+        await memory.engine.write(data);
+      },
+      probeText: async (text) => ({ count: memory.current.includes(text) ? 1 : 0, matches: [] }),
+    },
+    directory,
+    writer
+  );
+  try {
+    f.emit("A");
+    await nextTurn();
+    f.emit("B");
+    await nextTurn();
+    f.emit("C");
+    const has = f.session.hasText("D", {});
+    f.emit("D");
+    const probe = f.session.probeText("E", undefined, undefined, {});
+    f.emit("E");
+    const observation = f.session.observe();
+    f.emit("F");
+    const input = f.session.inputWithFrame({ type: "key", key: "Enter" });
+    f.emit("G");
+    const marker = f.session.mark("checkpoint");
+    f.emit("H");
+    const resize = f.session.resize(20, 5);
+    f.emit("I");
+    const final = f.session.observe();
+    gate.resolve();
+    assert.equal(await has, false);
+    assert.deepEqual(await probe, { count: 0, matches: [], frameId: 3 });
+    assert.equal((await observation).snapshot.text, "ABCDE");
+    assert.equal((await input).frameId, 5);
+    await Promise.all([marker, resize]);
+    assert.equal((await final).snapshot.text, "ABCDEFGHI");
+    await writer.close();
+    const events = (await readFile(writer.path, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    assert.deepEqual(
+      events.map((event) => event.data ?? event.type),
+      ["header", "A", "BC", "D", "E", "F", "input", "G", "marker", "H", "resize", "I", "end"]
+    );
+  } finally {
+    gate.resolve();
+    await f.session.close();
+    await rm(directory, { recursive: true, force: true });
   }
 });
 
@@ -762,8 +932,7 @@ test("逐字输入期间回显被实时消费，录制中相邻字素的 output 
   const f = echoFixture(memory.engine, directory, writer);
   try {
     await f.session.input({ type: "text", text: "abcd", delayMs: 60 });
-    // 最后一个字素的回显在写入后的下一个 setImmediate 才封口入队；先让出一次并等队列排空，再关闭录制器。
-    await new Promise<void>((resolve) => setImmediate(resolve));
+    // 排空屏障也应包含最后一个字素尚未提交的回显。
     await f.session.whenQueuedOperationsSettle();
     await writer.close();
     const records = (await readFile(writer.path, "utf8"))
@@ -927,6 +1096,54 @@ test("并发 input 不会与逐字输入交错", async () => {
     await f.session.close();
   }
 });
+
+for (const check of ["frame", "region", "Up"]) {
+  test("逐字输入锁释放时，阻塞观察期间已到期的输出必须先于后续输入 " + check, async () => {
+    const engine = await createBrowserEngine({ cols: 10, rows: 2, onData() {} });
+    const entered = deferred<void>();
+    const release = deferred<void>();
+    const f = fixture(engine, tmpdir());
+    try {
+      f.emit("A");
+      const { snapshot: before } = await f.session.observe({ view: "cells" });
+      const bounds = { x: 0, y: 0, width: 1, height: 1 };
+      const region = { bounds, fingerprint: regionFingerprint(before, bounds) };
+      const snapshot = engine.snapshot;
+      engine.snapshot = async (...args) => {
+        entered.resolve();
+        await release.promise;
+        return snapshot(...args);
+      };
+      const typing = f.session.input({ type: "text", text: "aa", delayMs: 60 });
+      const next =
+        check === "Up"
+          ? f.session.input({ type: "key", key: "Up" })
+          : f.session.input(
+              { type: "key", key: "Enter" },
+              check === "frame" ? { frameId: before.frameId } : { region }
+            );
+      // 先让逐字输入开始，再让观察占用会话队列直至输入锁释放。
+      await nextTurn();
+      const blocked = f.session.observe();
+      await entered.promise;
+      f.emit("\rB\x1b[?1h");
+      await typing;
+      await nextTurn();
+      release.resolve();
+      await blocked;
+      if (check === "Up") {
+        await next;
+        assert.deepEqual(f.written, ["a", "a", "\x1bOA"]);
+      } else {
+        await assert.rejects(next, { code: check === "frame" ? "STALE_FRAME" : "STALE_REGION" });
+        assert.deepEqual(f.written, ["a", "a"]);
+      }
+    } finally {
+      release.resolve();
+      await f.session.close();
+    }
+  });
+}
 
 test("排在慢速逐字输入之后的普通输入会被送达，非法参数仍报 INVALID_ARGUMENT", { timeout: 60000 }, async () => {
   const memory = memoryEngine();
@@ -1222,6 +1439,63 @@ test("大批 Unicode 输出按上限拆分且不破坏代理对", async () => {
     assert.ok(memory.writes.length >= 3);
     assert.ok(memory.writes.every((chunk) => chunk.length <= 32768 && !/[\ud800-\udbff]$/u.test(chunk)));
     assert.equal(f.session.metrics().appliedBytes, Buffer.byteLength(value));
+    assert.equal(f.session.metrics().pendingBytes, 0);
+  } finally {
+    await f.session.close();
+  }
+});
+
+test("跨 PTY 回调的组合字素和 CRLF 不被 32K 批次边界拆开", async () => {
+  const memory = memoryEngine();
+  const f = fixture(memory.engine, tmpdir());
+  try {
+    for (const glyph of ["e\u0301", "👩‍💻", "🇨🇳", "👍🏽", "\r\n"]) {
+      const first = [...glyph][0]!;
+      const prefix = "x".repeat(32768 - first.length);
+      f.emit(prefix + first);
+      f.emit(glyph.slice(first.length) + "中");
+      await f.session.whenQueuedOperationsSettle();
+      assert.deepEqual(memory.writes.slice(-2), [prefix, glyph + "中"]);
+    }
+    const oversized = "🚀" + "\u0301".repeat(40000);
+    f.emit(oversized);
+    await f.session.whenQueuedOperationsSettle();
+    assert.equal(memory.writes.slice(-2).join(""), oversized);
+    assert.ok(memory.writes.every((chunk) => chunk.length > 0 && chunk.length <= 32768));
+    assert.equal(f.session.metrics().appliedBytes, Buffer.byteLength(memory.current));
+    assert.equal(f.session.metrics().pendingBytes, 0);
+  } finally {
+    await f.session.close();
+  }
+});
+
+test("同步引擎排空积压时让出事件循环，取消可赶在排队输入前生效", async (t) => {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const memory = memoryEngine();
+  const f = fixture(
+    {
+      ...memory.engine,
+      write: async (data) => {
+        now += 2;
+        await memory.engine.write(data);
+      },
+    },
+    tmpdir()
+  );
+  try {
+    const controller = new AbortController();
+    const output = "Z".repeat(8 * 32768);
+    f.emit(output);
+    const input = f.session.input({ type: "key", key: "Enter" }, undefined, { signal: controller.signal });
+    const rejected = assert.rejects(input, { code: "ABORTED" });
+    await nextTurn();
+    controller.abort();
+    await rejected;
+    assert.ok(memory.writes.length > 0 && memory.writes.length < 8);
+    await f.session.whenQueuedOperationsSettle();
+    assert.deepEqual(f.written, []);
+    assert.equal(memory.current, output);
     assert.equal(f.session.metrics().pendingBytes, 0);
   } finally {
     await f.session.close();

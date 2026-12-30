@@ -289,6 +289,56 @@ test("watch events includeFrames 观察报 PROCESS_EXITED 时立即刷新已入�
   assert.equal(stub.disposed(), 1);
 });
 
+test("watch events refreshes a late snapshot overtaken by raw output", async () => {
+  const f = ptyFixture();
+  let text = "A";
+  const { engine } = engineFixture(() => text);
+  const session = new ManagedSession(watchSessionInfo(), engine, f.pty, tmpdir());
+  const observe = session.observe.bind(session);
+  session.observe = async (...args) => {
+    const frame = await observe(...args);
+    if (frame.snapshot.text === "A") {
+      text = "AB";
+      f.emit("B");
+      await session.whenQueuedOperationsSettle();
+    }
+    return frame;
+  };
+  const received: string[] = [];
+  try {
+    await session.watch(
+      1000,
+      {},
+      (event, data) => {
+        if (event === "output") received.push((data as { data: string }).data);
+        if (event === "frame") {
+          received.push((data as Observation).snapshot.text);
+          f.exit();
+        }
+      },
+      500,
+      { mode: "events", includeFrames: true }
+    );
+    assert.deepEqual(received, ["B", "AB"]);
+  } finally {
+    await session.close();
+  }
+});
+
+test("watch events waits for the queued exit when status changes before the recorder finishes", async () => {
+  const stub = watchStub(pendingUntilAborted);
+  const stream = new SessionWatch(stub.session, new AbortController().signal, () => 0);
+  const events: WatchEventName[] = [];
+  const watching = stream.watch(50, {}, (event) => events.push(event), 1000, { mode: "events", includeFrames: true });
+  stream.push({ type: "output", data: "LAST", atMs: 1 });
+  stub.info.status = "exited";
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  stream.push({ type: "exit", code: 0, atMs: 2 });
+  assert.deepEqual(await watching, { frames: 0, timedOut: false });
+  assert.deepEqual(events, ["output", "exit"]);
+  assert.equal(stub.disposed(), 1);
+});
+
 test("watch events includeFrames 观察直接报 SESSION_CLOSED 时立即以 SESSION_CLOSED 拒绝", {
   timeout: 10000,
 }, async () => {

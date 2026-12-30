@@ -12,6 +12,7 @@ launch --cwd <path> [--terminal-profile kitty|wezterm|...|<JSON>]
                                      headless is the default; screenshots prefer WebGL, falling back to DOM;
                                      explicit dom/webgl activate Chromium immediately (dom forces DOM)
 launch --json <JSON>                 also accepts --file <path> or --stdin
+                                     launch starts a process. Use wait for an application prompt before automated input.
 list [--all]                         list CLI sessions or inventory the shared daemon
 handoff <id>                         issue a one-time token for a CLI-owned session
 adopt --stdin                         read a JSON object with id and token to transfer a session to the CLI
@@ -47,6 +48,8 @@ probe [--font-file <path>] [--font-family <css>] [--strict-font]
 watch <id> [--interval 250] [--timeout 0] [--control]  daemon-pushed JSONL screen stream; --control forwards terminal input
 watch <id> --mode events [--no-output] [--no-input] [--include-input-text]
                                       stream raw ANSI output, redacted input, resize, marker and exit events
+                                      short disconnects retry within the timeout. Events report gap then frame unless --no-output.
+                                      --control buffers keys until first attach (512 chunks / 64 KiB), drops keys during recovery. Ctrl+C detaches.
 mark <id> <name> [--label <text>] [--data <JSON>]  add a bounded marker to an active recording
 export <recording> --format cast|frames|gif --out <path> [--every-ms <ms>] [--at-markers]
                                       [--from-ms <ms>|--from-marker <name>] [--to-ms <ms>|--to-marker <name>]
@@ -94,6 +97,7 @@ launch --cwd <路径> [--terminal-profile kitty|wezterm|...|<JSON>]
                                      默认 headless；截图视觉层优先 WebGL，不可用回退 DOM；
                                      显式 dom/webgl 立即激活 Chromium（dom 强制 DOM）
 launch --json <JSON>                 也可使用 --file <文件> 或 --stdin
+                                     launch 启动进程。自动化输入前请用 wait 确认应用提示已出现。
 list [--all]                        列出 CLI 会话，或查看共享 daemon 的会话概况
 handoff <id>                        为 CLI 持有的会话签发一次性交接令牌
 adopt --stdin                       从标准输入读取含 id 和 token 的 JSON 对象，将会话交给 CLI
@@ -129,6 +133,8 @@ probe [--font-file <路径>] [--font-family <CSS>] [--strict-font]
 watch <id> [--interval 250] [--timeout 0] [--control]  服务端推送的 JSONL 实时画面流；--control 转发终端输入
 watch <id> --mode events [--no-output] [--no-input] [--include-input-text]
                                       推送原始 ANSI 输出、脱敏输入、resize、marker 与 exit 事件
+                                      短暂断线在剩余超时内重试。events 输出 gap，恢复时输出 frame（--no-output 隐藏画面）。
+                                      --control 首次挂载前缓存按键（512 块 / 64 KiB），恢复期间丢弃按键，Ctrl+C 脱离。
 mark <id> <名称> [--label <文本>] [--data <JSON>]  向正在进行的录制写入有界业务标记
 export <录制文件> --format cast|frames|gif --out <路径> [--every-ms <毫秒>] [--at-markers]
                                       [--from-ms <毫秒>|--from-marker <名称>] [--to-ms <毫秒>|--to-marker <名称>]

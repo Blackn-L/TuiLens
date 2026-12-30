@@ -18,6 +18,7 @@ import type {
 } from "../core/types.js";
 import { BrowserHost } from "./browser-host.js";
 import { initializeBrowserRuntime } from "./browser-runtime.js";
+import { assertDimensions } from "./vt-core.js";
 import { DEFAULT_TERMINAL_THEME } from "./theme.js";
 import { unpackGrid } from "./snapshot-codec.js";
 import { Osc1337Normalizer } from "./osc1337.js";
@@ -191,12 +192,6 @@ export async function runtimeRenderCountForTests(engine: TerminalEngine): Promis
   return page.evaluate(() => window.__tuilens.renderCount());
 }
 
-function assertDimensions(cols: number, rows: number): void {
-  if (!Number.isInteger(cols) || !Number.isInteger(rows) || cols < 2 || rows < 2 || cols > 500 || rows > 250) {
-    throw new TuiLensError("INVALID_SIZE", "终端尺寸必须为 2–500 列、2–250 行的整数");
-  }
-}
-
 function renderMetadata(render: Omit<RenderMetadata, "fingerprint">): RenderMetadata {
   const { paintMs, ...stable } = render;
   const fingerprint = createHash("sha256").update(JSON.stringify(stable)).digest("hex").slice(0, 16);
@@ -212,13 +207,22 @@ export async function createVisualPageEngine(options: BrowserEngineOptions): Pro
  * 各自使用独立上下文与页面。返回的 `shutdown` 必须在管理器关闭时调用。
  */
 export function createVisualEngineFactory(executablePath?: string) {
-  const resolved = resolveBrowserExecutable(executablePath);
-  // 最后一个页面关闭后短暂保留共享进程，供连续的视觉任务复用。
-  const host = new BrowserHost(resolved, true);
-  const factory = ((options: BrowserEngineOptions) => createEngine(options, host)) as EngineFactory & {
+  // 固定工厂创建时的配置。空字符串表示自动探测，避免首次截图时重新读取环境变量。
+  const configured = executablePath ?? process.env.TUILENS_BROWSER_PATH ?? "";
+  let host: BrowserHost | undefined;
+  let stopped = false;
+  const factory = (async (options: BrowserEngineOptions) => {
+    if (stopped) throw new TuiLensError("ENGINE_CLOSED", "终端引擎已关闭");
+    // 首次视觉请求才检查浏览器路径；并发请求在第一个 await 前就共享同一宿主。
+    host ??= new BrowserHost(resolveBrowserExecutable(configured), true);
+    return createEngine(options, host);
+  }) as EngineFactory & {
     shutdown(): Promise<void>;
   };
-  factory.shutdown = () => host.shutdown();
+  factory.shutdown = async () => {
+    stopped = true;
+    await host?.shutdown();
+  };
   return factory;
 }
 

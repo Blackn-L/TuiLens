@@ -48,6 +48,9 @@ import type { PtyHandle } from "./pty-runtime.js";
 
 const MAX_PENDING_BYTES = 16 * 1024 * 1024;
 const MAX_BATCH_CHARS = 32 * 1024;
+const BURST_WINDOW_MS = 2;
+const OUTPUT_SLICE_MS = 4;
+const outputGraphemes = new Intl.Segmenter("en", { granularity: "grapheme" });
 const MAX_SESSION_SUBSCRIBERS = 16;
 const MAX_SUBSCRIBER_COALESCE_MS = 60_000;
 export const MAX_FRAME_HISTORY = 16;
@@ -178,7 +181,9 @@ export class ManagedSession {
   private batch: string[] = [];
   private batchChars = 0;
   private batchBytes = 0;
-  private batchTimer: NodeJS.Immediate | undefined;
+  private cancelBatchTimer: (() => void) | undefined;
+  private lastOutputAt = -Infinity;
+  private outputSliceStarted = 0;
   private pausedAt: number | undefined;
   private closing = false;
   private closePromise: Promise<void> | undefined;
@@ -484,6 +489,7 @@ export class ManagedSession {
 
   /** Operations already queued may still be committing after their caller was cancelled. */
   whenQueuedOperationsSettle(): Promise<void> {
+    this.sealBatch();
     // 逐字循环不在 this.tail 上：取消后它可能还在写最后一个字素，必须连同输入互斥链一起等待。
     return Promise.all([this.tail, this.inputTail]).then(() => {});
   }
@@ -499,7 +505,7 @@ export class ManagedSession {
   }
 
   private receive(data: string): void {
-    if (this.closing || this.fault) return;
+    if (!data.length || this.closing || this.fault) return;
     this.protocolGuard.observeOutput(data);
     const bytes = Buffer.byteLength(data);
     this.counters.receivedBytes += bytes;
@@ -524,43 +530,87 @@ export class ManagedSession {
         this.setFault(error);
       }
     }
-    let start = 0;
-    while (start < data.length) {
-      const part = sliceUtf16(data, start, start + MAX_BATCH_CHARS - this.batchChars);
-      if (!part.length) {
-        this.sealBatch();
-        continue;
-      }
-      this.batch.push(part);
-      this.batchChars += part.length;
-      this.batchBytes += Buffer.byteLength(part);
-      start += part.length;
-      if (this.batchChars >= MAX_BATCH_CHARS - 1) this.sealBatch();
-    }
-    // 同一事件循环批次合并；显式操作会主动封口，保持其与之前数据的顺序。
-    if (this.batch.length && this.batchTimer === undefined) {
-      this.batchTimer = setImmediate(() => this.sealBatch());
+    if (this.counters.pendingBytes === bytes) this.outputSliceStarted = performance.now();
+    this.batch.push(data);
+    this.batchChars += data.length;
+    this.batchBytes += bytes;
+    if (this.batchChars > MAX_BATCH_CHARS) this.flushFullBatches();
+    if (!this.cancelBatchTimer) this.scheduleBatch();
+  }
+
+  private scheduleBatch(): void {
+    // 到期只请求消费。队列忙时继续合并到真正轮到这一批；显式屏障或满批会先换掉 batch。
+    const batch = this.batch;
+    const ready = () => {
+      void this.tail.then(() => {
+        if (this.batch === batch) this.sealBatch();
+      });
+    };
+    if (performance.now() - this.lastOutputAt < BURST_WINDOW_MS) {
+      // 连续小块跨多个 poll 轮次到达。窗口从首块起算，后续数据不延长等待。
+      const timer = setTimeout(ready, BURST_WINDOW_MS);
+      this.cancelBatchTimer = () => clearTimeout(timer);
+    } else {
+      const immediate = setImmediate(ready);
+      this.cancelBatchTimer = () => clearImmediate(immediate);
     }
   }
 
-  private sealBatch(): void {
-    if (this.batchTimer !== undefined) clearImmediate(this.batchTimer);
-    this.batchTimer = undefined;
-    if (!this.batch.length) return;
-    const data = this.batch.join("");
-    const bytes = this.batchBytes;
+  private resetBatch(): void {
+    this.cancelBatchTimer?.();
+    this.cancelBatchTimer = undefined;
     this.batch = [];
     this.batchChars = 0;
     this.batchBytes = 0;
+  }
+
+  private flushFullBatches(): void {
+    const data = this.batch.join("");
+    let remainingBytes = this.batchBytes;
+    this.resetBatch();
+    // 先合并再切，连跨 PTY 回调的字素也能看到。常见 ASCII 边界无需分词。
+    let segments: Intl.Segments | undefined;
+    let start = 0;
+    while (data.length - start > MAX_BATCH_CHARS) {
+      let end = start + MAX_BATCH_CHARS;
+      if (data.charCodeAt(end) > 127 || data.charCodeAt(end - 1) > 127) {
+        segments ??= outputGraphemes.segment(data);
+        const boundary = segments.containing(end)!.index;
+        // 单个字素本身超过硬上限时仍需前进，至少不切断代理对。
+        end = boundary > start ? boundary : start + sliceUtf16(data, start, end).length;
+      } else if (data[end - 1] === "\r" && data[end] === "\n") {
+        end -= 1;
+      }
+      const part = data.slice(start, end);
+      const bytes = Buffer.byteLength(part);
+      this.enqueueOutput(part, bytes);
+      remainingBytes -= bytes;
+      start = end;
+    }
+    this.batch.push(data.slice(start));
+    this.batchChars = data.length - start;
+    this.batchBytes = remainingBytes;
+  }
+
+  private sealBatch(): void {
+    if (!this.batch.length) return;
+    const data = this.batch.length === 1 ? this.batch[0]! : this.batch.join("");
+    const bytes = this.batchBytes;
+    this.resetBatch();
+    this.enqueueOutput(data, bytes);
+  }
+
+  private enqueueOutput(data: string, bytes: number): void {
     void this.enqueue(async () => {
       try {
         if (!this.closing && !this.fault) {
           await this.engine.write(data);
-          await this.recorder?.append({ type: "output", data });
-          this.watchers.push({ type: "output", data, atMs: this.currentAtMs() });
+          if (this.recorder) await this.recorder.append({ type: "output", data });
+          this.lastOutputAt = performance.now();
           this.counters.appliedBytes += bytes;
           this.counters.writeBatches += 1;
           this.frameId += 1;
+          this.watchers.push({ type: "output", data, atMs: this.currentAtMs() }, this.frameId);
           this.publishFrame();
         }
       } finally {
@@ -570,6 +620,16 @@ export class ManagedSession {
           this.pausedAt = undefined;
           if (!this.closing && !this.exited) this.pty.resume();
         }
+      }
+      // 同步解析时连续的 Promise 微任务可能饿死 PTY、超时和取消回调。
+      if (
+        this.counters.pendingBytes &&
+        !this.closing &&
+        !this.fault &&
+        this.lastOutputAt - this.outputSliceStarted >= OUTPUT_SLICE_MS
+      ) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        this.outputSliceStarted = performance.now();
       }
     }).catch((error: unknown) => this.setFault(error));
   }
@@ -848,6 +908,8 @@ export class ManagedSession {
       });
       const operation = this.inputTail.then(() => {
         signalAcquired();
+        // 等待逐字输入锁时，新的 PTY 输出可能仍在合批。守卫和按键编码必须看到这些变化。
+        this.sealBatch();
         return perform(false);
       });
       if (typing) this.typingInFlight += 1;
@@ -1003,8 +1065,8 @@ export class ManagedSession {
       this.details.cols = cols;
       this.details.rows = rows;
       await this.recorder?.append({ type: "resize", cols, rows });
-      this.watchers.push({ type: "resize", cols, rows, atMs: this.currentAtMs() });
       this.frameId += 1;
+      this.watchers.push({ type: "resize", cols, rows, atMs: this.currentAtMs() }, this.frameId);
       this.publishFrame();
       return this.info();
     });
