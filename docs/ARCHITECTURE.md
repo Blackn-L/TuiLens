@@ -38,13 +38,32 @@ explicit `dom`/`webgl` or enabled image protocols. Otherwise the first screensho
 requiring capture, paint or glyph measurement activates it. The browser can supply Kitty graphics
 replies and size reports that depend on rendering.
 
-On the first visual request, Node queries the bundled libghostty-vt Unicode functions for
-cell widths and grapheme properties. It caches the resulting ranges and passes them to each
-page. DOM and WebGL use the same xterm.js Unicode provider for live output and replay. The
-page filters isolated zero-width code points after VT parsing, so they cannot advance the
-cursor or wrap a padded row. Marks that extend a preceding cell stay with that cell, even
-across writes. The print hook uses xterm.js 6 internals. Run `tests/vt-visual-width.test.ts`
-when upgrading xterm.js, its Unicode addon or libghostty-vt.
+On the first visual request, Node derives one byte per code point from the bundled libghostty-vt:
+cell width, grapheme break class, and whether a variation selector after it is valid. Control
+characters and surrogates are given width 1; they never reach the page's PRINT path. The classes
+come from libghostty-vt's own grapheme function, and the break table reproduces the rule
+libghostty-vt applies between the code points of a cell (UAX #29 with its emoji tailoring). Node
+caches the resulting ranges and passes them with the table to each page. DOM and WebGL use the
+same xterm.js Unicode provider for live output and replay, so the page never consults xterm's own
+width tables. The page filters isolated zero-width code points after VT parsing, so they cannot
+advance the cursor or wrap a padded row. Marks that extend a preceding cell stay with that cell,
+even across writes. The page also keeps U+FEFF, which xterm.js drops while decoding, and answers
+REP (CSI b) itself: xterm.js repeats nothing after a control sequence and repeats a whole cluster,
+while Ghostty repeats the last code point that started a cell. xterm.js cannot tell `CSI 1; b`
+from `CSI 1;0 b`, so every REP whose last parameter is empty is ignored where Ghostty repeats
+once.
+The hook also settles what xterm.js leaves different from Ghostty around the cursor: a pending wrap
+after EL1/EL2/ED1/ED2 and RI, the row that DECRC restores once the screen has scrolled, the
+continuation cell that ICH leaves behind on the second half of a wide character, and the half of a
+wide character that a narrowing resize can leave on the last column. Insert mode is printed one code
+point at a time, because xterm.js shifts the new row when a wide character wraps at the last column
+and Ghostty does not. Ghostty keeps at most 65 code points in one cell and xterm.js keeps all of
+them: a cell that collects more joining marks than that has a longer text in the screenshot page,
+and a mark that Ghostty drops for that reason can also make the next character start a new cell
+there. No terminal output with fewer than 65 code points in one cell is affected.
+The print hook uses xterm.js 6 internals. Run `tests/vt-visual-width.test.ts` when upgrading
+xterm.js or libghostty-vt; it checks every printable code point against a scratch libghostty-vt
+terminal in every grapheme state.
 
 When the lazy visual layer activates, `selectVisualRenderer` requests WebGL for omitted, `headless` and
 `webgl` renderer settings; only explicit `dom` forces DOM. WebGL uses whole-cell geometry for block and

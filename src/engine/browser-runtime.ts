@@ -81,9 +81,6 @@ interface WebglAddonRuntime {
 
 interface RuntimeWindow extends Window {
   Terminal: typeof Terminal;
-  UnicodeGraphemesAddon: {
-    UnicodeGraphemesAddon: new () => { activate(terminal: Terminal): void; dispose(): void };
-  };
   ImageAddon: { ImageAddon: new (options: IImageAddonOptions) => ImageAddon };
   /** 仅 Kitty 图形启用时传 `preserveDrawingBuffer=true`，供负 z 图层读回画布像素。 */
   WebglAddon?: { WebglAddon: new (preserveDrawingBuffer?: boolean) => WebglAddonRuntime };
@@ -174,8 +171,6 @@ export async function initializeBrowserRuntime(options: RuntimeOptions): Promise
       getWinSizeChars: true,
     },
   });
-  terminal.loadAddon(new host.UnicodeGraphemesAddon.UnicodeGraphemesAddon());
-  terminal.unicode.activeVersion = "15-graphemes";
   const widthListener = host.__tuilensInstallWidths(terminal);
   const container = document.querySelector<HTMLElement>("#terminal");
   if (!container) throw new Error("Terminal container is missing");

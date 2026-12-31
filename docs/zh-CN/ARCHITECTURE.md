@@ -13,12 +13,23 @@ libghostty-vt 1.1.0 WASM。`GhosttyVt` 适配器实现内部 `VtCore` 接口，�
 `dom`/`webgl` 或启用图片协议时立即创建视觉层，否则在首次截图、需要截图的视觉比较、paint
 或字形测量时按需创建。浏览器还可提供 Kitty 图形应答和依赖实际绘制的尺寸报告。
 
-首次创建视觉层时，Node 通过随包 libghostty-vt 的 Unicode 接口查询格宽与字素属性，
-把结果按码位区间缓存后传给每个页面。DOM 和 WebGL 在实时输出与回放时使用同一个
-xterm.js Unicode 提供器。页面在 VT 解析后处理正文，孤立的零宽码位不会推动光标，
-也不会让补满空格的行多折一行。能与前一格组合的标记会保留在原格内，跨块写入时同样有效。
-这段逻辑依赖 xterm.js 6 的内部打印接口，升级 xterm.js、Unicode 插件或 libghostty-vt
-时需重跑 `tests/vt-visual-width.test.ts`。
+首次创建视觉层时，Node 从随包 libghostty-vt 导出每个码位的一个字节：格宽、字素断行类别，以及其后
+能否接变体选择符。控制字符与代理项的格宽固定为 1，它们不会进入页面的 PRINT 路径。类别取自
+libghostty-vt 自身的字素函数，断行表复现 libghostty-vt 在同一格的码位
+之间使用的规则（UAX #29 及其 emoji 定制）。Node 把结果按码位区间缓存后连同断行表传给每个页面。
+DOM 和 WebGL 在实时输出与回放时使用同一个 xterm.js Unicode 提供器，页面不再查 xterm 自带的
+宽度表。页面在 VT 解析后处理正文，孤立的零宽码位不会推动光标，也不会让补满空格的行多折一行。
+能与前一格组合的标记会保留在原格内，跨块写入时同样有效。页面还会保留 xterm.js 解码时丢弃的
+U+FEFF，并自行应答 REP（CSI b）：xterm.js 在控制序列之后不重复，且会重复整个字素簇，而 Ghostty
+重复的是最后一个开启新格的码位。xterm.js 区分不了 `CSI 1; b` 与 `CSI 1;0 b`，因此末位参数为空的
+REP 都会被忽略，而 Ghostty 会重复一次。这段 hook 还会把 xterm.js 与 Ghostty 在光标附近的差异拉齐：
+EL1/EL2/ED1/ED2 与 RI 之后的待换行状态、屏幕滚动之后 DECRC 恢复的行、在宽字续格上执行 ICH 留下的
+孤立续格，以及缩窄后可能留在末列的半个宽字。插入模式下逐个码位写入，因为宽字在末列折行时 xterm.js
+会把新行整体右移，而 Ghostty 不会。Ghostty 在一格内最多保留 65 个码位，xterm.js 不设上限：合并标记
+超过这个数量的格在截图页里文本更长，被 Ghostty 因此丢弃的标记还可能让下一个字符在那里另起一格。
+一格内不足 65 个码位的输出不受影响。这段逻辑依赖 xterm.js 6 的内部打印
+接口，升级 xterm.js 或 libghostty-vt 时需重跑 `tests/vt-visual-width.test.ts`，该测试会在每种字素
+状态下用真实的 libghostty-vt 终端核对全部可打印码位。
 
 懒加载视觉层激活时，`selectVisualRenderer` 对缺省、`headless`
 与 `webgl` 请求一律优先 WebGL，只有显式 `dom` 强制 DOM。WebGL 对块字符与线框使用整格几何绘制，

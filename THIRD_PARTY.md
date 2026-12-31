@@ -7,7 +7,6 @@ Direct runtime dependencies / 直接运行依赖：
 | node-pty | 1.2.0-beta.19 | PTY / ConPTY 进程通道 | MIT |
 | libghostty-vt | 1.1.0 | Headless terminal engine (WASM) / 无头终端解析核心 | [MIT](vendor/ghostty-vt/LICENSE) |
 | @xterm/xterm | 6.0.0 | Browser renderer / 浏览器绘制 | MIT |
-| @xterm/addon-unicode-graphemes | 0.4.0 | Browser grapheme handling / 浏览器字素与宽字符处理 | MIT |
 | @xterm/addon-image | 0.9.0 | SIXEL rendering / 图像渲染 | MIT |
 | @xterm/addon-webgl | 0.19.0 | Preferred visual renderer with DOM fallback / 视觉层优先使用的 WebGL 绘制（可回退 DOM） | MIT |
 | pngjs | 7.0.0 | PNG decoding and comparison / PNG 解码和比较 | MIT |

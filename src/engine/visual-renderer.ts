@@ -298,7 +298,6 @@ async function createEngine(options: BrowserEngineOptions, shared?: BrowserHost)
       "<!doctype html><html><head><meta charset='utf-8'></head><body><div id='terminal'></div></body></html>"
     );
     const terminalModule = require.resolve("@xterm/xterm");
-    const addonModule = require.resolve("@xterm/addon-unicode-graphemes");
     await page.addStyleTag({ path: join(dirname(terminalModule), "../css/xterm.css") });
     await page.addStyleTag({
       content:
@@ -330,8 +329,7 @@ async function createEngine(options: BrowserEngineOptions, shared?: BrowserHost)
       }
     }
     await page.addScriptTag({ path: terminalModule });
-    await page.addScriptTag({ path: addonModule });
-    await page.evaluate(installVisualWidths, visualWidths());
+    await page.evaluate(installVisualWidths, await visualWidths());
     if (graphics.sixel || graphics.iterm) {
       await page.addScriptTag({ path: require.resolve("@xterm/addon-image") });
     }
