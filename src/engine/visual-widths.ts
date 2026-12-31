@@ -301,12 +301,13 @@ async function buildVisualWidths(): Promise<VisualWidths> {
   }
 }
 
-/** xterm 6 的公开 parser API 没有 PRINT hook，限制内部接口的使用范围。 */
+/** xterm 只读 charProperties 返回值的低三位（合并位与两格宽度），其余位是页面自用的字素状态。 */
 interface PrintCore {
   _inputHandler: {
     print(data: Uint32Array, start: number, end: number): void;
     _parser: { precedingJoinState: number };
     _stringDecoder: { decode(input: string, target: Uint32Array): number };
+    _parseBuffer: Uint32Array;
     _coreService: { decPrivateModes: { wraparound: boolean }; modes: { insertMode: boolean } };
     eraseInLine(params: { params: number[] }, respectProtect?: boolean): boolean;
     eraseInDisplay(params: { params: number[] }, respectProtect?: boolean): boolean;
@@ -314,21 +315,53 @@ interface PrintCore {
     reverseIndex(): boolean;
     saveCursor(): boolean;
     restoreCursor(): boolean;
-    _activeBuffer: {
-      x: number;
-      y: number;
-      ybase: number;
-      lines: {
-        length: number;
-        get(row: number): {
-          getString(x: number): string;
-          getWidth(x: number): number;
-          setCellFromCodepoint(x: number, code: number, width: number, attrs: unknown): void;
-        };
-      };
-    };
+    /** Background-colour-erase attributes: the pen's background, nothing else. */
+    _eraseAttrData(): unknown;
+    _activeBuffer: BufferState;
     _curAttrData: unknown;
   };
+  _bufferService?: { buffers: { normal: BufferState; alt: BufferState } };
+  /** Creates the DOM renderer; called on open and again when the WebGL addon falls back. */
+  _createRenderer?: (...args: unknown[]) => unknown;
+}
+
+interface BufferState extends BufferLines {
+  x: number;
+  y: number;
+  ybase: number;
+  scrollTop: number;
+}
+
+interface BufferLines {
+  lines: {
+    length: number;
+    get(row: number): {
+      getString(x: number): string;
+      getWidth(x: number): number;
+      getTrimmedLength(): number;
+      addCodepointToCell(x: number, code: number, width: number): void;
+      setCellFromCodepoint(x: number, code: number, width: number, attrs: unknown): void;
+    };
+  };
+  /** xterm's own DECSC slot: an absolute row, which follows its line through a resize. */
+  savedX: number;
+  savedY: number;
+  _hasScrollback?: boolean;
+}
+
+/** One cell as xterm's DOM row factory reads it. */
+interface DomCell {
+  getWidth(): number;
+  getChars(): string;
+  isCombined(): boolean;
+  isInvisible(): boolean;
+  isUnderline(): boolean;
+  isOverline(): boolean;
+}
+
+interface DomRowFactory {
+  createRow(...args: unknown[]): HTMLElement[];
+  _workCell?: DomCell;
 }
 
 declare global {
@@ -355,9 +388,17 @@ export function installVisualWidths(config: VisualWidths): void {
     const STATE = 7 << 8;
     const VS_BASE = 1 << 11;
     const VALID = 1 << 12;
+    // 所在格的第一个码位是扩展象形文字。模式 2027 关闭时，变体选择符只跟在它后面。
+    const PICTOGRAPH = 1 << 13;
     const PREPEND = 1;
+    const EXTENDED_PICTOGRAPHIC = 11;
     const REPLACEMENT = Uint32Array.of(0xfffd);
     const REPEAT = new Uint32Array(4096);
+    // xterm 按输入的 UTF-16 码元数给解析缓冲区定长，上限是 131072。
+    const PARSE_BUFFER_LENGTH = 131073;
+
+    // 模式 2027：关闭后 libghostty-vt 不再套用字素断行规则。xterm 6 不认识这个模式，页面自己记。
+    let graphemes = true;
 
     const wcwidth = (cp: number) => (properties(cp) & 3) as 0 | 1 | 2;
     const charProperties = (cp: number, preceding: number): number => {
@@ -365,12 +406,18 @@ export function installVisualWidths(config: VisualWidths): void {
       const width = props & 3;
       const cls = (props >> 2) & 31;
       const variation = props & 0x80 ? VS_BASE : 0;
-      const base = VALID | (cls << 3) | variation | (width << 1);
+      const base = VALID | (cls << 3) | variation | (width << 1) | (cls === EXTENDED_PICTOGRAPHIC ? PICTOGRAPH : 0);
       // Latin-1 可打印字符总是写入新格。
       if (!preceding || cp <= 0xff) return base;
+      if (!graphemes) {
+        // 关闭 2027 后零宽字符一律并入前一格且不改宽度；变体选择符只跟在扩展象形文字之后。
+        if (width !== 0) return base;
+        if ((cp === 0xfe0f || cp === 0xfe0e) && !(preceding & PICTOGRAPH)) return base;
+        return (preceding & ~WIDTH & ~JOIN) | (((preceding & WIDTH) >> 1) << 1) | JOIN;
+      }
       const entry = breaks[((preceding & STATE) >> 8) * 324 + ((preceding & CLASS) >> 3) * 18 + cls]!;
       if (entry & 1) return base;
-      const next = VALID | (cls << 3) | ((entry >> 1) << 8) | variation;
+      const next = VALID | (cls << 3) | ((entry >> 1) << 8) | variation | (preceding & PICTOGRAPH);
       if (cp === 0xfe0f || cp === 0xfe0e) {
         // 变体选择符只对 emoji 变体基字符生效，其余直接丢弃，所在格与状态都不变。
         if (!(preceding & VS_BASE)) return (preceding & ~WIDTH & ~JOIN) | (width << 1);
@@ -386,20 +433,33 @@ export function installVisualWidths(config: VisualWidths): void {
     // xterm 的字符串解码器会直接丢弃 U+FEFF，Ghostty 却会把它留在格内并影响后续合并。
     // 换成一个保留 U+FEFF 的同构实现；相邻的两个高代理项里，后一个要等它自己的下一个码元，
     // 与无头核心对块尾高代理项的处理一致。
+    // xterm 按输入的码元数给解析缓冲区定长，而待配对的高代理项会让输出多出一个码位：缓冲区先扩到
+    // xterm 的上限再多一格，解码本身也绝不写出界，放不下的码位留给下一次调用。
+    if (input._parseBuffer && input._parseBuffer.length < PARSE_BUFFER_LENGTH)
+      input._parseBuffer = new Uint32Array(PARSE_BUFFER_LENGTH);
     let interim = 0;
+    const carried: number[] = [];
     input._stringDecoder.decode = (data: string, target: Uint32Array): number => {
-      const length = data.length;
-      if (!length) return 0;
+      const capacity = target.length;
       let size = 0;
+      const put = (cp: number): void => {
+        if (size < capacity) target[size++] = cp;
+        else carried.push(cp);
+      };
+      const length = data.length;
       let start = 0;
-      if (interim) {
+      // 上一块放不下的码位先于新数据写出，待配对的高代理项排在它们之后。
+      if (carried.length) {
+        for (const cp of carried) put(cp);
+        carried.length = 0;
+      }
+      if (length && interim) {
         const second = data.charCodeAt(start++);
-        if (second >= 0xdc00 && second <= 0xdfff)
-          target[size++] = (interim - 0xd800) * 0x400 + second - 0xdc00 + 0x10000;
+        if (second >= 0xdc00 && second <= 0xdfff) put((interim - 0xd800) * 0x400 + second - 0xdc00 + 0x10000);
         else {
-          target[size++] = interim;
+          put(interim);
           if (second >= 0xd800 && second <= 0xdbff) start--;
-          else target[size++] = second;
+          else put(second);
         }
         interim = 0;
       }
@@ -411,19 +471,18 @@ export function installVisualWidths(config: VisualWidths): void {
             return size;
           }
           const second = data.charCodeAt(i);
-          if (second >= 0xdc00 && second <= 0xdfff)
-            target[size++] = (code - 0xd800) * 0x400 + second - 0xdc00 + 0x10000;
+          if (second >= 0xdc00 && second <= 0xdfff) put((code - 0xd800) * 0x400 + second - 0xdc00 + 0x10000);
           else {
-            target[size++] = code;
+            put(code);
             if (second >= 0xd800 && second <= 0xdbff) {
               i--;
               continue;
             }
-            target[size++] = second;
+            put(second);
           }
           continue;
         }
-        target[size++] = code;
+        put(code);
       }
       return size;
     };
@@ -504,7 +563,7 @@ export function installVisualWidths(config: VisualWidths): void {
             start = i + 1;
             continue;
           }
-          if (cp === 0xfe0e && joins && (parser.precedingJoinState & WIDTH) === 4) {
+          if (graphemes && cp === 0xfe0e && joins && (parser.precedingJoinState & WIDTH) === 4) {
             // xterm 缩窄时只改首格，需收回光标并清掉续格。
             print(data, i, i + 1);
             buffer.lines.get(buffer.ybase + buffer.y).setCellFromCodepoint(--buffer.x, 0, 1, input._curAttrData);
@@ -528,12 +587,29 @@ export function installVisualWidths(config: VisualWidths): void {
         start = i + 1;
         const preceding = parser.precedingJoinState;
         const info = charProperties(cp, preceding);
+        // 关闭 2027 时只有零宽码位会并入前一格且不改宽度。DECAWM 关闭且文字已写到末列时，xterm 的
+        // 光标越过末列而 Ghostty 的光标停在末列：并入的是末列左边那一格（宽字取首格），为空则丢弃。
+        if (!graphemes && !wraparound && buffer.x > margin && !width) {
+          const line = buffer.lines.get(buffer.ybase + buffer.y);
+          let target = margin - 1;
+          if (target >= 0 && line.getWidth(target) === 0) target--;
+          const text = target >= 0 ? line.getString(target) : "";
+          if (text === "") continue;
+          let state = 0;
+          for (const char of text) state = charProperties(char.codePointAt(0)!, state);
+          if (charProperties(cp, state) & JOIN) line.addCodepointToCell(target, cp, 0);
+          continue;
+        }
         if (!(info & JOIN)) {
           if (!width) continue;
           // 末列只能覆写一格。从续格起写时让 xterm 先清掉左侧的宽字首格。
           buffer.x = margin;
           if (width === 1) printBatch(data, i, i + 1);
           else lastPrinted = cp;
+          continue;
+        }
+        if (!graphemes) {
+          start = i;
           continue;
         }
         // 宽字被裁掉后光标回到末列。若末格已有内容，组合标记仍归该格。
@@ -558,6 +634,7 @@ export function installVisualWidths(config: VisualWidths): void {
       if (start < end) printBatch(data, start, end);
     };
     let resized = false;
+    let stepping = false;
     input.print = (data, start, end) => {
       if (resized) {
         parser.precedingJoinState = 0;
@@ -591,9 +668,9 @@ export function installVisualWidths(config: VisualWidths): void {
       }
       if (start < end) printRun(data, start, end);
     };
-    // 待换行时 xterm 把光标放在末列之后。Ghostty 执行 EL1/EL2/ED1/ED2 会取消待换行，
-    // 执行 RI 则保留它；xterm 两者都把光标夹回末列。选择性擦除（DECSEL/DECSED）的参数 0
-    // 在 Ghostty 里同样按末列处理，普通 EL0/ED0 则被无头核心整个丢弃。
+    // 待换行时 xterm 把光标放在末列之后。Ghostty 执行 EL1/EL2/ED1/ED2 会取消待换行；xterm 把光标
+    // 夹回末列，页面在擦除后保持一致。选择性擦除（DECSEL/DECSED）的参数 0 在 Ghostty 里同样按末列
+    // 处理，普通 EL0/ED0 则被无头核心整个丢弃。
     const settleErase = (params: { params: number[] }, respectProtect: boolean | undefined): boolean => {
       const buffer = input._activeBuffer;
       if (buffer.x < terminal.cols) return false;
@@ -610,19 +687,40 @@ export function installVisualWidths(config: VisualWidths): void {
     const eraseDisplay = input.eraseInDisplay.bind(input);
     input.eraseInDisplay = (params, respectProtect) => {
       const pending = settleErase(params, respectProtect);
-      const result = eraseDisplay(params, respectProtect);
-      if (pending && (params.params[0] === 1 || params.params[0] === 2)) input._activeBuffer.x = terminal.cols - 1;
+      const buffer = input._activeBuffer;
+      const lines = buffer.lines;
+      // xterm 的 ED1 会读取光标行之后那一行来清掉折行标志。末行且没有回滚区时那一行不存在，
+      // 上游直接抛异常，write 回调永远不触发。临时把光标行本身顶上去：它的折行标志刚被擦除。
+      const after = buffer.y + 1;
+      let result: boolean;
+      if (params.params[0] === 1 && lines.get(after) === undefined) {
+        const get = lines.get;
+        const own = lines.get(buffer.ybase + buffer.y)!;
+        const patched = lines as { get?: (row: number) => unknown };
+        patched.get = function (this: unknown, row: number) {
+          return row === after ? own : get.call(this, row);
+        };
+        try {
+          result = eraseDisplay(params, respectProtect);
+        } finally {
+          delete patched.get;
+        }
+      } else result = eraseDisplay(params, respectProtect);
+      if (pending && (params.params[0] === 1 || params.params[0] === 2)) buffer.x = terminal.cols - 1;
       return result;
     };
+    // Ghostty 的 RI：光标在滚动区顶行时向下滚动，待换行保留；其余情况只是上移一行，待换行取消。
+    // xterm 两种情况都把 x 夹回末列，所以只在滚动分支恢复待换行位置。
     const reverseIndex = input.reverseIndex.bind(input);
     input.reverseIndex = () => {
-      const pending = input._activeBuffer.x >= terminal.cols;
+      const buffer = input._activeBuffer;
+      const pending = buffer.y === buffer.scrollTop && buffer.x >= terminal.cols;
       const result = reverseIndex();
-      if (pending) input._activeBuffer.x = terminal.cols;
+      if (pending) buffer.x = terminal.cols;
       return result;
     };
     // 光标停在宽字续格上插入字符时，xterm 只清掉首格，续格会被右移成没有首格的孤立续格；
-    // Ghostty 把整个宽字擦掉。
+    // Ghostty 把整个宽字擦掉。补出来的空格与插入的空白同一样式：只带画笔的背景色。
     const insertChars = input.insertChars.bind(input);
     input.insertChars = (params) => {
       const buffer = input._activeBuffer;
@@ -634,13 +732,14 @@ export function installVisualWidths(config: VisualWidths): void {
         const orphan = x + (params.params[0] || 1);
         const row = buffer.lines.get(buffer.ybase + buffer.y);
         if (orphan < terminal.cols && row.getWidth(orphan) === 0 && row.getWidth(orphan - 1) !== 2)
-          row.setCellFromCodepoint(orphan, 0, 1, input._curAttrData);
+          row.setCellFromCodepoint(orphan, 0, 1, input._eraseAttrData());
       }
       return result;
     };
     // DECSC 记住的是视口内的行号，Ghostty 的 DECRC 也按视口行恢复；xterm 记住绝对行，
-    // 两次操作之间发生滚动（回滚区增长）时就会差出滚动的行数。
-    const savedRows = new Map<object, number>();
+    // 两次操作之间发生滚动（回滚区增长）时就会差出滚动的行数。RIS 会换掉缓冲区，
+    // 用弱引用记行号，旧缓冲区才能随垃圾回收释放。
+    const savedRows = new WeakMap<object, number>();
     const saveCursor = input.saveCursor.bind(input);
     input.saveCursor = () => {
       const buffer = input._activeBuffer;
@@ -659,19 +758,35 @@ export function installVisualWidths(config: VisualWidths): void {
       terminal.onResize(({ cols }) => {
         // REP 在调用 PRINT 前要读取前一字符的宽度。等到 PRINT 才按重排后的位置恢复。
         resized = true;
-        // 缩窄后 xterm 可能把宽字的首格留在末列，Ghostty 不会留下这种半个字符。
-        const buffer = input._activeBuffer;
-        const erased = (input._curAttrData as { clone(): { bgColorMode: number; bgColor: number } }).clone();
-        erased.bgColorMode = 0;
-        erased.bgColor = 0;
-        for (let row = 0; row < buffer.lines.length; row++) {
-          const line = buffer.lines.get(row);
-          if (line.getWidth(cols - 1) === 2) line.setCellFromCodepoint(cols - 1, 0, 1, erased);
+        // 逐行缩小时列数不变，末列的半个宽字不会变多，中间几步不必再扫一遍。
+        if (stepping) return;
+        // 缩窄后 xterm 可能把宽字的首格留在末列，Ghostty 不会留下这种半个字符。主屏与备用屏
+        // 都会被 xterm 重排，两边都要清；补出来的空格是默认样式，与当前画笔无关。
+        const erased = (input._curAttrData as { clone(): { fg: number; bg: number } }).clone();
+        erased.fg = 0;
+        erased.bg = 0;
+        const buffers = core._bufferService?.buffers;
+        for (const buffer of buffers ? [buffers.normal, buffers.alt] : [input._activeBuffer]) {
+          for (let row = 0; row < buffer.lines.length; row++) {
+            const line = buffer.lines.get(row);
+            if (line.getWidth(cols - 1) === 2) line.setCellFromCodepoint(cols - 1, 0, 1, erased);
+          }
         }
       }),
-      // RIS 清空终端记住的重复字符。
+      // RIS 恢复模式 2027，清空终端记住的重复字符；换上的新缓冲区没有行号记录，DECRC 回到原点。
       terminal.parser.registerEscHandler({ final: "c" }, () => {
+        graphemes = true;
         lastPrinted = undefined;
+        savedRows.delete(input._activeBuffer);
+        return false;
+      }),
+      // 模式 2027：xterm 6 不处理它，页面自己记。
+      terminal.parser.registerCsiHandler({ prefix: "?", final: "h" }, (params) => {
+        for (const value of params) if (value === 2027) graphemes = true;
+        return false;
+      }),
+      terminal.parser.registerCsiHandler({ prefix: "?", final: "l" }, (params) => {
+        for (const value of params) if (value === 2027) graphemes = false;
         return false;
       }),
       // DECSTR 复位当前屏保存的光标，页面记住的行号也要跟着清掉。
@@ -694,6 +809,175 @@ export function installVisualWidths(config: VisualWidths): void {
         return true;
       }),
     ];
+    // 缩行时 Ghostty 先丢掉光标行下面的空行，再把顶行移进回滚区，光标跟着自己的行走；xterm 只要
+    // 光标不在最后一行就丢掉末行。逐行缩小，借光标位置让 xterm 走对应的分支。
+    const resizeTerminal = typeof terminal.resize === "function" ? terminal.resize.bind(terminal) : undefined;
+    if (resizeTerminal) {
+      terminal.resize = (cols: number, rows: number) => {
+        const from = terminal.rows;
+        const set = core._bufferService?.buffers;
+        if (!Number.isInteger(cols) || !Number.isInteger(rows) || rows < 1 || !set) {
+          resizeTerminal(cols, rows);
+          return;
+        }
+        if (rows >= from) {
+          // 增高时 xterm 只在光标位于末行时从回滚区取回行，Ghostty 保存的光标跟着自己的行下移。
+          const ybase = set.normal.ybase;
+          resizeTerminal(cols, rows);
+          const pulled = ybase - set.normal.ybase;
+          const row = savedRows.get(set.normal);
+          if (pulled > 0 && row !== undefined) savedRows.set(set.normal, Math.min(row + pulled, rows - 1));
+          return;
+        }
+        // 先只改列：xterm 的重排按光标所在行追踪内容，而下面要借光标位置走分支，两者不能同时发生。
+        if (cols !== terminal.cols) resizeTerminal(cols, from);
+        const states = [set.normal, set.alt].map((buffer) => ({
+          buffer,
+          y: buffer.y,
+          origin: buffer.y,
+          dropped: false,
+          row: savedRows.get(buffer),
+          scrollback: buffer === set.normal && buffer._hasScrollback !== false,
+        }));
+        stepping = true;
+        try {
+          for (let target = from - 1; target >= rows; target--) {
+            for (const state of states) {
+              const { buffer } = state;
+              const last = Math.min(buffer.lines.length - 1 - buffer.ybase, target);
+              const blank = last > state.y && buffer.lines.get(buffer.lines.length - 1).getTrimmedLength() === 0;
+              // xterm 在光标高于末行时丢掉末行，否则把顶行移进回滚区。
+              buffer.y = Math.max(0, blank ? last - 1 : last);
+            }
+            const before = states.map(({ buffer }) => ({ first: buffer.lines.get(0), ybase: buffer.ybase }));
+            resizeTerminal(cols, target);
+            states.forEach((state, index) => {
+              const { buffer } = state;
+              const pushed = buffer.ybase > before[index]!.ybase || buffer.lines.get(0) !== before[index]!.first;
+              if (pushed) {
+                if (state.scrollback) state.y = Math.max(0, state.y - 1);
+                else if (!state.dropped) {
+                  if (state.y > 0) state.y -= 1;
+                  else {
+                    // 没有回滚区时光标所在行直接消失，光标留在原来的视口行。
+                    state.dropped = true;
+                    state.y = Math.min(state.origin, rows - 1);
+                  }
+                }
+                if (state.row !== undefined) {
+                  if (state.row > 0) state.row -= 1;
+                  else {
+                    // 保存的光标随所在行移出活动区，Ghostty 把它放回左上角。
+                    state.row = undefined;
+                    savedRows.delete(buffer);
+                    buffer.savedX = 0;
+                    buffer.savedY = buffer.ybase;
+                  }
+                }
+              }
+              buffer.y = Math.min(state.y, target - 1);
+            });
+          }
+        } finally {
+          stepping = false;
+        }
+        for (const state of states) if (state.row !== undefined) savedRows.set(state.buffer, state.row);
+      };
+      listeners.push({
+        dispose: () => {
+          delete (terminal as { resize?: unknown }).resize;
+        },
+      });
+    }
+    // xterm 的 DOM 渲染器按“字形自然宽度 + letter-spacing”给每个 span 凑整格。Chrome 对复杂文种
+    // 不应用 letter-spacing，一个格里多于一个字素簇时又会按簇重复应用，于是后面的字符整体错位
+    // （软连字符、孤立组合标记等零宽字形同样如此）。这里把每个 span 固定成它所占格的总宽。
+    const fixRowWidths = (factory: DomRowFactory): void => {
+      const createRow = factory.createRow;
+      factory.createRow = function (this: unknown, ...args: unknown[]) {
+        const elements = createRow.apply(this, args);
+        const cell = factory._workCell;
+        const [lineData, , isCursorRow, , , cursorX, , cellWidth] = args as [
+          { getNoBgTrimmedLength(): number; loadCell(index: number, cell: DomCell): unknown },
+          number,
+          boolean,
+          unknown,
+          unknown,
+          number,
+          unknown,
+          number,
+        ];
+        if (!cell || !(cellWidth > 0)) return elements;
+        let lineLength = lineData.getNoBgTrimmedLength();
+        if (isCursorRow && lineLength < cursorX + 1) lineLength = cursorX + 1;
+        let index = 0;
+        let text = "";
+        let width = 0;
+        let combined = false;
+        for (let x = 0; x < lineLength && index < elements.length; x++) {
+          lineData.loadCell(x, cell);
+          const columns = cell.getWidth();
+          if (columns === 0) continue;
+          let chars = cell.getChars() || " ";
+          if (chars === " " && (cell.isUnderline() || cell.isOverline())) chars = "\xa0";
+          const contribution = cell.isInvisible() ? " " : chars;
+          text += contribution;
+          width += columns;
+          combined ||= cell.isCombined();
+          const target = elements[index]!.textContent ?? "";
+          if (text.length < target.length) continue;
+          if (text.length > target.length) {
+            // 这一格已经属于下一个 span：当前 span 对不上，保留原样并从这里重新对齐。
+            index++;
+            text = contribution;
+            width = columns;
+            combined = cell.isCombined();
+            continue;
+          }
+          const element = elements[index]!;
+          // xterm 的样式表已把行内 span 设为 inline-block 并顶端对齐，这里只定宽。
+          element.style.width = `${width * cellWidth}px`;
+          // 一个格里多个码位时，Ghostty 按整格裁剪字形。
+          if (combined) element.style.overflow = "hidden";
+          index++;
+          text = "";
+          width = 0;
+          combined = false;
+        }
+        return elements;
+      };
+    };
+    // DOM 渲染器在 open() 之后才由 _createRenderer 创建，WebGL 回退时还会再创建一个，所以挂在那里。
+    const createRenderer = core._createRenderer;
+    if (typeof createRenderer === "function") {
+      const patched = new WeakSet<object>();
+      const patch = (renderer: unknown): void => {
+        const source = renderer as
+          | {
+              _rowFactory?: DomRowFactory;
+              _characterJoinerService?: { _characterJoiners?: unknown[] };
+            }
+          | null
+          | undefined;
+        const factory = source?._rowFactory;
+        // 连接器把几格并成一个 span，上面的逐格对位不再成立；TuiLens 不注册连接器，保守跳过。
+        if (source?._characterJoinerService?._characterJoiners?.length) return;
+        if (factory && typeof factory.createRow === "function" && !patched.has(factory)) {
+          patched.add(factory);
+          fixRowWidths(factory);
+        }
+      };
+      core._createRenderer = function (this: unknown, ...args: unknown[]) {
+        const renderer = createRenderer.apply(this, args);
+        patch(renderer);
+        return renderer;
+      };
+      listeners.push({
+        dispose: () => {
+          delete (core as { _createRenderer?: unknown })._createRenderer;
+        },
+      });
+    }
     return {
       dispose: () => {
         for (const listener of listeners) listener.dispose();

@@ -52,18 +52,32 @@ REP (CSI b) itself: xterm.js repeats nothing after a control sequence and repeat
 while Ghostty repeats the last code point that started a cell. xterm.js cannot tell `CSI 1; b`
 from `CSI 1;0 b`, so every REP whose last parameter is empty is ignored where Ghostty repeats
 once.
-The hook also settles what xterm.js leaves different from Ghostty around the cursor: a pending wrap
-after EL1/EL2/ED1/ED2 and RI, the row that DECRC restores once the screen has scrolled, the
-continuation cell that ICH leaves behind on the second half of a wide character, and the half of a
-wide character that a narrowing resize can leave on the last column. Insert mode is printed one code
-point at a time, because xterm.js shifts the new row when a wide character wraps at the last column
-and Ghostty does not. Ghostty keeps at most 65 code points in one cell and xterm.js keeps all of
-them: a cell that collects more joining marks than that has a longer text in the screenshot page,
-and a mark that Ghostty drops for that reason can also make the next character start a new cell
-there. No terminal output with fewer than 65 code points in one cell is affected.
+The hook also settles what xterm.js leaves different from Ghostty around the cursor. EL1/EL2/ED1/ED2
+clear a pending wrap, and so does RI unless it scrolls down at the top of the scroll region. ED1 on
+the last row no longer fails on the line xterm.js reads after the cursor row. DECRC restores the
+viewport row Ghostty saved, and that row follows its line through a row shrink. ICH on the second
+half of a wide character leaves a blank with the erase attributes, not with the pen. A narrowing
+resize blanks the half of a wide character that xterm.js can leave on the last column, on both
+screens and with default attributes. Shrinking the rows drops blank lines below the cursor first
+and then moves the top line into scrollback, as Ghostty does, instead of dropping the last line
+whenever the cursor is above it. Mode 2027 is tracked in the page: with it off, only zero-width
+code points join and a variation selector only after an extended pictograph. The string decoder
+keeps a carried high surrogate inside the parse buffer xterm.js sizes for the write. Insert mode is
+printed one code point at a time, because xterm.js shifts the new row when a wide character wraps at
+the last column and Ghostty does not. Ghostty keeps at most 65 code points in one cell and xterm.js
+keeps all of them: a cell that collects more joining marks than that has a longer text in the
+screenshot page, and a mark that Ghostty drops for that reason can also make the next character
+start a new cell there. No terminal output with fewer than 65 code points in one cell is affected.
+The DOM renderer sizes each cell from the glyph's own width plus letter spacing. Chrome ignores
+letter spacing for complex scripts and applies it once per cluster when a cell holds several, which
+moves every later cell off its column; the hook gives every span the width of the cells it covers
+instead, so the cell after a grapheme is painted on its Ghostty column. A cell that holds several
+code points is clipped to its cells, as Ghostty clips a grapheme to its cell, so a grapheme wider
+than its cells loses the ink beyond the cell edge.
 The print hook uses xterm.js 6 internals. Run `tests/vt-visual-width.test.ts` when upgrading
 xterm.js or libghostty-vt; it checks every printable code point against a scratch libghostty-vt
-terminal in every grapheme state.
+terminal in every grapheme state the hook can reach, and reads the painted column back from the
+pixels for both renderers.
 
 When the lazy visual layer activates, `selectVisualRenderer` requests WebGL for omitted, `headless` and
 `webgl` renderer settings; only explicit `dom` forces DOM. WebGL uses whole-cell geometry for block and

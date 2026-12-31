@@ -23,13 +23,22 @@ DOM 和 WebGL 在实时输出与回放时使用同一个 xterm.js Unicode 提供
 U+FEFF，并自行应答 REP（CSI b）：xterm.js 在控制序列之后不重复，且会重复整个字素簇，而 Ghostty
 重复的是最后一个开启新格的码位。xterm.js 区分不了 `CSI 1; b` 与 `CSI 1;0 b`，因此末位参数为空的
 REP 都会被忽略，而 Ghostty 会重复一次。这段 hook 还会把 xterm.js 与 Ghostty 在光标附近的差异拉齐：
-EL1/EL2/ED1/ED2 与 RI 之后的待换行状态、屏幕滚动之后 DECRC 恢复的行、在宽字续格上执行 ICH 留下的
-孤立续格，以及缩窄后可能留在末列的半个宽字。插入模式下逐个码位写入，因为宽字在末列折行时 xterm.js
+EL1/EL2/ED1/ED2 会取消待换行，RI 只有在滚动区顶行向下滚动时保留它。末行上的 ED1 不再因为 xterm.js
+读取光标行之后那一行而失败。DECRC 恢复 Ghostty 保存的视口行，缩行时该行跟随所在的行走。在宽字续格上
+执行 ICH 留下的空格只带擦除属性，不带画笔。缩窄后 xterm.js 可能留在末列的半个宽字会被清成默认样式，
+主屏与备用屏都处理。缩行时先丢掉光标行下面的空行，再把顶行移进回滚区，与 Ghostty 一致，而不是只要
+光标不在最后一行就丢掉末行。页面自己跟踪模式 2027：关闭后只有零宽码位会并入前一格，变体选择符只跟在
+扩展象形文字之后。字符串解码器保证待配对的高代理项不会写出 xterm.js 按本次写入定长的解析缓冲区。
+插入模式下逐个码位写入，因为宽字在末列折行时 xterm.js
 会把新行整体右移，而 Ghostty 不会。Ghostty 在一格内最多保留 65 个码位，xterm.js 不设上限：合并标记
 超过这个数量的格在截图页里文本更长，被 Ghostty 因此丢弃的标记还可能让下一个字符在那里另起一格。
-一格内不足 65 个码位的输出不受影响。这段逻辑依赖 xterm.js 6 的内部打印
-接口，升级 xterm.js 或 libghostty-vt 时需重跑 `tests/vt-visual-width.test.ts`，该测试会在每种字素
-状态下用真实的 libghostty-vt 终端核对全部可打印码位。
+一格内不足 65 个码位的输出不受影响。DOM renderer 按字形自身宽度加 letter-spacing 给每格定位，而 Chrome
+对复杂文种忽略 letter-spacing，一格内含多个字素簇时又会按簇重复应用，后续各格因此整体错位；hook 改为
+把每个 span 固定成它所占格的总宽，字素之后的下一格因此画在 Ghostty 的列上。一格内含多个码位时按整格裁剪
+（与 Ghostty 对字素的裁剪一致），超宽字素越出格边的笔画会被截掉。
+这段逻辑依赖 xterm.js 6 的内部打印
+接口，升级 xterm.js 或 libghostty-vt 时需重跑 `tests/vt-visual-width.test.ts`，该测试会在 hook 可达的
+每种字素状态下用真实的 libghostty-vt 终端核对全部可打印码位，并在两种后端下从像素读回实际绘制列。
 
 懒加载视觉层激活时，`selectVisualRenderer` 对缺省、`headless`
 与 `webgl` 请求一律优先 WebGL，只有显式 `dom` 强制 DOM。WebGL 对块字符与线框使用整格几何绘制，

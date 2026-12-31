@@ -325,6 +325,17 @@ test("cursor, erases and resizes settle like Ghostty", { timeout: 30_000 }, asyn
     ["ED1", `${full}\x1b[1J#`],
     ["ED2", `${full}\x1b[2J#`],
     ["RI", `${full}\x1bM#`],
+    // RI keeps the pending wrap only when it scrolls down at the top of the scroll region.
+    ["RI from a lower row", `${full}\r\n${full}\x1bM#`],
+    ["RI twice", `${full}\r\n${full}\r\n${full}\x1bM\x1bM#`],
+    ["RI at the top margin", `\x1b[2;4r\x1b[2;1H${full}\x1bM#\x1b[r`],
+    ["RI below the top margin", `\x1b[2;4r\x1b[3;1H${full}\x1bM#\x1b[r`],
+    ["RI above the region", `\x1b[2;4r\x1b[1;1H${full}\x1bM#\x1b[r`],
+    // ED1 reads the line after the cursor row, which does not exist on the last row without scrollback.
+    ["ED1 on the last row", `\x1b[${size.rows};1H${full}\x1b[1J#`],
+    ["ED1 on the last row, last column", `\x1b[${size.rows};${size.cols}HX\x1b[1J`],
+    ["DECSED on the last row", `\x1b[${size.rows};1H${full}\x1b[?1J#`],
+    ["DECSED on the last row, last column", `\x1b[${size.rows};${size.cols}HX\x1b[?1J#`],
     ["DECSC, scroll, DECRC", `A\x1b[${size.rows};3H\x1b7B\r\nC\x1b8#`],
     // Inserting on the continuation cell of a wide character must not leave a continuation behind.
     ["ICH on a wide tail", "中\b\x1b[1@"],
@@ -386,16 +397,351 @@ test("an unpaired surrogate occupies one replacement cell", { timeout: 30_000 },
   }
 });
 
+test("a carried high surrogate never overflows the parse buffer", { timeout: 60_000 }, async (t) => {
+  const size = { ...grid, rows: 6 };
+  const core = await createHeadlessEngine(size);
+  t.after(() => core.close());
+  const page = await pages({ ...size, renderer: "dom" });
+  t.after(() => page.close());
+  for (const chunks of [
+    ["\ud800\ud83d", "A".repeat(4096) + "#"], // exactly the buffer xterm sizes for this write
+    ["\ud800\ud83d", "A".repeat(4095) + "#"],
+    ["\ud800\ud83d", "A".repeat(131072) + "#"], // two parse chunks
+    ["\ud800\ud83d" + "A".repeat(4094) + "#"],
+    ["\ud800\ud83d", "A".repeat(4096), "#"],
+  ]) {
+    await core.write(clear);
+    await page.write(clear);
+    for (const chunk of chunks) {
+      await core.write(chunk);
+      await page.write(chunk);
+    }
+    const expected = await core.snapshot(1);
+    const actual = await page.snapshot(1);
+    assert.deepEqual(actual.lines, expected.lines);
+    assert.deepEqual([actual.cursor.x, actual.cursor.y], [expected.cursor.x, expected.cursor.y]);
+  }
+});
+
+for (const renderer of ["dom", "webgl"] as const) {
+  test(`${renderer} follows mode 2027 like Ghostty`, { timeout: 60_000 }, async (t) => {
+    const sequences = [
+      "A\u0301",
+      "A\u0903",
+      "A\u094d\u0915",
+      "\u0600\u0601",
+      "\u0600\u4e2d",
+      "\u1100\u1161",
+      "\u00a9\ufe0f",
+      "\u2764\ufe0f",
+      "\u{1F469}\ufe0f",
+      "\u{1F44D}\ufe0f",
+      "1\ufe0f\u20e3",
+      "\u{1F469}\u200d\u{1F4BB}",
+      "\u{1F44D}\u{1F3FD}",
+      "\u{1F1E8}\u{1F1F3}",
+      "A\u061c",
+      "A\ufeff",
+      "A\u200b",
+      "\u4e2d\u0301",
+      "e\u0301\u0301",
+      "A\u094d\u094d\u0915",
+    ];
+    const size = { ...grid, rows: sequences.length };
+    const core = await createHeadlessEngine(size);
+    t.after(() => core.close());
+    const page = await pages({ ...size, renderer });
+    t.after(() => page.close());
+    const cells = (frame: TerminalSnapshot) =>
+      frame.cells.map((row) => row.map((cell) => `${cell.text}:${cell.width}`).join("|"));
+    const rows = sequences.map((value) => `${value}#`).join("\r\n");
+    const check = async (frameId: number, input: string) => {
+      await core.write(input);
+      await page.write(input);
+      const expected = await core.snapshot(frameId);
+      const actual = await page.snapshot(frameId);
+      assert.deepEqual(actual.lines, expected.lines);
+      assert.deepEqual(cells(actual), cells(expected));
+      assert.deepEqual([actual.cursor.x, actual.cursor.y], [expected.cursor.x, expected.cursor.y]);
+      return expected;
+    };
+    // Off: only zero-width code points join, and a variation selector only after an extended pictograph.
+    const off = await check(1, clear + "\x1b[?2027l" + rows);
+    assert.deepEqual(markerColumns(off), [1, 2, 2, 2, 3, 2, 1, 1, 2, 2, 1, 4, 4, 4, 1, 1, 1, 2, 1, 2]);
+    await check(2, clear + rows);
+    const half = (values: string[]) => values.map((value) => `${value}#`).join("\r\n");
+    await check(3, clear + "\x1b[?2027l" + half(sequences.slice(0, 10)) + "\x1b[?2027h" + half(sequences.slice(10)));
+    await check(4, clear + "\x1b[?2027l" + rows + "\x1bc" + rows);
+    await check(5, clear + "\x1b[?2027l\x1b[!p" + rows);
+    // DECAWM off at the last column: the mark joins the cell left of the cursor's cell, not the last one.
+    for (const [index, body] of [
+      "\x1b[1;12HA\u0301#",
+      "\x1b[1;11HAA\u0301\u0301",
+      "\x1b[1;10H中A\u0301#",
+      "\x1b[1;11H\u00a9A\ufe0f#",
+      "\x1b[1;11HA\u00a9\ufe0f#",
+      "\x1b[1;12H\u0301",
+    ].entries()) {
+      await check(6 + index, clear + `\x1b[?2027l\x1b[?7l${body}\x1b[?7h`);
+    }
+  });
+
+  test(`${renderer} paints the cell after a grapheme on its Ghostty column`, { timeout: 60_000 }, async (t) => {
+    const clusters = [
+      "AB",
+      "中文",
+      "A\u0301",
+      "A\u094d",
+      "A\u0903",
+      "A\u094d\u0915",
+      "A\u094d\u0915\u094d\u0915",
+      "\u00ad\u00ad\u00ad",
+      "\u0903",
+      "\u{11720}",
+      "\u4e2d\u094d",
+      "\u1100\u1161",
+      "\u1100\u1100",
+      "\u0600\u4e2d",
+      "\u00a9\ufe0f",
+      "\u2764\ufe0f",
+      "e\u0301",
+      "\u{1F469}\u200d\u{1F4BB}",
+      "\u{1F44D}\u{1F3FD}",
+      "\u{1F1E8}\u{1F1F3}",
+      "\u0915\u094d\u0915",
+      "\u4e2d\u0903\u094d",
+    ];
+    const size = { ...grid, rows: clusters.length + 1 };
+    const core = await createHeadlessEngine(size);
+    t.after(() => core.close());
+    const page = await pages({ ...size, renderer });
+    t.after(() => page.close());
+    const block = "\x1b[92m█\x1b[0m";
+    const ruler = `${block}${" ".repeat(size.cols - 2)}${block}`;
+    const input = clear + [ruler, ...clusters.map((cluster) => `${cluster}${block}`)].join("\r\n");
+    await core.write(input);
+    await page.write(input);
+    const expected = await core.snapshot(1);
+    const actual = await page.snapshot(1);
+    assert.deepEqual(actual.lines, expected.lines);
+    // The expected columns come from the Ghostty grid and are read back from the pixels, so a renderer
+    // that draws a cell somewhere else than the grid says cannot pass by agreeing with itself.
+    const image = PNG.sync.read((await page.screenshot()).png);
+    const cellHeight = image.height / size.rows;
+    // Left edges of the green runs in a row that are wide enough to be the block, in image pixels.
+    const blockStarts = (row: number): number[] => {
+      const starts: number[] = [];
+      let run = 0;
+      for (let x = 0; x < image.width; x++) {
+        let green = false;
+        for (let y = Math.floor(row * cellHeight); y < Math.ceil((row + 1) * cellHeight) && !green; y++) {
+          const index = (y * image.width + x) * 4;
+          green = image.data[index + 1]! > 110 && image.data[index]! < 110 && image.data[index + 2]! < 110;
+        }
+        if (green) {
+          run++;
+          continue;
+        }
+        if (run >= 5) starts.push(x - run);
+        run = 0;
+      }
+      if (run >= 5) starts.push(image.width - run);
+      return starts;
+    };
+    const [origin, far] = blockStarts(0);
+    assert.ok(origin !== undefined && far !== undefined, "ruler not found");
+    const cellWidth = (far - origin) / (size.cols - 1);
+    const painted = clusters.map((_, index) => Math.round(((blockStarts(index + 1)[0] ?? -1) - origin) / cellWidth));
+    const wanted = expected.cells.slice(1).map((row) => row.findIndex((cell) => cell.text === "█"));
+    assert.deepEqual(painted, wanted);
+  });
+}
+
+test("dom clips a grapheme to the cells it occupies", { timeout: 30_000 }, async (t) => {
+  const size = { ...grid, rows: 2 };
+  const page = await pages({ ...size, renderer: "dom" });
+  t.after(() => page.close());
+  // The virama after a wide base reaches past the two cells; Ghostty clips a grapheme to its cell.
+  await page.write(clear + "中\u094d\r\nक\u094d\u0915");
+  const image = PNG.sync.read((await page.screenshot()).png);
+  const boundary = Math.ceil((2 * image.width) / size.cols);
+  let ink = 0;
+  for (let y = 0; y < image.height; y++) {
+    for (let x = boundary; x < image.width; x++) {
+      const index = (y * image.width + x) * 4;
+      if (image.data[index]! > 40 || image.data[index + 1]! > 40 || image.data[index + 2]! > 40) ink++;
+    }
+  }
+  assert.equal(ink, 0);
+});
+
+test("a narrowing resize blanks the cut half of a wide character like Ghostty", { timeout: 60_000 }, async (t) => {
+  const size = { ...grid, rows: 4 };
+  const core = await createHeadlessEngine(size);
+  t.after(() => core.close());
+  const page = await pages({ ...size, renderer: "dom" });
+  t.after(() => page.close());
+  const styles = (frame: TerminalSnapshot) =>
+    frame.cells.map((row) =>
+      row
+        .map(
+          (cell) =>
+            `${cell.text}:${cell.width}:${cell.fg}/${cell.bg}${cell.bold ? "b" : ""}${cell.italic ? "i" : ""}${cell.underline ? "u" : ""}${cell.inverse ? "v" : ""}`
+        )
+        .join("|")
+    );
+  const check = async (frameId: number) => {
+    const expected = await core.snapshot(frameId);
+    const actual = await page.snapshot(frameId);
+    assert.deepEqual(actual.lines, expected.lines);
+    assert.deepEqual(styles(actual), styles(expected));
+    assert.deepEqual([actual.cursor.x, actual.cursor.y], [expected.cursor.x, expected.cursor.y]);
+  };
+  let frame = 0;
+  for (const pen of ["", "\x1b[31m", "\x1b[41m", "\x1b[7m", "\x1b[1;44m", "\x1b[48;2;10;20;30m", "\x1b[4m"]) {
+    for (const cols of [3, 4, 5]) {
+      const input = clear + `${pen}中中中\x1b[0m`;
+      await core.write(input);
+      await page.write(input);
+      await core.resize(cols, size.rows);
+      await page.resize(cols, size.rows);
+      await check(++frame);
+      await core.resize(size.cols, size.rows);
+      await page.resize(size.cols, size.rows);
+    }
+  }
+  // The primary screen is reflowed while the alternate screen is active.
+  for (const cols of [3, 5]) {
+    const input = clear + "\x1b[41m中中中\x1b[0m\x1b[?1049h";
+    await core.write(input);
+    await page.write(input);
+    await core.resize(cols, size.rows);
+    await page.resize(cols, size.rows);
+    await core.write("\x1b[?1049l");
+    await page.write("\x1b[?1049l");
+    await check(++frame);
+    await core.resize(size.cols, size.rows);
+    await page.resize(size.cols, size.rows);
+  }
+  // Inserting on the second half of a wide character leaves a blank with the erase attributes.
+  for (const body of [
+    "\x1b[7m中\b\x1b[1@",
+    "\x1b[41m中\b\x1b[1@",
+    "\x1b[7mA中中\b\x1b[2@X",
+    "\x1b[4;31m中中\b\x1b[3@",
+  ]) {
+    await core.write(clear + body);
+    await page.write(clear + body);
+    await check(++frame);
+  }
+});
+
+test("shrinking the rows keeps the lines Ghostty keeps", { timeout: 60_000 }, async (t) => {
+  const size = { ...grid, rows: 6 };
+  const core = await createHeadlessEngine(size);
+  t.after(() => core.close());
+  const page = await pages({ ...size, renderer: "dom" });
+  t.after(() => page.close());
+  const cells = (frame: TerminalSnapshot) =>
+    frame.cells.map((row) => row.map((cell) => `${cell.text}:${cell.width}`).join("|"));
+  const five = "a\r\nb\r\nc\r\nd\r\ne";
+  const six = `${five}\r\nf`;
+  // Ghostty drops blank lines below the cursor and then moves the top line into scrollback, keeping
+  // the cursor on its own line; xterm drops the last line whenever the cursor is above it.
+  const cases: [string, string, [number, number], string][] = [
+    ["cursor on the last line", five, [12, 4], "X"],
+    ["cursor at the top", `${five}\x1b[1;1H`, [12, 4], "X"],
+    ["cursor in the middle", `${five}\x1b[4;1H`, [12, 4], "X"],
+    ["no trailing blank line", `${six}\x1b[3;1H`, [12, 4], "X"],
+    ["blank lines below the cursor", "a\r\nb", [12, 2], "X"],
+    ["blank lines below the cursor, cursor at the top", "a\r\nb\x1b[1;1H", [12, 2], "X"],
+    ["cursor on a blank line", `${five}\x1b[6;1H`, [12, 4], "X"],
+    ["one row", "a", [12, 2], "X"],
+    ["pending wrap", "abcdefghijkl", [12, 4], "X"],
+    ["saved cursor follows its line", `${five}\x1b7\x1b[1;1H`, [12, 4], "\x1b8X"],
+    ["saved cursor on the last line", `${five}\x1b7`, [12, 4], "\x1b8X"],
+    ["saved cursor pushed out", `${six}\x1b[3;1H\x1b7`, [12, 2], "\x1b8X"],
+    ["saved cursor, alternate screen", `${five}\x1b7\x1b[1;1H\x1b[?1047h`, [12, 4], "\x1b[?1047l\x1b8X"],
+    ["alternate screen", `\x1b[?1047h${six}\x1b[3;1H`, [12, 2], "X"],
+    ["alternate screen, cursor at the top", `\x1b[?1047h${six}\x1b[1;1H`, [12, 4], "X"],
+    ["narrower columns", `${six}\x1b[3;1H`, [8, 4], "X"],
+    ["wider columns", six, [20, 4], "X"],
+    ["wrapped line", "abcdefghijklmnopqrstuvwx\x1b[2;1H", [12, 4], "X"],
+  ];
+  let frame = 0;
+  for (const [name, content, [cols, rows], tail] of cases) {
+    await core.write(`\x1bc${content}`);
+    await page.write(`\x1bc${content}`);
+    await core.resize(cols, rows);
+    await page.resize(cols, rows);
+    await core.write(tail);
+    await page.write(tail);
+    const expected = await core.snapshot(++frame);
+    const actual = await page.snapshot(frame);
+    assert.deepEqual(actual.lines, expected.lines, name);
+    assert.deepEqual(cells(actual), cells(expected), name);
+    assert.deepEqual([actual.cursor.x, actual.cursor.y], [expected.cursor.x, expected.cursor.y], name);
+    await core.resize(size.cols, size.rows);
+    await page.resize(size.cols, size.rows);
+  }
+});
+
+test("growing the rows carries the saved cursor like Ghostty", { timeout: 60_000 }, async (t) => {
+  const size = { ...grid, rows: 6 };
+  const core = await createHeadlessEngine(size);
+  t.after(() => core.close());
+  const page = await pages({ ...size, renderer: "dom" });
+  t.after(() => page.close());
+  const cells = (frame: TerminalSnapshot) =>
+    frame.cells.map((row) => row.map((cell) => `${cell.text}:${cell.width}`).join("|"));
+  const scrolled = "1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\na\r\nb\r\nc\r\nd\r\ne";
+  // Lines come back from scrollback only while the cursor is on the last line, and the saved cursor
+  // follows its own line down.
+  const cases: [string, string, [number, number], string][] = [
+    ["cursor on the last line", scrolled, [12, 9], "X"],
+    ["cursor at the top", `${scrolled}\x1b[1;1H`, [12, 9], "X"],
+    ["cursor one row up", `${scrolled}\x1b[5;1H`, [12, 9], "X"],
+    ["saved cursor on the last line", `${scrolled}\x1b7`, [12, 9], "\x1b8X"],
+    ["saved cursor in the middle", `${scrolled}\x1b[3;1H\x1b7`, [12, 9], "\x1b[3;1H\x1b8X"],
+    ["saved cursor, alternate screen", `${scrolled}\x1b7\x1b[?1049h`, [12, 9], "\x1b[?1049l\x1b8X"],
+    ["no scrollback", "a\r\nb\r\nc\r\nd\r\ne", [12, 9], "X"],
+    ["fewer rows of scrollback than the growth", "1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\na", [12, 9], "\x1b7\x1b8X"],
+  ];
+  let frame = 0;
+  for (const [name, content, [cols, rows], tail] of cases) {
+    await core.write(`\x1bc${content}`);
+    await page.write(`\x1bc${content}`);
+    await core.resize(cols, rows);
+    await page.resize(cols, rows);
+    await core.write(tail);
+    await page.write(tail);
+    const expected = await core.snapshot(++frame);
+    const actual = await page.snapshot(frame);
+    assert.deepEqual(actual.lines, expected.lines, name);
+    assert.deepEqual(cells(actual), cells(expected), name);
+    assert.deepEqual([actual.cursor.x, actual.cursor.y], [expected.cursor.x, expected.cursor.y], name);
+    await core.resize(size.cols, size.rows);
+    await page.resize(size.cols, size.rows);
+  }
+});
+
 /** The page hook's own width and join decisions, taken without a browser. */
-function pageUnicode(table: VisualWidths): IUnicodeVersionProvider {
+function pageUnicode(table: VisualWidths): {
+  provider: IUnicodeVersionProvider;
+  decoder: { decode(input: string, target: Uint32Array): number };
+  setGraphemes(on: boolean): void;
+} {
   const scope = globalThis as unknown as { window?: { __tuilensInstallWidths?(terminal: Terminal): IDisposable } };
   const previous = scope.window;
   scope.window = {};
   try {
     installVisualWidths(table);
     let provider: IUnicodeVersionProvider | undefined;
+    let setMode: ((params: number[]) => boolean) | undefined;
+    let resetMode: ((params: number[]) => boolean) | undefined;
     const listener: IDisposable = { dispose() {} };
     const line = { getString: () => "", getWidth: () => 1, setCellFromCodepoint() {} };
+    const decoder = { decode: (): number => 0 };
     const terminal = {
       cols: 8,
       rows: 1,
@@ -405,13 +751,21 @@ function pageUnicode(table: VisualWidths): IUnicodeVersionProvider {
         },
         activeVersion: "",
       },
-      parser: { registerCsiHandler: () => listener, registerEscHandler: () => listener },
+      parser: {
+        registerCsiHandler(id: { prefix?: string; final: string }, handler: (params: number[]) => boolean) {
+          if (id.prefix === "?" && id.final === "h") setMode = handler;
+          if (id.prefix === "?" && id.final === "l") resetMode = handler;
+          return listener;
+        },
+        registerEscHandler: () => listener,
+      },
       onResize: () => listener,
       _core: {
         _inputHandler: {
           print() {},
           _parser: { precedingJoinState: 0 },
-          _stringDecoder: { decode: () => 0 },
+          _stringDecoder: decoder,
+          _parseBuffer: new Uint32Array(4096),
           _coreService: { decPrivateModes: { wraparound: true }, modes: { insertMode: false } },
           eraseInLine: () => true,
           eraseInDisplay: () => true,
@@ -419,19 +773,44 @@ function pageUnicode(table: VisualWidths): IUnicodeVersionProvider {
           reverseIndex: () => true,
           saveCursor: () => true,
           restoreCursor: () => true,
-          _activeBuffer: { x: 0, y: 0, ybase: 0, lines: { length: 1, get: () => line } },
+          _eraseAttrData: () => null,
+          _activeBuffer: { x: 0, y: 0, ybase: 0, scrollTop: 0, lines: { length: 1, get: () => line } },
           _curAttrData: null,
         },
       },
     };
     scope.window.__tuilensInstallWidths?.(terminal as unknown as Terminal);
     assert.ok(provider);
-    return provider;
+    return {
+      provider,
+      decoder,
+      setGraphemes: (on) => {
+        (on ? setMode : resetMode)?.([2027]);
+      },
+    };
   } finally {
     if (previous === undefined) delete scope.window;
     else scope.window = previous;
   }
 }
+
+test("the page decoder keeps a carried surrogate inside its target", async () => {
+  const { decoder } = pageUnicode(await visualWidths());
+  const first = new Uint32Array(4);
+  assert.equal(decoder.decode("\ud800\ud83d", first), 1);
+  assert.deepEqual([...first.subarray(0, 1)], [0xd800]);
+  // The carried high surrogate makes one more code point than the write has code units.
+  const second = new Uint32Array(5);
+  assert.equal(decoder.decode("AAAA#", second), 5);
+  assert.deepEqual([...second], [0xd83d, 0x41, 0x41, 0x41, 0x41]);
+  // The code point that did not fit waits for the next call instead of being lost.
+  const third = new Uint32Array(5);
+  assert.equal(decoder.decode("", third), 1);
+  assert.deepEqual([...third.subarray(0, 1)], [0x23]);
+  const plain = new Uint32Array(8);
+  assert.equal(decoder.decode("\ufeffA\u{1F469}", plain), 3);
+  assert.deepEqual([...plain.subarray(0, 3)], [0xfeff, 0x41, 0x1f469]);
+});
 
 interface PageCell {
   text: string;
@@ -464,8 +843,8 @@ const label = (cps: number[]): string =>
   cps.map((cp) => `U+${cp.toString(16).toUpperCase().padStart(4, "0")}`).join(" ");
 
 /** Every row must match the Ghostty terminal cell by cell, up to the marker that follows the row. */
-function assertTerminalRows(vt: GhosttyVt, provider: IUnicodeVersionProvider, rows: number[][]): void {
-  vt.write("\x1bc" + rows.map((row) => `${String.fromCodePoint(...row)}${MARK}`).join("\r\n"));
+function assertTerminalRows(vt: GhosttyVt, provider: IUnicodeVersionProvider, rows: number[][], reset = "\x1bc"): void {
+  vt.write(reset + rows.map((row) => `${String.fromCodePoint(...row)}${MARK}`).join("\r\n"));
   vt.prepareViewport();
   for (let y = 0; y < rows.length; y++) {
     let x = 0;
@@ -485,13 +864,16 @@ function assertTerminalRows(vt: GhosttyVt, provider: IUnicodeVersionProvider, ro
 }
 
 test("the page hook lays out every code point like the Ghostty terminal in every grapheme state", {
-  timeout: 120_000,
+  timeout: 600_000,
 }, async () => {
   const table = await visualWidths();
   assert.equal(await visualWidths(), table);
-  const provider = pageUnicode(table);
+  const { provider } = pageUnicode(table);
+  const { changes, values } = table;
+  const ids = new Uint8Array(0x110000);
+  for (const [index, [start, value]] of changes.entries()) ids.fill(value, start, changes[index + 1]?.[0]);
   // Each prefix leaves the cursor behind a cell that holds it; the sweep then covers every follower.
-  const contexts: { prefix: number[]; suffix?: number[] }[] = [
+  const curated: { prefix: number[]; suffix?: number[] }[] = [
     { prefix: [] }, // nothing in front
     { prefix: [0x41] }, // a narrow base
     { prefix: [0x4e2d] }, // a wide base
@@ -507,7 +889,8 @@ test("the page hook lays out every code point like the Ghostty terminal in every
     { prefix: [0x1f469, 0x200d] }, // ZWJ after a pictograph
     { prefix: [0x1f469, 0x301] }, // pictograph and a mark
     { prefix: [0x1f4bb, 0x94d] }, // pictograph and a virama
-    { prefix: [0x1f4bb, 0x94d, 0x301] }, // pictograph, virama and a mark: the last break state
+    { prefix: [0x1f4bb, 0x94d, 0x301] }, // pictograph, virama and a mark
+    { prefix: [0x1f4bb, 0x94d, 0x200d] }, // pictograph, virama and ZWJ: linker and pictograph state together
     { prefix: [0x915, 0x94d] }, // consonant and virama
     { prefix: [0x915, 0x94d, 0x301] }, // consonant, virama and a mark
     { prefix: [0x915, 0x94d, 0x200d] }, // consonant, virama and ZWJ
@@ -519,6 +902,76 @@ test("the page hook lays out every code point like the Ghostty terminal in every
     { prefix: [0x1f1e8, 0x301] }, // regional indicator and a mark
     { prefix: [], suffix: [0xfe0f] }, // the swept code point as a variation base
     { prefix: [], suffix: [0xfe0e] },
+    // Cells that end in a class the prefixes above only reach through a join.
+    { prefix: [0x903] }, // a spacing mark that starts a line on its own
+    { prefix: [0x41, 0x903] }, // a spacing mark that widened a narrow base
+    { prefix: [0x915] }, // a consonant
+    { prefix: [0x600, 0x915] }, // Prepend and a consonant
+    { prefix: [0x1b44] }, // a linker that starts a line on its own
+    { prefix: [0x41, 0x1b44] }, // a linker that widened a narrow base
+    { prefix: [0x1b44, 0x9be] }, // linker and a mark
+    { prefix: [0x1cf5] }, // a linker outside the Indic conjunct rule
+    { prefix: [0x600, 0x1cf5] },
+    { prefix: [0x9be] }, // a mark with a width of its own
+    { prefix: [0x302e] }, // a wide mark
+    { prefix: [0x2764] }, // a narrow pictograph and variation base
+    { prefix: [0x231a] }, // a wide pictograph and variation base
+    { prefix: [0x1f02c] }, // a narrow pictograph
+    { prefix: [0x1f0cf] }, // a wide pictograph
+    { prefix: [0x261d] }, // a narrow emoji modifier base and variation base
+    { prefix: [0x270a] }, // a wide emoji modifier base and variation base
+    { prefix: [0x1f385] }, // an emoji modifier base
+    { prefix: [0x1f3fb] }, // an emoji modifier that starts a line on its own
+    { prefix: [0x261d, 0x9be] }, // pictograph and a mark
+  ];
+  // Walk the hook's own state machine with one representative per class, cell width and variation
+  // bit. Whatever the curated prefixes do not reach gets a prefix of its own, so a rule that only
+  // differs in one state cannot slip through.
+  const representatives: number[] = [];
+  for (let cls = 0; cls < 18; cls++) {
+    const found = new Set<number>();
+    for (let cp = 0x100; cp <= 0x10ffff && found.size < 6; cp++) {
+      if (cp >= 0xd800 && cp <= 0xdfff) continue;
+      const value = values[ids[cp]!] ?? 0;
+      const kind = (value & 3) | (value & 0x80);
+      if (((value >> 2) & 31) === cls && !found.has(kind)) {
+        found.add(kind);
+        representatives.push(cp);
+      }
+    }
+  }
+  // The bits the hook reads in grapheme mode: cell width, class, break state, variation base.
+  const DECISION = 6 | (31 << 3) | (7 << 8) | (1 << 11);
+  const reached = new Map<number, number[]>();
+  const queue: { prefix: number[]; state: number }[] = [];
+  for (const cp of representatives) {
+    if (provider.wcwidth(cp) === 0) continue;
+    const state = provider.charProperties(cp, 0);
+    if (!reached.has(state & DECISION)) {
+      reached.set(state & DECISION, [cp]);
+      queue.push({ prefix: [cp], state });
+    }
+  }
+  while (queue.length) {
+    const { prefix, state } = queue.shift()!;
+    for (const cp of representatives) {
+      const info = provider.charProperties(cp, state);
+      if (!(info & 1) && provider.wcwidth(cp) === 0) continue;
+      if (!reached.has(info & DECISION)) {
+        const next = [...prefix, cp];
+        reached.set(info & DECISION, next);
+        queue.push({ prefix: next, state: info });
+      }
+    }
+  }
+  const covered = new Set<number>();
+  for (const { prefix } of curated) {
+    const last = pageCells(provider, prefix).at(-1);
+    if (last) covered.add(last.state & DECISION);
+  }
+  const contexts: { prefix: number[]; suffix?: number[] }[] = [
+    ...curated,
+    ...[...reached].filter(([key]) => !covered.has(key)).map(([, prefix]) => ({ prefix })),
   ];
   const rows = 2048;
   const vt = new GhosttyVt(8, rows, 0);
@@ -540,10 +993,41 @@ test("the page hook lays out every code point like the Ghostty terminal in every
   }
 });
 
+test("the page hook lays out every code point like Ghostty with mode 2027 off", { timeout: 300_000 }, async () => {
+  const { provider, setGraphemes } = pageUnicode(await visualWidths());
+  setGraphemes(false);
+  const rows = 2048;
+  const vt = new GhosttyVt(8, rows, 0);
+  try {
+    for (const prefix of [
+      [], // nothing in front
+      [0x41], // a narrow base
+      [0x4e2d], // a wide base
+      [0x1f4bb], // an extended pictograph: a variation selector attaches
+      [0x2764], // a narrow pictograph
+      [0x1f44d], // an emoji modifier base is not an extended pictograph
+      [0x600], // Prepend
+    ]) {
+      const batch: number[][] = [];
+      for (let cp = 0x20; cp <= 0x10ffff; cp++) {
+        if ((cp >= 0x7f && cp < 0xa0) || (cp >= 0xd800 && cp <= 0xdfff)) continue;
+        batch.push([...prefix, cp]);
+        if (batch.length === rows) {
+          assertTerminalRows(vt, provider, batch, "\x1bc\x1b[?2027l");
+          batch.length = 0;
+        }
+      }
+      assertTerminalRows(vt, provider, batch, "\x1bc\x1b[?2027l");
+    }
+  } finally {
+    vt.dispose();
+  }
+});
+
 test("the page hook lays out short sequences of representative code points like Ghostty", {
   timeout: 60_000,
 }, async () => {
-  const provider = pageUnicode(await visualWidths());
+  const { provider } = pageUnicode(await visualWidths());
   const alphabet = [
     0x41, 0x23, 0x31, 0xa9, 0xad, 0x430, 0x4e2d, 0x600, 0x1f1e8, 0x903, 0x11720, 0x1100, 0x1161, 0x11a8, 0xac00, 0xac01,
     0x200d, 0x200c, 0x1f4bb, 0x1f469, 0x1f44d, 0x1f3fd, 0x301, 0x16d63, 0xfe0f, 0xfe0e, 0x94d, 0x1cf5, 0x915, 0xfeff,
@@ -574,7 +1058,7 @@ test("the page hook lays out short sequences of representative code points like 
 test("the break table matches the libghostty-vt grapheme function for every class pair", {
   timeout: 30_000,
 }, async () => {
-  const provider = pageUnicode(await visualWidths());
+  const { provider } = pageUnicode(await visualWidths());
   const api = new WebAssembly.Instance(ghosttyModule()).exports as {
     memory: WebAssembly.Memory;
     ghostty_wasm_alloc(length: number): number;
@@ -596,6 +1080,9 @@ test("the break table matches the libghostty-vt grapheme function for every clas
       [],
       [0x1f4bb, 0x301],
       [0x1f4bb, 0x200d],
+      [0x1f4bb, 0x94d],
+      [0x1f4bb, 0x94d, 0x301],
+      [0x1f4bb, 0x94d, 0x200d],
       [0x915, 0x94d],
       [0x915, 0x94d, 0x301],
       [0x915, 0x94d, 0x200d],
@@ -628,7 +1115,7 @@ test("the break table matches the libghostty-vt grapheme function for every clas
         }
       }
     }
-    assert.equal(compared, 2808);
+    assert.equal(compared, 3672);
   } finally {
     api.ghostty_wasm_free(scratch, 64);
   }
